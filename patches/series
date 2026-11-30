@@ -7,3 +7,4 @@
 0007-drm-panel-add-RG556-Truly-GVO548-CH13721B.patch
 0008-iio-adc-sc27xx-Add-UMP9620-PMIC-ADC-support.patch
 0009-gpio-pmic-eic-sprd-Add-sprd-ump96xx-eic-and-sprd-sc2.patch
+0010-pwm-sprd-Add-UMS9620-qogirn6pro-PWM-support.patch
