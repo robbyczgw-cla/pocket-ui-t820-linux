@@ -1,0 +1,419 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 22:09:01 +0100
+Subject: [PATCH 07/81] drm: panel: add RG556 Truly GVO548 CH13721B
+
+Source: RG556 stock PAC 1.11 DTBO entry 2, /lcds/lcd_ch13721b_gvo548_truly_mipi_fhd. Bridge ordering follows https://github.com/beebono/linux-mainline-sprd/blob/464b3e7bf45b/drivers/gpu/drm/panel/panel-generic-dsi.c.
+
+The CH13721B panel timings and DCS initialization register sequence are
+hardware register configuration values transcribed from the RG556 stock
+Android DTBO, wrapped in a GPL-2.0-only DRM panel driver modeled on
+beebono/linux-mainline-sprd.
+
+Origin: derived (RG556 stock DTBO hardware register table & beebono/linux-mainline-sprd @ 464b3e7b)
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+
+diff --git a/drivers/gpu/drm/panel/Kconfig b/drivers/gpu/drm/panel/Kconfig
+index 967265ed6..9ea577856 100644
+--- a/drivers/gpu/drm/panel/Kconfig
++++ b/drivers/gpu/drm/panel/Kconfig
+@@ -1171,4 +1171,8 @@ config DRM_PANEL_XINPENG_XPP055C272
+ 	  Say Y here if you want to enable support for the Xinpeng
+ 	  XPP055C272 controller for 720x1280 LCD panels with MIPI/RGB/SPI
+ 	  system interfaces.
++config DRM_PANEL_TRULY_CH13721B
++	tristate "Truly GVO548 CH13721B AMOLED panel"
++	depends on OF && DRM_MIPI_DSI && BACKLIGHT_CLASS_DEVICE && GPIOLIB
++
+ endmenu
+diff --git a/drivers/gpu/drm/panel/Makefile b/drivers/gpu/drm/panel/Makefile
+index 3615a761b..c1113f5ba 100644
+--- a/drivers/gpu/drm/panel/Makefile
++++ b/drivers/gpu/drm/panel/Makefile
+@@ -116,3 +116,4 @@ obj-$(CONFIG_DRM_PANEL_VISIONOX_VTDR6130) += panel-visionox-vtdr6130.o
+ obj-$(CONFIG_DRM_PANEL_VISIONOX_R66451) += panel-visionox-r66451.o
+ obj-$(CONFIG_DRM_PANEL_WIDECHIPS_WS2401) += panel-widechips-ws2401.o
+ obj-$(CONFIG_DRM_PANEL_XINPENG_XPP055C272) += panel-xinpeng-xpp055c272.o
++obj-$(CONFIG_DRM_PANEL_TRULY_CH13721B) += panel-truly-ch13721b.o
+diff --git a/drivers/gpu/drm/panel/panel-truly-ch13721b.c b/drivers/gpu/drm/panel/panel-truly-ch13721b.c
+new file mode 100644
+index 000000000..780640414
+--- /dev/null
++++ b/drivers/gpu/drm/panel/panel-truly-ch13721b.c
+@@ -0,0 +1,376 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include <linux/backlight.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/module.h>
++
++#include <drm/drm_connector.h>
++#include <drm/drm_mipi_dsi.h>
++#include <drm/drm_modes.h>
++#include <drm/drm_panel.h>
++
++struct ch13721b {
++	struct drm_panel panel;
++	struct mipi_dsi_device *dsi;
++	struct gpio_desc *reset;
++	struct gpio_desc *bias;
++};
++
++struct ch13721b_command {
++	bool dcs_long;
++	u8 len;
++	u8 data[16];
++};
++
++#define CH13721B_DCS(...) { true, sizeof((u8[]){ __VA_ARGS__ }), { __VA_ARGS__ } }
++#define CH13721B_GEN(...) { false, sizeof((u8[]){ __VA_ARGS__ }), { __VA_ARGS__ } }
++
++/*
++ * RG556 stock DTBO overlay 2, lcd_ch13721b_gvo548_truly_mipi_fhd.
++ * Preserve the vendor packet types for the private command table.
++ * Sleep-out and display-on use standard DCS short writes below.
++ */
++static const struct ch13721b_command ch13721b_init[] = {
++	CH13721B_DCS(0x8e, 0x65, 0x08, 0x03, 0x1b, 0x1b),
++	CH13721B_DCS(0x8f, 0x04, 0x88, 0x77, 0x10),
++	CH13721B_GEN(0xf0, 0x5f),
++	CH13721B_GEN(0xc0, 0x6a),
++	CH13721B_DCS(0x2a, 0x00, 0x00, 0x04, 0x37),
++	CH13721B_DCS(0x2b, 0x00, 0x00, 0x07, 0x7f),
++	CH13721B_GEN(0x53, 0x20),
++	CH13721B_GEN(0x51, 0xff),
++	CH13721B_GEN(0x35, 0x00),
++	CH13721B_GEN(0x60, 0x80),
++	CH13721B_GEN(0xf0, 0x50),
++	CH13721B_GEN(0xb2, 0x01),
++	CH13721B_DCS(0xb3, 0x00, 0xc8),
++	CH13721B_GEN(0xbb, 0x0d),
++	CH13721B_DCS(0xc9, 0x33, 0xe3, 0xe3),
++	CH13721B_GEN(0xf0, 0x51),
++	CH13721B_GEN(0xb0, 0x28),
++	CH13721B_DCS(0xb4, 0x00, 0x00, 0x00),
++	CH13721B_GEN(0xb1, 0x28),
++	CH13721B_GEN(0xb3, 0x1c),
++	CH13721B_GEN(0xbc, 0x04),
++	CH13721B_GEN(0xbd, 0x04),
++	CH13721B_GEN(0xc1, 0x18),
++	CH13721B_GEN(0xc2, 0x31),
++	CH13721B_DCS(0xc3, 0x47, 0x04),
++	CH13721B_GEN(0xc4, 0x08),
++	CH13721B_DCS(0xd0, 0x14, 0x2d, 0x4b, 0x19, 0x23, 0x37, 0x41, 0x2d),
++	CH13721B_DCS(0xd1, 0x50, 0x50, 0x80, 0x02, 0x69),
++	CH13721B_GEN(0xd2, 0x05),
++	CH13721B_DCS(0xd7, 0xa8, 0x5a, 0x55),
++	CH13721B_DCS(0xd8, 0xa8, 0x5a, 0x55),
++	CH13721B_GEN(0xf0, 0x52),
++	CH13721B_DCS(0xb0, 0x20, 0x94, 0x3d),
++	CH13721B_DCS(0xb2, 0x00, 0x00, 0x36, 0x44, 0x46, 0x00, 0x7f, 0x9e, 0xb0,
++		     0xbf, 0x40, 0xd8, 0xee, 0xff, 0x0f),
++	CH13721B_DCS(0xb3, 0x55, 0x2d, 0x44, 0x5b, 0x71, 0x55, 0x7b, 0x85, 0x99,
++		     0xad, 0x55, 0xc1, 0xcb, 0xd5, 0xdf),
++	CH13721B_DCS(0xb4, 0x95, 0xe9, 0xf5, 0xfe, 0x08, 0xaa, 0x13, 0x18, 0x1c, 0x1e, 0x0a, 0x21, 0x24),
++	CH13721B_DCS(0xb5, 0x00, 0x00, 0x53, 0x5f, 0x65, 0x00, 0x7d, 0x93, 0xa7,
++		     0xb7, 0x40, 0xd2, 0xe8, 0xfc, 0x0d),
++	CH13721B_DCS(0xb6, 0x55, 0x2b, 0x46, 0x5e, 0x75, 0x55, 0x80, 0x8b, 0xa0,
++		     0xb6, 0x55, 0xcb, 0xd6, 0xe0, 0xec),
++	CH13721B_DCS(0xb7, 0xa9, 0xf7, 0x01, 0x0d, 0x19, 0xaa, 0x24, 0x2a, 0x2e, 0x31, 0x0a, 0x34, 0x36),
++	CH13721B_DCS(0xb8, 0x00, 0x00, 0x6a, 0x7a, 0x84, 0x00, 0xa4, 0xba, 0xd0,
++		     0xe1, 0x55, 0x00, 0x18, 0x2d, 0x40),
++	CH13721B_DCS(0xb9, 0x55, 0x63, 0x81, 0x9d, 0xb8, 0x95, 0xc5, 0xd2, 0xec,
++		     0x05, 0xaa, 0x1f, 0x2c, 0x39, 0x46),
++	CH13721B_DCS(0xba, 0xaa, 0x53, 0x61, 0x6f, 0x7c, 0xaa, 0x8a, 0x92, 0x96, 0x99, 0x0a, 0x9e, 0xa0),
++	CH13721B_GEN(0xf0, 0x53),
++	CH13721B_DCS(0xb0, 0x00, 0x34),
++	CH13721B_DCS(0xb3, 0xa4, 0x10, 0xe5, 0x06, 0x03, 0x0b, 0x0b),
++	CH13721B_DCS(0xb4, 0x22, 0x00, 0x00, 0x01, 0x00, 0x0b, 0x0b),
++	CH13721B_DCS(0xb5, 0x22, 0x00, 0x00, 0x01, 0x00, 0x0b, 0x0b),
++	CH13721B_DCS(0xb9, 0x23, 0x80, 0x01, 0x0b, 0xba, 0x10, 0x22, 0x80, 0x01, 0x0b, 0xba, 0x10),
++	CH13721B_DCS(0xba, 0x24, 0x80, 0x01, 0x0b, 0xa8, 0x31, 0x22, 0x80, 0x01, 0x0b, 0xa8, 0x31),
++	CH13721B_DCS(0xbb, 0x22, 0x80, 0x01, 0x0b, 0xba, 0x10, 0x23, 0x80, 0x01, 0x0b, 0xba, 0x10),
++	CH13721B_DCS(0xc1, 0x00, 0x00, 0x03, 0x08, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00),
++	CH13721B_DCS(0xc3, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x0b, 0x02, 0x00, 0x00, 0x04, 0x00, 0x00),
++	CH13721B_DCS(0xc3, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x0b, 0x02, 0x0c, 0x0d, 0x04, 0x00, 0x00),
++	CH13721B_GEN(0xf0, 0x58),
++	CH13721B_DCS(0xc0, 0x03, 0xb0, 0x4f),
++	CH13721B_DCS(0xc1, 0xdf, 0xbf, 0x9f, 0x7f, 0x5f, 0x3f, 0x1f, 0x00),
++	CH13721B_GEN(0xc2, 0x00),
++	CH13721B_DCS(0xc3, 0x55, 0x55),
++	CH13721B_GEN(0xc4, 0x05),
++	CH13721B_DCS(0xc5, 0x00, 0x41, 0x7d, 0xb9, 0xf5, 0x55, 0x33, 0x6f, 0xab, 0xe5),
++	CH13721B_DCS(0xc6, 0xfc, 0xff),
++	CH13721B_DCS(0xc7, 0x5a, 0x05, 0x88, 0x88, 0x88, 0x87, 0x77, 0x77, 0x77, 0x77),
++	CH13721B_DCS(0xc9, 0x79, 0x59, 0x39, 0x19, 0x11, 0x0d, 0x09, 0x05, 0x03, 0x02, 0x01, 0x00),
++	CH13721B_DCS(0xca, 0x00, 0x80),
++	CH13721B_DCS(0xcb, 0x57, 0x55, 0x23, 0x22, 0x01, 0x00),
++	CH13721B_DCS(0xcc, 0xaa, 0xd9, 0xaa, 0x88, 0x5f, 0xaa, 0x52, 0x4b, 0x42,
++		     0x3c, 0xaa, 0x36, 0x2f, 0x10, 0xd9),
++	CH13721B_GEN(0xf0, 0x55),
++	CH13721B_DCS(0xb0, 0x20, 0x00),
++	CH13721B_GEN(0xb1, 0xd0),
++	CH13721B_DCS(0xb2, 0x1a, 0x08, 0x47, 0x0d, 0x1c, 0x12, 0x09),
++	CH13721B_DCS(0xc3, 0x1f, 0xbf, 0x1f, 0x1f, 0x8f, 0x1f, 0x3f, 0xbf, 0x00),
++	CH13721B_DCS(0xc4, 0x00, 0x7f, 0x7f, 0x68, 0x68, 0x00, 0x00, 0xbf, 0x3f),
++	CH13721B_DCS(0xc5, 0x00, 0x3f, 0x5f, 0x3f, 0xbf, 0x00, 0x1f, 0xbf, 0x1f),
++	CH13721B_DCS(0xc6, 0x00, 0x5f, 0x3f, 0x00, 0xbf, 0x3f, 0x00, 0x7f, 0x7f),
++};
++
++static int ch13721b_prepare(struct drm_panel *panel)
++{
++	struct ch13721b *ctx = container_of(panel, struct ch13721b, panel);
++	unsigned int i;
++	int ret;
++
++	gpiod_set_value_cansleep(ctx->bias, 1);
++	gpiod_set_value_cansleep(ctx->reset, 1);
++	usleep_range(5000, 6000);
++	gpiod_set_value_cansleep(ctx->reset, 0);
++	msleep(10);
++	gpiod_set_value_cansleep(ctx->reset, 1);
++	msleep(10);
++	gpiod_set_value_cansleep(ctx->reset, 0);
++	msleep(20);
++
++	for (i = 0; i < ARRAY_SIZE(ch13721b_init); i++) {
++		const struct ch13721b_command *cmd = &ch13721b_init[i];
++
++		if (cmd->dcs_long)
++			ret = mipi_dsi_dcs_write_buffer(ctx->dsi, cmd->data, cmd->len);
++		else
++			ret = mipi_dsi_generic_write(ctx->dsi, cmd->data, cmd->len);
++		if (ret < 0) {
++			dev_err(&ctx->dsi->dev, "init packet %u failed: %d\n", i, ret);
++			goto power_off;
++		}
++	}
++
++	ret = mipi_dsi_dcs_exit_sleep_mode(ctx->dsi);
++	if (ret < 0)
++		goto power_off;
++
++	msleep(120);
++	dev_info(&ctx->dsi->dev, "CH13721B panel prepared\n");
++	return 0;
++
++power_off:
++	gpiod_set_value_cansleep(ctx->reset, 1);
++	msleep(20);
++	gpiod_set_value_cansleep(ctx->bias, 0);
++	return ret;
++}
++
++static int ch13721b_enable(struct drm_panel *panel)
++{
++	struct ch13721b *ctx = container_of(panel, struct ch13721b, panel);
++	int ret;
++
++	/* Sent after the host bridge switches to video mode. */
++	ret = mipi_dsi_dcs_set_display_on(ctx->dsi);
++	if (ret < 0)
++		return ret;
++
++	msleep(120);
++	dev_info(&ctx->dsi->dev, "CH13721B display-on sent\n");
++	return 0;
++}
++
++static int ch13721b_disable(struct drm_panel *panel)
++{
++	struct ch13721b *ctx = container_of(panel, struct ch13721b, panel);
++	int ret;
++
++	ret = mipi_dsi_dcs_set_display_off(ctx->dsi);
++	msleep(10);
++
++	/* Proceed to sleep and reset even if the display-off write failed. */
++	if (ret < 0)
++		dev_warn(&ctx->dsi->dev, "display-off failed: %d\n", ret);
++
++	return 0;
++}
++
++static int ch13721b_unprepare(struct drm_panel *panel)
++{
++	struct ch13721b *ctx = container_of(panel, struct ch13721b, panel);
++	int ret;
++
++	ret = mipi_dsi_dcs_enter_sleep_mode(ctx->dsi);
++	if (ret < 0)
++		dev_warn(&ctx->dsi->dev, "sleep-in failed: %d\n", ret);
++	msleep(120);
++	gpiod_set_value_cansleep(ctx->reset, 1);
++	msleep(20);
++	gpiod_set_value_cansleep(ctx->bias, 0);
++
++	return 0;
++}
++
++static const struct drm_display_mode ch13721b_mode = {
++	.clock = 153600,
++	.hdisplay = 1080,
++	.hsync_start = 1080 + 135,
++	.hsync_end = 1080 + 135 + 20,
++	.htotal = 1080 + 135 + 20 + 75,
++	.vdisplay = 1920,
++	.vsync_start = 1920 + 16,
++	.vsync_end = 1920 + 16 + 4,
++	.vtotal = 1920 + 16 + 4 + 14,
++	.width_mm = 68,
++	.height_mm = 121,
++	.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
++};
++
++static int ch13721b_get_modes(struct drm_panel *panel,
++			     struct drm_connector *connector)
++{
++	struct drm_display_mode *mode;
++
++	mode = drm_mode_duplicate(connector->dev, &ch13721b_mode);
++	if (!mode)
++		return -ENOMEM;
++
++	drm_mode_set_name(mode);
++	drm_mode_probed_add(connector, mode);
++	connector->display_info.width_mm = mode->width_mm;
++	connector->display_info.height_mm = mode->height_mm;
++
++	return 1;
++}
++
++static const u8 ch13721b_brightness[] = {
++	0x17, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21,
++	0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c,
++	0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37,
++	0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f, 0x40, 0x41, 0x42,
++	0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d,
++	0x4d, 0x4e, 0x4f, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58,
++	0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f, 0x60, 0x61, 0x62, 0x63,
++	0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e,
++	0x6e, 0x6f, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79,
++	0x79, 0x7a, 0x7b, 0x7c, 0x7d, 0x7e, 0x7f, 0x80, 0x81, 0x82, 0x83, 0x84,
++	0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8d, 0x8e, 0x8f,
++	0x8f, 0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a,
++	0x9a, 0x9b, 0x9c, 0x9d, 0x9e, 0x9f, 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5,
++	0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf, 0xb0,
++	0xb0, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xbb,
++	0xbb, 0xbc, 0xbd, 0xbe, 0xbf, 0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6,
++	0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xcb, 0xcc, 0xcd, 0xce, 0xcf, 0xd0, 0xd1,
++	0xd1, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xdb, 0xdc,
++	0xdc, 0xdd, 0xde, 0xdf, 0xe0, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7,
++	0xe7, 0xe8, 0xe9, 0xea, 0xeb, 0xec, 0xed, 0xee, 0xef, 0xf0, 0xf1, 0xf2,
++	0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd,
++	0xfd, 0xfe, 0xff, 0xff,
++};
++
++static int ch13721b_update_brightness(struct backlight_device *backlight)
++{
++	struct ch13721b *ctx = bl_get_data(backlight);
++	u8 brightness[] = { 0x51, 0 };
++	int level = backlight_get_brightness(backlight);
++	int ret;
++
++	if (!READ_ONCE(ctx->panel.prepared))
++		return 0;
++	if (!backlight_is_blank(backlight))
++		brightness[1] = ch13721b_brightness[level];
++
++	/* The vendor encodes 0x51 as a generic short write with two bytes. */
++	ret = mipi_dsi_generic_write(ctx->dsi, brightness, sizeof(brightness));
++
++	return ret < 0 ? ret : 0;
++}
++
++static const struct backlight_ops ch13721b_backlight_ops = {
++	.update_status = ch13721b_update_brightness,
++};
++
++static const struct drm_panel_funcs ch13721b_panel_funcs = {
++	.prepare = ch13721b_prepare,
++	.enable = ch13721b_enable,
++	.disable = ch13721b_disable,
++	.unprepare = ch13721b_unprepare,
++	.get_modes = ch13721b_get_modes,
++};
++
++static int ch13721b_probe(struct mipi_dsi_device *dsi)
++{
++	struct device *dev = &dsi->dev;
++	const struct backlight_properties props = {
++		.type = BACKLIGHT_RAW,
++		.power = BACKLIGHT_POWER_OFF,
++		.max_brightness = ARRAY_SIZE(ch13721b_brightness) - 1,
++		.brightness = 228,
++	};
++	struct ch13721b *ctx;
++	int ret;
++
++	ctx = devm_drm_panel_alloc(dev, struct ch13721b, panel,
++				  &ch13721b_panel_funcs, DRM_MODE_CONNECTOR_DSI);
++	if (IS_ERR(ctx))
++		return PTR_ERR(ctx);
++
++	ctx->dsi = dsi;
++	ctx->reset = devm_gpiod_get(dev, "reset", GPIOD_ASIS);
++	if (IS_ERR(ctx->reset))
++		return dev_err_probe(dev, PTR_ERR(ctx->reset), "panel reset GPIO\n");
++	ctx->bias = devm_gpiod_get(dev, "bias", GPIOD_ASIS);
++	if (IS_ERR(ctx->bias))
++		return dev_err_probe(dev, PTR_ERR(ctx->bias), "panel bias GPIO\n");
++
++	ret = gpiod_direction_output(ctx->reset, 1);
++	if (ret)
++		return ret;
++	ret = gpiod_direction_output(ctx->bias, 0);
++	if (ret)
++		return ret;
++
++	ctx->panel.backlight = devm_backlight_device_register(dev, "ch13721b",
++						dev, ctx, &ch13721b_backlight_ops, &props);
++	if (IS_ERR(ctx->panel.backlight))
++		return PTR_ERR(ctx->panel.backlight);
++
++	dsi->lanes = 4;
++	dsi->format = MIPI_DSI_FMT_RGB888;
++	dsi->mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_BURST |
++			  MIPI_DSI_MODE_LPM;
++	dsi->hs_rate = 1105000000;
++	dsi->lp_rate = 20000000;
++
++	ctx->panel.prepare_prev_first = true;
++	drm_panel_add(&ctx->panel);
++	mipi_dsi_set_drvdata(dsi, ctx);
++
++	ret = mipi_dsi_attach(dsi);
++	if (ret) {
++		drm_panel_remove(&ctx->panel);
++		return dev_err_probe(dev, ret, "attach CH13721B to the DSI host\n");
++	}
++
++	return 0;
++}
++
++static void ch13721b_remove(struct mipi_dsi_device *dsi)
++{
++	struct ch13721b *ctx = mipi_dsi_get_drvdata(dsi);
++
++	mipi_dsi_detach(dsi);
++	drm_panel_remove(&ctx->panel);
++}
++
++static const struct of_device_id ch13721b_of_match[] = {
++	{ .compatible = "truly,gvo548-ch13721b" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, ch13721b_of_match);
++
++static struct mipi_dsi_driver ch13721b_driver = {
++	.probe = ch13721b_probe,
++	.remove = ch13721b_remove,
++	.driver = {
++		.name = "panel-truly-ch13721b",
++		.of_match_table = ch13721b_of_match,
++	},
++};
++module_mipi_dsi_driver(ch13721b_driver);
++
++MODULE_DESCRIPTION("Truly GVO548 CH13721B AMOLED panel");
++MODULE_LICENSE("GPL");
