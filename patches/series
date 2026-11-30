@@ -31,3 +31,4 @@
 0031-power-supply-use-AW32257-status-for-the-fuel-gauge.patch
 0032-power-supply-port-AW32257-for-supervised-RG556-charg.patch
 0033-power-supply-reject-uncalibrated-UMP9620-temperature.patch
+0034-mmc-sdhci-sprd-Implement-SD-UHS-tuning.patch
