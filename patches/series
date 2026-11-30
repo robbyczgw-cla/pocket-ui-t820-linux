@@ -23,3 +23,4 @@
 0023-soc-sprd-audcp-boot-UMS9620-vendor-binding-keep-an-L.patch
 0024-ASoC-sprd-vendor-UMP9620-headphone-jack-detection-pl.patch
 0025-pmdomain-sprd-port-the-UMS9620-IPA-domain-from-F50.patch
+0026-usb-phy-port-the-UMS9620-DWC3-combo-PHY-from-F50.patch
