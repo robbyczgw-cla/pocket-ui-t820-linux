@@ -172,6 +172,11 @@ put:
 }
 module_init(rg556_agcp_dma_init);''')
 wr("rg556-agcp-dma.c", s)
+# Local copies of the two private DMA headers: quoted includes resolve next to the
+# generated source first, so BUG_ON() file names stay relative to this module
+# directory (-fmacro-prefix-map) instead of baking in the absolute kernel tree path.
+for h in ["virt-dma.h", "dmaengine.h"]:
+    wr(h, rd(os.path.join(K, "drivers/dma", h)))
 
 # ---------------------------------------------------------------- vendor PCM
 s = unweak(rd(os.path.join(V, "sprd-dmaengine-pcm.c")))
