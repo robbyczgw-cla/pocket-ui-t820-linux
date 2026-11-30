@@ -35,3 +35,4 @@
 0035-mmc-sdhci-sprd-Fix-tuning-routine.patch
 0036-mmc-sdhci-sprd-Fix-power-sequence.patch
 0037-mmc-sdhci-sprd-acknowledge-the-late-interrupt-after-.patch
+0038-net-wireless-add-the-Unisoc-sprdwcn-Marlin3-Lite-SC2.patch
