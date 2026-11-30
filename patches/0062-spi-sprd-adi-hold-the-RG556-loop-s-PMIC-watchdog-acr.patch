@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 10:28:02 +0100
+Subject: [PATCH 62/81] spi: sprd-adi: hold the RG556 loop's PMIC watchdog
+ across system sleep
+
+The rg556.loop feeder (CONFIG_CMDLINE rg556.loop=90) is a delayed work and
+stops with the timers in s2idle, while the UMP9620 PMIC watchdog keeps
+counting on the PMIC's 32 kHz clock. Night 28.11., standby stage 1: freeze
++ 20-s RTC alarm, no wake, reset ~70-90 s later. ump9620-pmic-wdt already
+stops the watchdog in its noirq hooks, but it does not probe while
+rg556.loop owns the watchdog.
+
+Stop it (rg556_sleep_wdt=0) or reload it with rg556_sleep_wdt seconds
+(default 300, LK's own timeout) in the ADI controller's suspend_noirq, and
+reload + restart it with the feeder's timeout in resume_noirq. The ADI
+controller is the PMIC's parent: this runs after every PMIC child's noirq
+suspend and before their noirq resume.
+
+Based on: beebono/linux-mainline-sprd 0600b55bf drivers/watchdog/sc27xx_wdt.c
+(stop in suspend, start in resume) and the in-tree ump9620-pmic-wdt noirq
+hooks (mu300-linux 833616a). Vendor UMS9620 5.4 sprd_pmic_wdt.c instead
+hands the watchdog to the CM4 ("watchdog on" over SIPC), which we do not run.
+Deviation: the default reloads 300 s instead of stopping, so a sleep that
+never wakes still resets the handheld by itself (diagnostic safety net).
+
+Origin: derived (beebono/linux-mainline-sprd @ 0600b55bf & dikeckaan/mu300-linux @ 833616a)
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+
+diff --git a/drivers/spi/spi-sprd-adi.c b/drivers/spi/spi-sprd-adi.c
+index 936d934d0..597567a06 100644
+--- a/drivers/spi/spi-sprd-adi.c
++++ b/drivers/spi/spi-sprd-adi.c
+@@ -605,6 +605,90 @@ static int rg556_loop_off_set(const char *val, const struct kernel_param *kp)
+ static const struct kernel_param_ops rg556_loop_off_ops = { .set = rg556_loop_off_set };
+ module_param_cb(rg556_loop_off, &rg556_loop_off_ops, NULL, 0200);
+ 
++/*
++ * System sleep (v20d-s2a): the feeder above is a delayed work, so it stops with the timers in s2idle, while the PMIC
++ * watchdog keeps counting on the PMIC's 32 kHz clock: every sleep longer than rg556.loop (90 s) reset the handheld
++ * (night 28.11., stage 1). On Android the CM4 feeds it across the sleep; mainline has no CM4 handshake here.
++ * Template: beebono/linux-mainline-sprd 0600b55bf (sc27xx_wdt: stop in suspend, start again in resume) and the
++ * in-tree ump9620-pmic-wdt noirq hooks (mu300-linux 833616a), which do not run while rg556.loop owns the watchdog.
++ * Like ump9620-pmic-wdt this runs in the noirq phase: the ADI controller is the PMIC's parent, so this is the last
++ * thing before the sleep and the first thing after it.
++ * Deviation (diagnostic safety net): rg556_sleep_wdt=<s> (default 300 = LK's own timeout) reloads the watchdog with
++ * that many seconds for the sleep instead of stopping it, so a sleep that never wakes still resets the handheld by
++ * itself; rg556_sleep_wdt=0 stops it as the template does (for real standby longer than that).
++ */
++static unsigned int rg556_sleep_wdt = 300;
++module_param(rg556_sleep_wdt, uint, 0644);
++MODULE_PARM_DESC(rg556_sleep_wdt, "PMIC watchdog seconds during a system sleep (0 = stop it, as on Android's CM4 path)");
++static bool rg556_sleep_armed;
++
++static void rg556_wdg_reload(struct sprd_adi *sadi, unsigned int secs)
++{
++	u32 load = secs * 32768;
++
++	sprd_adi_write(sadi, UMP9620_WDG_BASE + REG_WDG_LOCK, WDG_UNLOCK_KEY);
++	sprd_adi_write(sadi, UMP9620_WDG_BASE + REG_WDG_LOAD_HIGH, load >> 16);
++	sprd_adi_write(sadi, UMP9620_WDG_BASE + REG_WDG_LOAD_LOW, load & WDG_LOAD_MASK);
++	sprd_adi_write(sadi, UMP9620_WDG_BASE + REG_WDG_LOCK, ~WDG_UNLOCK_KEY);
++}
++
++static int sprd_adi_suspend_noirq(struct device *dev)
++{
++	struct sprd_adi *sadi = rg556_sadi;
++	unsigned int secs = min(rg556_sleep_wdt, 131071U);	/* 32-bit load in 32 kHz steps */
++	u32 val;
++	int ret;
++
++	if (!sadi)	/* no rg556.loop: ump9620-pmic-wdt owns the watchdog and its sleep hooks */
++		return 0;
++	cancel_delayed_work_sync(&rg556_feed);
++	ret = sprd_adi_read(sadi, UMP9620_WDG_BASE + REG_WDG_CTRL, &val);
++	if (ret) {
++		/* a running watchdog left on would reset the sleep: fail the suspend, it is tried again */
++		schedule_delayed_work(&rg556_feed, 0);
++		return ret;
++	}
++	rg556_sleep_armed = val & BIT_WDG_RUN;
++	if (!rg556_sleep_armed)
++		return 0;
++	if (secs) {
++		rg556_wdg_reload(sadi, secs);
++	} else {
++		sprd_adi_write(sadi, UMP9620_WDG_BASE + REG_WDG_LOCK, WDG_UNLOCK_KEY);
++		sprd_adi_write(sadi, UMP9620_WDG_BASE + REG_WDG_CTRL, val & ~(BIT_WDG_RUN | BIT_WDG_RST));
++		sprd_adi_write(sadi, UMP9620_WDG_BASE + REG_WDG_LOCK, ~WDG_UNLOCK_KEY);
++	}
++	sprd_adi_read(sadi, UMP9620_WDG_BASE + REG_WDG_CTRL, &val);
++	dev_info(dev, "rg556 loop: sleep, PMIC watchdog %s (ctrl 0x%x)\n", secs ? "reloaded for the sleep" : "stopped", val);
++	return 0;
++}
++
++static int sprd_adi_resume_noirq(struct device *dev)
++{
++	struct sprd_adi *sadi = rg556_sadi;
++	u32 val;
++
++	if (!sadi)
++		return 0;
++	if (rg556_sleep_armed) {
++		/* fresh count first, then run: the feeder's timeout (rg556.loop, or 300 s after rg556_loop_off) */
++		rg556_wdg_reload(sadi, rg556_loop ?: 300);
++		sprd_adi_write(sadi, UMP9620_WDG_BASE + REG_WDG_LOCK, WDG_UNLOCK_KEY);
++		sprd_adi_read(sadi, UMP9620_WDG_BASE + REG_WDG_CTRL, &val);
++		sprd_adi_write(sadi, UMP9620_WDG_BASE + REG_WDG_CTRL, val | BIT_WDG_RUN | BIT_WDG_RST);
++		sprd_adi_write(sadi, UMP9620_WDG_BASE + REG_WDG_LOCK, ~WDG_UNLOCK_KEY);
++		rg556_sleep_armed = false;
++		sprd_adi_read(sadi, UMP9620_WDG_BASE + REG_WDG_CTRL, &val);
++		dev_info(dev, "rg556 loop: resume, PMIC watchdog %u s again (ctrl 0x%x)\n", rg556_loop ?: 300, val);
++	}
++	schedule_delayed_work(&rg556_feed, 30 * HZ);
++	return 0;
++}
++
++static const struct dev_pm_ops sprd_adi_pm_ops = {
++	NOIRQ_SYSTEM_SLEEP_PM_OPS(sprd_adi_suspend_noirq, sprd_adi_resume_noirq)
++};
++
+ static void sprd_adi_hw_init(struct sprd_adi *sadi)
+ {
+ 	struct device_node *np = sadi->dev->of_node;
+@@ -819,6 +903,7 @@ static struct platform_driver sprd_adi_driver = {
+ 	.driver = {
+ 		.name = "sprd-adi",
+ 		.of_match_table = sprd_adi_of_match,
++		.pm = pm_sleep_ptr(&sprd_adi_pm_ops),
+ 	},
+ 	.probe = sprd_adi_probe,
+ };
