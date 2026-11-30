@@ -10,3 +10,4 @@
 0010-pwm-sprd-Add-UMS9620-qogirn6pro-PWM-support.patch
 0011-hwmon-pwm-fan-Support-optional-enable-gpios.patch
 0012-Input-sc27xx-vibra-add-UMP9620-vibrator-support.patch
+0013-leds-sc27xx-bltc-Add-UMP9620-PMIC-breathing-LED-supp.patch

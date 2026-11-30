@@ -1,0 +1,192 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 11:53:30 +0100
+Subject: [PATCH 13/81] leds: sc27xx-bltc: Add UMP9620 PMIC breathing LED
+ support
+
+Extend leds-sc27xx-bltc.c with per-PMIC register definitions (SC2731,
+SC2730, SC2721, UMP9620) and match "sprd,ump9620-bltc".
+
+On UMP9620 (led-controller@180), module enable is at 0x2008, clock
+enable at 0x2010, RGB mode clears BIT(12) in ctrl_base, and
+SC27XX_LEDS_STS (base + 0x34) sets SC27XX_RGB_V (0x10).
+
+Ported from TianWen6654/F50-sistation @ aff105fa3ed9
+(port/drivers/leds/leds-sc27xx-bltc.c) to mainline Linux 6.18.55.
+
+Status: Verified on equivalent SoC (ZTE F50 / UMS9620); untested on RG556.
+
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Origin: ported (TianWen6654/F50-sistation @ aff105fa (leds-sc27xx-bltc.c))
+
+diff --git a/drivers/leds/leds-sc27xx-bltc.c b/drivers/leds/leds-sc27xx-bltc.c
+index 0c5169773..01c72f7e0 100644
+--- a/drivers/leds/leds-sc27xx-bltc.c
++++ b/drivers/leds/leds-sc27xx-bltc.c
+@@ -5,16 +5,28 @@
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/property.h>
+ #include <linux/regmap.h>
+ 
+ /* PMIC global control register definition */
+-#define SC27XX_MODULE_EN0	0xc08
+-#define SC27XX_CLK_EN0		0xc18
+-#define SC27XX_RGB_CTRL		0xebc
++#define SC2731_MODULE_EN0	0xc08
++#define SC2731_CLK_EN0		0xc18
++#define SC2731_RGB_CTRL		0xebc
++#define SC2730_MODULE_EN0	0x1808
++#define SC2730_CLK_EN0		0x1810
++#define SC2730_RGB_CTRL		0
++#define SC2721_MODULE_EN0	0xc08
++#define SC2721_CLK_EN0		0xc10
++#define SC2721_RGB_CTRL		0xea0
++#define UMP9620_MODULE_EN0	0x2008
++#define UMP9620_CLK_EN0		0x2010
++#define UMP9620_RGB_CTRL	0
+ 
+ #define SC27XX_BLTC_EN		BIT(9)
+ #define SC27XX_RTC_EN		BIT(7)
+ #define SC27XX_RGB_PD		BIT(0)
++#define SC2730_RGB_PD		BIT(12)
++#define SC27XX_RGB_V		0x10
+ 
+ /* Breathing light controller register definition */
+ #define SC27XX_LEDS_CTRL	0x00
+@@ -22,6 +34,7 @@
+ #define SC27XX_LEDS_DUTY	0x08
+ #define SC27XX_LEDS_CURVE0	0x0c
+ #define SC27XX_LEDS_CURVE1	0x10
++#define SC27XX_LEDS_STS		0x34
+ 
+ #define SC27XX_CTRL_SHIFT	4
+ #define SC27XX_LED_RUN		BIT(0)
+@@ -59,24 +72,69 @@ struct sc27xx_led_priv {
+ 	u32 base;
+ };
+ 
++struct sc27xx_led_data {
++	u32 module_en;
++	u32 clk_en;
++	u32 rgb_ctrl;
++	bool set_rgb_v;
++};
++
++static const struct sc27xx_led_data sc2731_data = {
++	.module_en = SC2731_MODULE_EN0,
++	.clk_en = SC2731_CLK_EN0,
++	.rgb_ctrl = SC2731_RGB_CTRL,
++};
++
++static const struct sc27xx_led_data sc2730_data = {
++	.module_en = SC2730_MODULE_EN0,
++	.clk_en = SC2730_CLK_EN0,
++	.rgb_ctrl = SC2730_RGB_CTRL,
++};
++
++static const struct sc27xx_led_data sc2721_data = {
++	.module_en = SC2721_MODULE_EN0,
++	.clk_en = SC2721_CLK_EN0,
++	.rgb_ctrl = SC2721_RGB_CTRL,
++};
++
++static const struct sc27xx_led_data ump9620_data = {
++	.module_en = UMP9620_MODULE_EN0,
++	.clk_en = UMP9620_CLK_EN0,
++	.rgb_ctrl = UMP9620_RGB_CTRL,
++	.set_rgb_v = true,
++};
++
+ #define to_sc27xx_led(ldev) \
+ 	container_of(ldev, struct sc27xx_led, ldev)
+ 
+-static int sc27xx_led_init(struct regmap *regmap)
++static int sc27xx_led_init(struct sc27xx_led_priv *priv,
++			   const struct sc27xx_led_data *data)
+ {
++	struct regmap *regmap = priv->regmap;
++	u32 ctrl_base = priv->base + SC27XX_LEDS_CTRL;
+ 	int err;
+ 
+-	err = regmap_update_bits(regmap, SC27XX_MODULE_EN0, SC27XX_BLTC_EN,
++	err = regmap_update_bits(regmap, data->module_en, SC27XX_BLTC_EN,
+ 				 SC27XX_BLTC_EN);
+ 	if (err)
+ 		return err;
+ 
+-	err = regmap_update_bits(regmap, SC27XX_CLK_EN0, SC27XX_RTC_EN,
++	err = regmap_update_bits(regmap, data->clk_en, SC27XX_RTC_EN,
+ 				 SC27XX_RTC_EN);
+ 	if (err)
+ 		return err;
+ 
+-	return regmap_update_bits(regmap, SC27XX_RGB_CTRL, SC27XX_RGB_PD, 0);
++	if (data->set_rgb_v) {
++		err = regmap_update_bits(regmap, priv->base + SC27XX_LEDS_STS,
++					 SC27XX_RGB_V, SC27XX_RGB_V);
++		if (err)
++			return err;
++	}
++
++	if (!data->rgb_ctrl)
++		return regmap_update_bits(regmap, ctrl_base, SC2730_RGB_PD, 0);
++
++	return regmap_update_bits(regmap, data->rgb_ctrl, SC27XX_RGB_PD, 0);
+ }
+ 
+ static u32 sc27xx_led_get_offset(struct sc27xx_led *leds)
+@@ -238,11 +296,12 @@ static int sc27xx_led_pattern_set(struct led_classdev *ldev,
+ 	return err;
+ }
+ 
+-static int sc27xx_led_register(struct device *dev, struct sc27xx_led_priv *priv)
++static int sc27xx_led_register(struct device *dev, struct sc27xx_led_priv *priv,
++			       const struct sc27xx_led_data *data)
+ {
+ 	int i, err;
+ 
+-	err = sc27xx_led_init(priv->regmap);
++	err = sc27xx_led_init(priv, data);
+ 	if (err)
+ 		return err;
+ 
+@@ -276,11 +335,16 @@ static int sc27xx_led_register(struct device *dev, struct sc27xx_led_priv *priv)
+ static int sc27xx_led_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
++	const struct sc27xx_led_data *data;
+ 	struct device_node *np = dev_of_node(dev);
+ 	struct sc27xx_led_priv *priv;
+ 	u32 base, count, reg;
+ 	int err;
+ 
++	data = device_get_match_data(dev);
++	if (!data)
++		return -EINVAL;
++
+ 	count = of_get_available_child_count(np);
+ 	if (!count || count > SC27XX_LEDS_MAX)
+ 		return -EINVAL;
+@@ -318,7 +382,7 @@ static int sc27xx_led_probe(struct platform_device *pdev)
+ 
+ 	mutex_init(&priv->lock);
+ 
+-	err = sc27xx_led_register(dev, priv);
++	err = sc27xx_led_register(dev, priv, data);
+ 	if (err)
+ 		mutex_destroy(&priv->lock);
+ 
+@@ -333,7 +397,10 @@ static void sc27xx_led_remove(struct platform_device *pdev)
+ }
+ 
+ static const struct of_device_id sc27xx_led_of_match[] = {
+-	{ .compatible = "sprd,sc2731-bltc", },
++	{ .compatible = "sprd,sc2731-bltc", .data = &sc2731_data },
++	{ .compatible = "sprd,sc2730-bltc", .data = &sc2730_data },
++	{ .compatible = "sprd,sc2721-bltc", .data = &sc2721_data },
++	{ .compatible = "sprd,ump9620-bltc", .data = &ump9620_data },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(of, sc27xx_led_of_match);
