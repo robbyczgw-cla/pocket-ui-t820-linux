@@ -1,0 +1,2939 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 21:05:07 +0100
+Subject: [PATCH 45/81] cpufreq/thermal: add UMS9620 firmware DVFS and thermal
+ support for RG556
+
+Add UMS9620 firmware DVFS (sprd-cpufreq-v2), SIP service driver,
+thermal sensor r5p0, and thermal trend helpers for the RG556.
+
+Based on: Yeamika/w202ds-linux @ 815a26419 (GPL-2.0)
+Based on: dikeckaan/mu300-linux @ 833616a (GPL-2.0)
+Based on: weikaizhi4/android_kernel_ums9620 @ dfab7ff34 (GPL-2.0)
+Origin: derived (Yeamika/w202ds-linux @ 815a26419, dikeckaan/mu300-linux @ 833616a & weikaizhi4/android_kernel_ums9620 (Unisoc 5.4 SIP/DVFS/thermal))
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+
+diff --git a/drivers/cpufreq/Kconfig.arm b/drivers/cpufreq/Kconfig.arm
+index 9be0503df..4560bb4fa 100644
+--- a/drivers/cpufreq/Kconfig.arm
++++ b/drivers/cpufreq/Kconfig.arm
+@@ -278,3 +278,9 @@ config ARM_PXA2xx_CPUFREQ
+ 	  This add the CPUFreq driver support for Intel PXA2xx SOCs.
+ 
+ 	  If in doubt, say N.
++
++config ARM_SPRD_CPUFREQ_V2
++	bool "Unisoc UMS9620 cpufreq (v2, ATF DVFS)"
++	depends on SPRD_SIP_SVC && NVMEM && CPU_FREQ_THERMAL
++	depends on SPRD_UMS9620_VIRTUAL_THERMAL
++	select PM_OPP
+diff --git a/drivers/cpufreq/Makefile b/drivers/cpufreq/Makefile
+index 681d687b5..afe91d3a9 100644
+--- a/drivers/cpufreq/Makefile
++++ b/drivers/cpufreq/Makefile
+@@ -107,3 +107,4 @@ obj-$(CONFIG_LOONGSON3_CPUFREQ)		+= loongson3_cpufreq.o
+ obj-$(CONFIG_SH_CPU_FREQ)		+= sh-cpufreq.o
+ obj-$(CONFIG_SPARC_US2E_CPUFREQ)	+= sparc-us2e-cpufreq.o
+ obj-$(CONFIG_SPARC_US3_CPUFREQ)		+= sparc-us3-cpufreq.o
++obj-$(CONFIG_ARM_SPRD_CPUFREQ_V2) += sprd-cpufreq-v2-driver.o
+diff --git a/drivers/cpufreq/sprd-cpufreq-v2-driver.c b/drivers/cpufreq/sprd-cpufreq-v2-driver.c
+new file mode 100644
+index 000000000..ac117d330
+--- /dev/null
++++ b/drivers/cpufreq/sprd-cpufreq-v2-driver.c
+@@ -0,0 +1,809 @@
++// SPDX-License-Identifier: GPL-2.0
++// Copyright (C) 2021 Unisoc, Inc.
++#define pr_fmt(fmt) "sprd-apcpu-dvfs: " fmt
++
++#include "sprd-cpufreq-v2.h"
++#include <linux/capability.h>
++#include <linux/jiffies.h>
++#include <linux/moduleparam.h>
++#include <linux/nvmem-consumer.h>
++#include <linux/thermal.h>
++
++#define ON_BOOST		0
++#define OUT_BOOST		1
++#define SPRD_CPUFREQ_BOOST_DURATION	(60ul * HZ)
++
++struct cluster_prop {
++	char *name;
++	u32 *value;
++	void **ops;
++};
++
++static struct device *dev;
++static struct cluster_info *pclusters;
++static unsigned long boot_done_timestamp;
++
++/* Activate the stock firmware tables once, on request from userspace. */
++static DEFINE_MUTEX(sprd_enable_lock);
++static bool sprd_enable_attempted;
++static bool sprd_enabled;
++static u32 sprd_dvfs_flag;
++
++/* cluster common interface */
++static struct cluster_info *sprd_cluster_info(u32 cpu_idx)
++{
++	u32 index;
++
++	if (!pclusters || cpu_idx >= nr_cpu_ids)
++		return NULL;
++
++	index = topology_cluster_id(cpu_idx);
++
++	return pclusters + index;
++}
++
++static int sprd_cpufreq_boost_judge(struct cpufreq_policy *policy)
++{
++	struct cluster_info *cluster = policy->driver_data;
++
++	if (time_after(jiffies, boot_done_timestamp)) {
++		cluster->boost_enable = false;
++		pr_info("Disables boost it is %lu seconds after boot up\n",
++			SPRD_CPUFREQ_BOOST_DURATION / HZ);
++	}
++
++	if (cluster->boost_enable) {
++		if (policy->max >= policy->cpuinfo.max_freq)
++			return ON_BOOST;
++		cluster->boost_enable = false;
++		pr_info("Disables boost due to policy max(%d<%d)\n",
++			policy->max, policy->cpuinfo.max_freq);
++	}
++
++	return OUT_BOOST;
++}
++
++static int sprd_nvmem_info_read(struct device_node *node, const char *name, u32 *value)
++{
++	struct nvmem_cell *cell;
++	void *buf;
++	size_t len = 0;
++	int ret = 0;
++
++	cell = of_nvmem_cell_get(node, name);
++	if (IS_ERR(cell)) {
++		ret = PTR_ERR(cell);
++		if (ret == -EPROBE_DEFER)
++			pr_warn("cell for cpufreq not ready, retry\n");
++		else
++			pr_err("failed to get cell for cpufreq\n");
++
++		return ret;
++	}
++
++	buf = nvmem_cell_read(cell, &len);
++	if (IS_ERR(buf)) {
++		nvmem_cell_put(cell);
++		return PTR_ERR(buf);
++	}
++
++	if (len > sizeof(u32))
++		len = sizeof(u32);
++
++	memcpy(value, buf, len);
++
++	kfree(buf);
++	nvmem_cell_put(cell);
++
++	return 0;
++}
++
++static u32 sprd_cpufreq_get_debug_flag(void)
++{
++	struct device_node *cmdline_node;
++	const char *cmd_line, *dvfs_set;
++	u32 value = 0;
++	int ret;
++
++	cmdline_node = of_find_node_by_path("/chosen");
++	ret = of_property_read_string(cmdline_node, "bootargs", &cmd_line);
++	of_node_put(cmdline_node);
++
++	if (ret) {
++		pr_err("Fail to find cmdline bootargs property\n");
++		return 0;
++	}
++
++	dvfs_set = strstr(cmd_line, "androidboot.dvfs_set=0x");
++	if (!dvfs_set) {
++		pr_err("no property sprdboot.dvfs_set found\n");
++		return 0;
++	}
++
++	sscanf(dvfs_set, "androidboot.dvfs_set=0x%x", &value);
++
++	return value;
++}
++
++static void sprd_cluster_get_supply_mode(char *dcdc_supply)
++{
++	struct device_node *cmdline_node;
++	const char *cmd_line, *dcdc_type, *ver_str = "-v2";
++	int value = -1, ret;
++
++	cmdline_node = of_find_node_by_path("/chosen");
++	ret = of_property_read_string(cmdline_node, "bootargs", &cmd_line);
++	of_node_put(cmdline_node);
++
++	if (ret) {
++		pr_err("Fail to find cmdline bootargs property\n");
++		return;
++	}
++
++	dcdc_type = strstr(cmd_line, "power.from.extern=");
++	if (!dcdc_type) {
++		pr_info("no property power.from.extern found\n");
++		return;
++	}
++
++	sscanf(dcdc_type, "power.from.extern=%d", &value);
++	if (value)
++		return;
++
++	strcat(dcdc_supply, ver_str);
++}
++
++static int sprd_policy_build_table(struct cpufreq_policy *policy, struct device *cpu)
++{
++	struct cluster_info *cluster = policy->driver_data;
++	u64 freq, vol, prev_freq = 0;
++	int i, ret;
++
++	/* W202DS and MU300 both use the initial firmware table here. The
++	 * stock SoC thermal zone limits the policy through frequency QoS.
++	 */
++	ret = cluster->table_update(cluster->id, DVFS_TEMP_LOW_LIMIT,
++				    &cluster->table_entry_num);
++	if (ret)
++		return ret;
++
++	if (!cluster->table_entry_num || cluster->table_entry_num > 32)
++		return -EINVAL;
++
++	dev_dbg(dev, "%s: cluster %u dvfs table entry num is %u\n", __func__, cluster->id, cluster->table_entry_num);
++
++	for (i = 0; i < cluster->table_entry_num; ++i) {
++		ret = cluster->pair_get(cluster->id, i, &freq, &vol);
++		if (ret) {
++			dev_err(dev, "%s: get cluster %u index %u pair error\n", __func__, cluster->id, i);
++			return -EINVAL;
++		}
++
++		/* cpufreq table order must match the firmware's index. */
++		if (freq <= prev_freq || freq % 1000 || freq / 1000 >= CPUFREQ_TABLE_END ||
++		    !vol || vol > U32_MAX)
++			return -EINVAL;
++		prev_freq = freq;
++
++		dev_info(dev, "%s: add %lluHz/%lluuV to opp\n", __func__, freq, vol);
++
++		ret = dev_pm_opp_add(cpu, freq, vol);
++		if (ret)
++			return ret;
++	}
++
++	ret = dev_pm_opp_init_cpufreq_table(cpu, &policy->freq_table);
++	if (ret)
++		return ret;
++
++	policy->suspend_freq = policy->freq_table[0].frequency;
++
++	return 0;
++}
++
++/* sprd_cpufreq_driver interface */
++static int sprd_cpufreq_init(struct cpufreq_policy *policy)
++{
++	struct device *cpu = get_cpu_device(policy->cpu);
++	struct cluster_info *cluster;
++	unsigned int cpumask;
++	cpumask_t cluster_cpumask;
++	u64 freq = 0;
++	int ret;
++
++	cluster = sprd_cluster_info(policy->cpu);
++	if (!cpu || !cluster || !cluster->freq_get || !cluster->dvfs_enable) {
++		dev_err(dev, "%s: get cpu %u cluster info error\n", __func__, policy->cpu);
++		return -EINVAL;
++	}
++
++	mutex_lock(&cluster->mutex);
++
++	/* CPUs in the same cluster share same clock and power domain */
++	ret = of_property_read_u32(cluster->node, "sprd,cluster-cpumask",
++				   &cpumask);
++	if (ret) {
++		dev_err(dev, "%s: cpufreq cluster cpumask read fail", __func__);
++		goto unlock_ret;
++	}
++
++	cpumask_clear(&cluster_cpumask);
++	cluster_cpumask.bits[0] = (unsigned long)cpumask;
++	cpumask_or(policy->cpus, policy->cpus, &cluster_cpumask);
++
++	/* init other cpu policy link in same cluster */
++	policy->dvfs_possible_from_any_cpu = true;
++
++	policy->transition_delay_us = cluster->transition_delay;
++	policy->driver_data = cluster;
++
++	/* init dvfs table use current temp */
++	ret = sprd_policy_build_table(policy, cpu);
++	if (ret) {
++		dev_err(dev, "%s: build cluster %u table error %d\n", __func__, cluster->id, ret);
++		goto remove_opps;
++	}
++
++	/* Read the inherited rate, then enable the DVFS controller. */
++	ret = cluster->freq_get(cluster->id, &freq);
++	if (ret)
++		goto remove_opps;
++
++	policy->cur = div_u64(freq, 1000);
++	if (cpufreq_frequency_table_get_index(policy, policy->cur) < 0) {
++		dev_err(dev, "cluster %u: inherited %u kHz is outside the firmware table\n",
++			cluster->id, policy->cur);
++		ret = -ERANGE;
++		goto remove_opps;
++	}
++
++	ret = cluster->dvfs_enable(cluster->id);
++	if (ret)
++		goto remove_opps;
++	mutex_unlock(&cluster->mutex);
++	return 0;
++
++remove_opps:
++	if (policy->freq_table)
++		dev_pm_opp_free_cpufreq_table(cpu, &policy->freq_table);
++	dev_pm_opp_remove_all_dynamic(cpu);
++	policy->driver_data = NULL;
++unlock_ret:
++	mutex_unlock(&cluster->mutex);
++	return ret;
++}
++
++static void sprd_cpufreq_exit(struct cpufreq_policy *policy)
++{
++	struct cluster_info *cluster;
++	struct device *cpu;
++
++	cluster = (struct cluster_info *)policy->driver_data;
++	if (!cluster) {
++		dev_err(dev, "%s: policy is not init\n", __func__);
++		return;
++	}
++
++	cpu = get_cpu_device(policy->cpu);
++	if (!cpu) {
++		dev_err(dev, "%s: get cpu %u device error\n", __func__, policy->cpu);
++		return;
++	}
++
++	mutex_lock(&cluster->mutex);
++
++	dev_pm_opp_free_cpufreq_table(cpu, &policy->freq_table);
++	dev_pm_opp_remove_all_dynamic(cpu);
++
++	policy->driver_data = NULL;
++
++	mutex_unlock(&cluster->mutex);
++}
++
++static int sprd_cpufreq_table_verify(struct cpufreq_policy_data *policy_data)
++{
++	return cpufreq_generic_frequency_table_verify(policy_data);
++}
++
++static int sprd_cpufreq_set_target_index(struct cpufreq_policy *policy, u32 index)
++{
++	struct cluster_info *cluster;
++	unsigned int freq;
++	int ret;
++
++	cluster = (struct cluster_info *)policy->driver_data;
++	if (!cluster || !cluster->freq_set) {
++		dev_err(dev, "%s: policy is not init\n", __func__);
++		return -EINVAL;
++	}
++
++	if (cluster->boost_enable) {
++		ret = sprd_cpufreq_boost_judge(policy);
++		if (ret == ON_BOOST)
++			return 0;
++	}
++
++	mutex_lock(&cluster->mutex);
++
++	if (index >= cluster->table_entry_num) {
++		dev_err(dev, "%s: cluster %u index %u is error\n", __func__, cluster->id, index);
++		mutex_unlock(&cluster->mutex);
++		return -EINVAL;
++	}
++
++	ret = cluster->freq_set(cluster->id, index);
++	if (ret) {
++		dev_err(dev, "%s: set cluster %u index %u error(%d)\n", __func__, cluster->id, index, ret);
++		mutex_unlock(&cluster->mutex);
++		return -EINVAL;
++	}
++
++	freq = policy->freq_table[index].frequency;
++
++	arch_set_freq_scale(policy->related_cpus, freq, policy->cpuinfo.max_freq);
++
++	mutex_unlock(&cluster->mutex);
++
++	return 0;
++}
++
++static u32 sprd_cpufreq_get(u32 cpu)
++{
++	struct cluster_info *cluster;
++	u64 freq;
++	int ret;
++
++	cluster = sprd_cluster_info(cpu);
++	if (!cluster || !cluster->freq_get) {
++		dev_err(dev, "%s: get cpu %u cluster info error\n", __func__, cpu);
++		return 0;
++	}
++
++	mutex_lock(&cluster->mutex);
++
++	ret = cluster->freq_get(cluster->id, &freq);
++	if (ret) {
++		dev_err(dev, "%s: get cluster %u current freq error\n", __func__, cluster->id);
++		mutex_unlock(&cluster->mutex);
++		return 0;
++	}
++
++	mutex_unlock(&cluster->mutex);
++
++	do_div(freq, 1000); /* from Hz to KHz */
++	return (u32)freq;
++}
++
++static int sprd_cpufreq_suspend(struct cpufreq_policy *policy)
++{
++	struct cluster_info *cluster = policy->driver_data;
++
++	if (!strcmp(policy->governor->name, "userspace")) {
++		dev_info(dev, "%s: do nothing for governor-%s\n", __func__, policy->governor->name);
++		return 0;
++	}
++
++	if (cluster->boost_enable) {
++		cluster->boost_enable = false;
++		sprd_cpufreq_set_target_index(policy, 0);
++	}
++
++	return cpufreq_generic_suspend(policy);
++}
++
++static int sprd_cpufreq_resume(struct cpufreq_policy *policy)
++{
++	if (!strcmp(policy->governor->name, "userspace")) {
++		dev_info(dev, "%s: do nothing for governor-%s\n", __func__, policy->governor->name);
++		return 0;
++	}
++
++	return cpufreq_generic_suspend(policy);
++}
++
++static int sprd_cpufreq_online(struct cpufreq_policy *policy)
++{
++	return 0;
++}
++
++static int sprd_cpufreq_offline(struct cpufreq_policy *policy)
++{
++	return 0;
++}
++
++/* MU300: read-only view of the firmware's table (kanoqwq/mu300-linux@3386928) */
++static ssize_t show_scaling_voltage_table(struct cpufreq_policy *policy, char *buf)
++{
++	struct cluster_info *cluster = policy->driver_data;
++	u64 freq, volt;
++	int i, ret, len = 0;
++
++	if (!cluster || !cluster->pair_get)
++		return -ENODEV;
++	mutex_lock(&cluster->mutex);
++	for (i = 0; i < cluster->table_entry_num && len < PAGE_SIZE - 64; i++) {
++		ret = cluster->pair_get(cluster->id, i, &freq, &volt);
++		if (ret) {
++			len = -EIO;
++			break;
++		}
++		len += sysfs_emit_at(buf, len, "%llu %llu\n", freq / 1000, volt);
++	}
++	mutex_unlock(&cluster->mutex);
++	return len;
++}
++cpufreq_freq_attr_ro(scaling_voltage_table);
++
++static ssize_t show_scaling_voltage_domain(struct cpufreq_policy *policy, char *buf)
++{
++	struct cluster_info *cluster = policy->driver_data;
++
++	if (!cluster)
++		return -ENODEV;
++	return sysfs_emit(buf, "%u\n", cluster->id);
++}
++cpufreq_freq_attr_ro(scaling_voltage_domain);
++
++static struct freq_attr *sprd_cpufreq_attr[] = {
++	&cpufreq_freq_attr_scaling_available_freqs,
++	&scaling_voltage_table, &scaling_voltage_domain, NULL,
++};
++
++static struct cpufreq_driver sprd_cpufreq_driver = {
++	.name = "sprd-cpufreq-v2",
++	.flags = CPUFREQ_HAVE_GOVERNOR_PER_POLICY |
++		 CPUFREQ_IS_COOLING_DEV,
++	.init = sprd_cpufreq_init,
++	.exit = sprd_cpufreq_exit,
++	.verify = sprd_cpufreq_table_verify,
++	.target_index = sprd_cpufreq_set_target_index,
++	.get = sprd_cpufreq_get,
++	.suspend = sprd_cpufreq_suspend,
++	.resume = sprd_cpufreq_resume,
++	.online = sprd_cpufreq_online,
++	.offline = sprd_cpufreq_offline,
++	.register_em = cpufreq_register_em_with_opp,
++	.attr = sprd_cpufreq_attr,
++};
++
++/* init inerface */
++static int sprd_cluster_props_init(struct cluster_info *cluster)
++{
++	int (*ops)(u32 id, u32 val);
++	struct cluster_prop *p;
++	struct device_node *hwf;
++	int i, ret;
++	char dcdc_supply[32] = "sprd,pmic-type";
++	struct cluster_prop props[] = {
++		{
++			.name = "sprd,voltage-step",
++			.value = &cluster->voltage_step,
++			.ops = (void **)&cluster->step_set,
++		}, {
++			.name = "sprd,voltage-margin",
++			.value = &cluster->voltage_margin,
++			.ops = (void **)&cluster->margin_set,
++		}, {
++			.name = "sprd,transition-delay",
++			.value = &cluster->transition_delay,
++			.ops = NULL,
++		}
++	};
++
++	for (i = 0; i < ARRAY_SIZE(props); ++i) {
++		p = props + i;
++		ops = p->ops ? *p->ops : NULL;
++
++		ret = of_property_read_u32(cluster->node, p->name, p->value);
++		if (ret) {
++			dev_warn(dev, "%s: get cluster %u '%s' value error\n", __func__, cluster->id, p->name);
++			*p->value = 0U;
++			continue;
++		}
++
++		ret = ops ? ops(cluster->id, *p->value) : 0;
++		if (ret) {
++			dev_err(dev, "%s: set cluster %u '%s' value error\n", __func__, cluster->id, p->name);
++			return -EINVAL;
++		}
++	}
++
++	if (of_property_read_bool(cluster->node, "sprd,multi-supply"))
++		sprd_cluster_get_supply_mode(dcdc_supply);
++
++	dev_info(dev, "%s: cluster %u dcdc supply[%s]\n", __func__, cluster->id, dcdc_supply);
++
++	ret = of_property_read_u32(cluster->node, dcdc_supply, &cluster->pmic_type);
++	if (!ret) {
++		ret = cluster->pmic_set(cluster->id, cluster->pmic_type);
++		if (ret) {
++			dev_err(dev, "%s: set cluster %u 'pmic-type' value error\n", __func__, cluster->id);
++			return -EINVAL;
++		}
++	}
++
++	if (cluster->id == 0) {
++		ret = cluster->dvfs_debug_init();
++		if (ret) {
++			pr_err("dvfs debug init error\n");
++			return ret;
++		}
++	}
++
++	ret = of_property_match_string(cluster->node, "nvmem-cell-names", "dvfs_bin");
++	if (ret == -EINVAL) { /* No definition is allowed */
++		dev_warn(dev, "%s: Warning: no 'dvfs_bin' appointed\n", __func__);
++		cluster->bin = 0U;
++	} else {
++		ret = sprd_nvmem_info_read(cluster->node, "dvfs_bin", &cluster->bin);
++		if (ret) {
++			dev_err(dev, "%s: error in reading dvfs bin value\n", __func__);
++			return ret;
++		}
++
++		ret = cluster->bin_set(cluster->id, cluster->bin);
++		if (ret) {
++			dev_err(dev, "%s: set cluster %u 'binning' value error\n", __func__, cluster->id);
++			return -EINVAL;
++		}
++	}
++
++	if (of_property_read_bool(cluster->node, "sprd,multi-version")) {
++		hwf = of_find_node_by_path("/hwfeature/auto");
++		if (IS_ERR_OR_NULL(hwf)) {
++			dev_err(dev, "%s: no hwfeature/auto node found\n", __func__);
++			return PTR_ERR(hwf);
++		}
++
++		cluster->version = (u64 *)of_get_property(hwf, "efuse", NULL);
++		ret = cluster->version_set(cluster->id, cluster->version);
++		if (ret) {
++			dev_err(dev, "%s: set cluster %u 'version' value error\n", __func__, cluster->id);
++			return -EINVAL;
++		}
++	}
++
++	if (of_property_read_bool(cluster->node, "sprd,cpufreq-boost"))
++		cluster->boost_enable = true;
++
++	return 0;
++}
++
++static int sprd_cluster_ops_init(struct cluster_info *cluster)
++{
++	struct sprd_sip_svc_dvfs_ops *ops;
++	struct sprd_sip_svc_handle *sip;
++
++	sip = sprd_sip_svc_get_handle();
++	if (!sip) {
++		dev_err(dev, "%s: get sip error\n", __func__);
++		return -EINVAL;
++	}
++
++	ops = &sip->dvfs_ops;
++
++	cluster->dvfs_enable = ops->dvfs_enable;
++	cluster->table_update = ops->table_update;
++	cluster->step_set = ops->step_set;
++	cluster->margin_set = ops->margin_set;
++	cluster->freq_set = ops->freq_set;
++	cluster->freq_get = ops->freq_get;
++	cluster->pair_get = ops->pair_get;
++	cluster->pmic_set = ops->pmic_set;
++	cluster->bin_set = ops->bin_set;
++	cluster->version_set = ops->version_set;
++	cluster->dvfs_init = ops->dvfs_init;
++	cluster->dvfs_debug_init = ops->dvfs_debug_init;
++
++	return 0;
++}
++
++static struct device_node *sprd_cluster_node_init(u32 cpu_idx)
++{
++	struct device *cpu_dev;
++
++	cpu_dev = get_cpu_device(cpu_idx);
++	if (!cpu_dev)
++		return NULL;
++
++	return of_parse_phandle(cpu_dev->of_node, "cpufreq-data-v1", 0);
++}
++
++static int sprd_cluster_info_init(struct cluster_info *clusters)
++{
++	struct cluster_info *cluster;
++	int cpu, ret;
++
++	for_each_possible_cpu(cpu) {
++		cluster = clusters + topology_cluster_id(cpu);
++		if (cluster->node) {
++			dev_dbg(dev, "%s: cluster %u info is also init\n", __func__, cluster->id);
++			continue;
++		}
++
++		cluster->node = sprd_cluster_node_init(cpu);
++		if (!cluster->node) {
++			dev_err(dev, "%s: init cluster %u node error\n", __func__, cluster->id);
++			return -EINVAL;
++		}
++
++		cluster->id = topology_cluster_id(cpu);
++
++		mutex_init(&cluster->mutex);
++
++		ret = sprd_cluster_ops_init(cluster);
++		if (ret) {
++			dev_err(dev, "%s: init cluster %u ops error\n", __func__, cluster->id);
++			return -EINVAL;
++		}
++
++		ret = sprd_cluster_props_init(cluster);
++		if (ret) {
++			dev_err(dev, "%s: init cluster %u props error\n", __func__, cluster->id);
++			return ret;
++		}
++
++	}
++
++	return 0;
++}
++
++static int sprd_cpufreq_probe(struct platform_device *pdev)
++{
++	if (!of_machine_is_compatible("sprd,ums9620"))
++		return -ENODEV;
++
++	mutex_lock(&sprd_enable_lock);
++	if (dev) {
++		mutex_unlock(&sprd_enable_lock);
++		return -EBUSY;
++	}
++	sprd_dvfs_flag = sprd_cpufreq_get_debug_flag();
++	if (sprd_dvfs_flag) {
++		mutex_unlock(&sprd_enable_lock);
++		return -ENODEV;
++	}
++	dev = &pdev->dev;
++	mutex_unlock(&sprd_enable_lock);
++
++	dev_info(dev, "CPU DVFS waiting for explicit activation at stock voltage\n");
++	return 0;
++}
++
++static int sprd_validate_rg556(void)
++{
++	static const u32 masks[] = { 0x0f, 0x70, 0x80 };
++	struct sprd_sip_svc_handle *sip = sprd_sip_svc_get_handle();
++	struct thermal_zone_device *zone;
++	int cpu, temp, ret;
++
++	if (!sip || sip->dvfs_ops.rev.major_ver == U32_MAX)
++		return -EOPNOTSUPP;
++	if (num_possible_cpus() != 8 || num_online_cpus() != 8)
++		return -EINVAL;
++
++	for_each_possible_cpu(cpu) {
++		struct device_node *node = sprd_cluster_node_init(cpu);
++		int cluster = topology_cluster_id(cpu);
++		u32 mask;
++
++		ret = of_property_read_u32(node, "sprd,cluster-cpumask", &mask);
++		of_node_put(node);
++		if (ret || cluster < 0 || cluster >= ARRAY_SIZE(masks) ||
++		    mask != masks[cluster] || !(mask & BIT(cpu)))
++			return -EINVAL;
++	}
++
++	zone = thermal_zone_get_zone_by_name("soc-thmzone");
++	if (IS_ERR(zone))
++		return PTR_ERR(zone);
++	ret = thermal_zone_get_temp(zone, &temp);
++	if (ret)
++		return ret;
++	/* Activate below the first stock passive trip. */
++	return temp < 70000 ? 0 : -EBUSY;
++}
++
++/* the vendor probe's tail: DVFS_INIT with FLAG, then the cpufreq driver */
++static int sprd_dvfs_start(u32 flag)
++{
++	int ret;
++
++	pclusters = devm_kcalloc(dev, 3, sizeof(*pclusters), GFP_KERNEL);
++	if (!pclusters)
++		return -ENOMEM;
++
++	boot_done_timestamp = jiffies + SPRD_CPUFREQ_BOOST_DURATION;
++	ret = sprd_cluster_info_init(pclusters);
++	if (ret)
++		return ret;
++
++	ret = pclusters->dvfs_init(flag);
++
++	if (ret) {
++		dev_err(dev, "%s: init dvfs device error\n", __func__);
++		return -EINVAL;
++	}
++
++	ret = cpufreq_register_driver(&sprd_cpufreq_driver);
++	if (ret)
++		dev_err(dev, "%s: register cpufreq driver error\n", __func__);
++	else
++		dev_info(dev, "%s: register cpufreq driver success\n", __func__);
++
++	return ret;
++}
++
++static int sprd_enable_set(const char *val, const struct kernel_param *kp)
++{
++	bool enable;
++	int ret;
++
++	if (system_state != SYSTEM_RUNNING || !capable(CAP_SYS_ADMIN))
++		return -EPERM;
++	ret = kstrtobool(val, &enable);
++	if (ret || !enable)
++		return -EINVAL;
++
++	mutex_lock(&sprd_enable_lock);
++	if (!dev) {
++		ret = -ENODEV;
++		goto unlock;
++	}
++	if (sprd_enable_attempted) {
++		ret = -EBUSY;
++		goto unlock;
++	}
++
++	ret = sprd_validate_rg556();
++	if (ret)
++		goto unlock;
++
++	sprd_enable_attempted = true;
++	ret = sprd_dvfs_start(sprd_dvfs_flag);
++	WRITE_ONCE(sprd_enabled, !ret);
++unlock:
++	mutex_unlock(&sprd_enable_lock);
++	return ret;
++}
++
++static int sprd_enable_get(char *buf, const struct kernel_param *kp)
++{
++	return sysfs_emit(buf, "%u\n", READ_ONCE(sprd_enabled));
++}
++
++static const struct kernel_param_ops sprd_enable_ops = {
++	.set = sprd_enable_set,
++	.get = sprd_enable_get,
++};
++
++module_param_cb(enable, &sprd_enable_ops, NULL, 0600);
++MODULE_PARM_DESC(enable, "Start stock CPU DVFS once after boot");
++
++static const struct of_device_id sprd_cpufreq_of_match[] = {
++	{
++		.compatible = "sprd,cpufreq-v2",
++	},
++	{
++		/* Sentinel */
++	},
++};
++
++static struct platform_driver sprd_cpufreq_platform_driver = {
++	.driver = {
++		.name = "sprd-cpufreq-v2",
++		.of_match_table = sprd_cpufreq_of_match,
++		.suppress_bind_attrs = true,	/* MU300: no unbind - DVFS_INIT runs once per boot */
++	},
++	.probe = sprd_cpufreq_probe,
++};
++
++static int __init sprd_cpufreq_platform_driver_register(void)
++{
++	return platform_driver_register(&sprd_cpufreq_platform_driver);
++}
++
++device_initcall(sprd_cpufreq_platform_driver_register);
++
++MODULE_DESCRIPTION("sprd cpufreq v2 driver");
++MODULE_LICENSE("GPL v2");
+diff --git a/drivers/cpufreq/sprd-cpufreq-v2.h b/drivers/cpufreq/sprd-cpufreq-v2.h
+new file mode 100644
+index 000000000..ef84f24e2
+--- /dev/null
++++ b/drivers/cpufreq/sprd-cpufreq-v2.h
+@@ -0,0 +1,81 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++// Copyright (C) 2021 Unisoc, Inc.
++
++#ifndef __SPRD_CPUFREQ_V2_H__
++#define __SPRD_CPUFREQ_V2_H__
++
++#include <linux/arch_topology.h>
++#include <linux/cpu.h>
++#include <linux/cpufreq.h>
++#include <linux/debugfs.h>
++#include <linux/delay.h>
++#include <linux/device.h>
++#include <linux/errno.h>
++#include <linux/fs.h>
++#include <linux/io.h>
++#include <linux/jiffies.h>
++#include <linux/kernel.h>
++#include <linux/kthread.h>
++#include <linux/list.h>
++#include <linux/mutex.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_platform.h>
++#include <linux/platform_device.h>
++#include <linux/pm_opp.h>
++#include <linux/printk.h>
++#include <linux/proc_fs.h>
++#include <linux/random.h>
++#include <linux/regmap.h>
++#include <linux/slab.h>
++#include <linux/sched.h>
++#include <linux/sprd_sip_svc.h>
++#include <linux/topology.h>
++#include <linux/types.h>
++#include <linux/uaccess.h>
++#include <linux/workqueue.h>
++
++#define DVFS_TEMP_LOW_LIMIT		(-274) /* Degrees Celsius */
++
++struct cluster_info {
++	u32 id;
++
++	struct mutex mutex;
++	struct device_node *node;
++
++	int (*dvfs_init)(u32 flag);
++
++	int (*dvfs_debug_init)(void);
++
++	int (*dvfs_enable)(u32 cluster);
++
++	u32 voltage_step;
++	int (*step_set)(u32 cluster, u32 step);
++
++	u32 voltage_margin;
++	int (*margin_set)(u32 cluster, u32 margin);
++
++	u32 pmic_type;
++	int (*pmic_set)(u32 cluster, u32 num);
++
++	u32 bin;
++	int (*bin_set)(u32 cluster, u32 bin);
++
++	u64 *version;
++	int (*version_set)(u32 cluster, u64 *ver);
++
++	u32 transition_delay;
++
++	u32 table_entry_num;
++
++	bool boost_enable;
++
++	int (*table_update)(u32 cluster, u32 temp, u32 *num);
++
++	int (*freq_set)(u32 cluster, u32 index);
++	int (*freq_get)(u32 cluster, u64 *freq);
++	int (*pair_get)(u32 cluster, u32 index, u64 *freq, u64 *vol);
++
++};
++
++#endif /* __SPRD_CPUFREQ_V2_H__ */
+diff --git a/drivers/firmware/Kconfig b/drivers/firmware/Kconfig
+index bbd2155d8..28c49823d 100644
+--- a/drivers/firmware/Kconfig
++++ b/drivers/firmware/Kconfig
+@@ -299,4 +299,8 @@ source "drivers/firmware/smccc/Kconfig"
+ source "drivers/firmware/tegra/Kconfig"
+ source "drivers/firmware/xilinx/Kconfig"
+ 
++config SPRD_SIP_SVC
++	bool "Unisoc SIP services (DVFS through ATF)"
++	depends on ARCH_SPRD && ARM64 && HAVE_ARM_SMCCC
++
+ endmenu
+diff --git a/drivers/firmware/Makefile b/drivers/firmware/Makefile
+index 4ddec2820..b9a6f1161 100644
+--- a/drivers/firmware/Makefile
++++ b/drivers/firmware/Makefile
+@@ -38,3 +38,4 @@ obj-y				+= samsung/
+ obj-y				+= smccc/
+ obj-y				+= tegra/
+ obj-y				+= xilinx/
++obj-$(CONFIG_SPRD_SIP_SVC) += sprd_sip_svc.o
+diff --git a/drivers/firmware/sprd_sip_svc.c b/drivers/firmware/sprd_sip_svc.c
+new file mode 100644
+index 000000000..c8fa34c2d
+--- /dev/null
++++ b/drivers/firmware/sprd_sip_svc.c
+@@ -0,0 +1,771 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Copyright (C) 2012-2019 Spreadtrum Communications Inc.
++ *
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU General Public License
++ * as published by the Free Software Foundation; either version 2
++ * of the License, or (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ */
++
++#define pr_fmt(fmt) "sprd_sip: " fmt
++
++#include <linux/arm-smccc.h>
++#include <linux/errno.h>
++#include <linux/init.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/printk.h>
++#include <linux/sprd_sip_svc.h>
++#include <linux/string.h>
++#include <linux/types.h>
++
++/* SIP Function Identifier */
++
++/* SIP General */
++#define	SPRD_SIP_SVC_CALL_COUNT						\
++	ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,				\
++			   ARM_SMCCC_SMC_32,				\
++			   ARM_SMCCC_OWNER_SIP,				\
++			   0xFF00)
++
++#define	SPRD_SIP_SVC_UID						\
++	ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,				\
++			   ARM_SMCCC_SMC_32,				\
++			   ARM_SMCCC_OWNER_SIP,				\
++			   0xFF01)
++
++#define	SPRD_SIP_SVC_REV						\
++	ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,				\
++			   ARM_SMCCC_SMC_32,				\
++			   ARM_SMCCC_OWNER_SIP,				\
++			   0xFF03)
++
++/* SIP performance operations */
++#define	SPRD_SIP_SVC_PERF_REV						\
++	ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,				\
++			   ARM_SMCCC_SMC_32,				\
++			   ARM_SMCCC_OWNER_SIP,				\
++			   0x0100)
++
++#define	SPRD_SIP_SVC_PERF_SET_FREQ					\
++	ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,				\
++			   ARM_SMCCC_SMC_32,				\
++			   ARM_SMCCC_OWNER_SIP,				\
++			   0x0101)
++
++#define	SPRD_SIP_SVC_PERF_GET_FREQ					\
++	ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,				\
++			   ARM_SMCCC_SMC_32,				\
++			   ARM_SMCCC_OWNER_SIP,				\
++			   0x0102)
++
++#define	SPRD_SIP_SVC_PERF_SET_DIV					\
++	ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,				\
++			   ARM_SMCCC_SMC_32,				\
++			   ARM_SMCCC_OWNER_SIP,				\
++			   0x0103)
++
++#define	SPRD_SIP_SVC_PERF_GET_DIV					\
++	ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,				\
++			   ARM_SMCCC_SMC_32,				\
++			   ARM_SMCCC_OWNER_SIP,				\
++			   0x0104)
++
++#define	SPRD_SIP_SVC_PERF_SET_PARENT					\
++	ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,				\
++			   ARM_SMCCC_SMC_32,				\
++			   ARM_SMCCC_OWNER_SIP,				\
++			   0x0105)
++
++#define	SPRD_SIP_SVC_PERF_GET_PARENT					\
++	ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,				\
++			   ARM_SMCCC_SMC_32,				\
++			   ARM_SMCCC_OWNER_SIP,				\
++			   0x0106)
++
++/* SIP debug operations */
++#define SPRD_SIP_SVC_DBG_REV						\
++	ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,				\
++			   ARM_SMCCC_SMC_32,				\
++			   ARM_SMCCC_OWNER_SIP,				\
++			   0x0200)
++
++#define SPRD_SIP_SVC_DBG_SET_HANG_HDL_AARCH32				\
++	ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,				\
++			   ARM_SMCCC_SMC_32,				\
++			   ARM_SMCCC_OWNER_SIP,				\
++			   0x0201)
++
++#define SPRD_SIP_SVC_DBG_SET_HANG_HDL_AARCH64				\
++	ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,				\
++			   ARM_SMCCC_SMC_64,				\
++			   ARM_SMCCC_OWNER_SIP,				\
++			   0x0201)
++
++#define SPRD_SIP_SVC_DBG_GET_HANG_CTX_AARCH32				\
++	ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,				\
++			   ARM_SMCCC_SMC_32,				\
++			   ARM_SMCCC_OWNER_SIP,				\
++			   0x0202)
++
++#define SPRD_SIP_SVC_DBG_GET_HANG_CTX_AARCH64				\
++	ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,				\
++			   ARM_SMCCC_SMC_64,				\
++			   ARM_SMCCC_OWNER_SIP,				\
++			   0x0202)
++
++/* SIP storage operations */
++#define	SPRD_SIP_SVC_STORAGE_REV					\
++	ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,				\
++			   ARM_SMCCC_SMC_32,				\
++			   ARM_SMCCC_OWNER_SIP,				\
++			   0x0300)
++
++#if IS_ENABLED(CONFIG_SCSI_UFS_CRYPTO)
++#define SPRD_SIP_SVC_STORAGE_UFS_CRYPTO_ENABLE                          \
++	ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,				\
++			   ARM_SMCCC_SMC_32,				\
++			   ARM_SMCCC_OWNER_SIP,				\
++			   0x0301)
++
++#define SPRD_SIP_SVC_STORAGE_UFS_CRYPTO_DISABLE                         \
++	ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,				\
++			   ARM_SMCCC_SMC_32,				\
++			   ARM_SMCCC_OWNER_SIP,				\
++			   0x0302)
++#endif
++
++/* SIP power operations */
++#define SPRD_SIP_SVC_PWR_REV						\
++	ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,				\
++			   ARM_SMCCC_SMC_32,				\
++			   ARM_SMCCC_OWNER_SIP,				\
++			   0x0500)
++
++#define SPRD_SIP_SVC_PWR_GET_WAKEUP_SOURCE_GET				\
++	ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,				\
++			   ARM_SMCCC_SMC_32,				\
++			   ARM_SMCCC_OWNER_SIP,				\
++			   0x0501)
++
++#define SPRD_SIP_SVC_PWR_PDBG_INFO_GET					\
++	(ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,			\
++			   ARM_SMCCC_SMC_32,				\
++			   ARM_SMCCC_OWNER_SIP,				\
++			   0x0502))
++
++/* SIP dvfs operations */
++#define SPRD_SIP_SVC_DVFS_REV						\
++	(ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,			\
++			   ARM_SMCCC_SMC_32,				\
++			   ARM_SMCCC_OWNER_SIP,				\
++			   0x0600))
++
++#define SPRD_SIP_SVC_DVFS_ENABLE					\
++	(ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,			\
++			   ARM_SMCCC_SMC_32,				\
++			   ARM_SMCCC_OWNER_SIP,				\
++			   0x0601))
++
++#define SPRD_SIP_SVC_DVFS_TABLE_UPDATE					\
++	(ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,			\
++			   ARM_SMCCC_SMC_32,				\
++			   ARM_SMCCC_OWNER_SIP,				\
++			   0x0602))
++
++#define SPRD_SIP_SVC_DVFS_STEP_SET					\
++	(ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,			\
++			   ARM_SMCCC_SMC_32,				\
++			   ARM_SMCCC_OWNER_SIP,				\
++			   0x0603))
++
++#define SPRD_SIP_SVC_DVFS_MARGIN_SET					\
++	(ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,			\
++			   ARM_SMCCC_SMC_32,				\
++			   ARM_SMCCC_OWNER_SIP,				\
++			   0x0604))
++
++#define SPRD_SIP_SVC_DVFS_FREQ_SET					\
++	(ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,			\
++			   ARM_SMCCC_SMC_32,				\
++			   ARM_SMCCC_OWNER_SIP,				\
++			   0x0605))
++
++#define SPRD_SIP_SVC_DVFS_FREQ_GET					\
++	(ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,			\
++			   ARM_SMCCC_SMC_32,				\
++			   ARM_SMCCC_OWNER_SIP,				\
++			   0x0606))
++
++#define SPRD_SIP_SVC_DVFS_PAIR_GET					\
++	(ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,			\
++			   ARM_SMCCC_SMC_32,				\
++			   ARM_SMCCC_OWNER_SIP,				\
++			   0x0607))
++
++#define SPRD_SIP_SVC_DVFS_PMIC_SET					\
++	(ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,			\
++			   ARM_SMCCC_SMC_32,				\
++			   ARM_SMCCC_OWNER_SIP,				\
++			   0x0608))
++
++#define SPRD_SIP_SVC_DVFS_BIN_SET					\
++	(ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,			\
++			   ARM_SMCCC_SMC_32,				\
++			   ARM_SMCCC_OWNER_SIP,				\
++			   0x0609))
++
++#define SPRD_SIP_SVC_DVFS_VERSION_SET					\
++	(ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,			\
++			   ARM_SMCCC_SMC_32,				\
++			   ARM_SMCCC_OWNER_SIP,				\
++			   0x060a))
++
++#define SPRD_SIP_SVC_DVFS_INIT						\
++	(ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,			\
++			   ARM_SMCCC_SMC_32,				\
++			   ARM_SMCCC_OWNER_SIP,				\
++			   0x060b))
++
++#define SPRD_SIP_SVC_DVFS_DEBUG_INIT					\
++	(ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,			\
++			   ARM_SMCCC_SMC_32,				\
++			   ARM_SMCCC_OWNER_SIP,				\
++			   0x060c))
++
++/* SIP npu operations */
++#define SPRD_SIP_SVC_NPU_REV						\
++	(ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,			\
++			   ARM_SMCCC_SMC_32,				\
++			   ARM_SMCCC_OWNER_SIP,				\
++			   0x0700))
++
++#define SPRD_SIP_SVC_NPU_SET_FREQ					\
++	(ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,			\
++			   ARM_SMCCC_SMC_32,				\
++			   ARM_SMCCC_OWNER_SIP,				\
++			   0x0701))
++
++#define SPRD_SIP_SVC_NPU_DISABLE_IDLE					\
++	(ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,			\
++			   ARM_SMCCC_SMC_32,				\
++			   ARM_SMCCC_OWNER_SIP,				\
++			   0x0702))
++
++#define SPRD_SIP_SVC_NPU_GET_MAX_STATE					\
++	(ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,			\
++			   ARM_SMCCC_SMC_32,				\
++			   ARM_SMCCC_OWNER_SIP,				\
++			   0x0703))
++
++#define SPRD_SIP_SVC_NPU_GET_OPP					\
++	(ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,			\
++			   ARM_SMCCC_SMC_32,				\
++			   ARM_SMCCC_OWNER_SIP,				\
++			   0x0704))
++
++
++#define SPRD_SIP_SVC_NPU_SET_VOLTS					\
++	(ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,			\
++			   ARM_SMCCC_SMC_32,				\
++			   ARM_SMCCC_OWNER_SIP,				\
++			   0x0705))
++
++#define SPRD_SIP_RET_UNK	0xFFFFFFFFUL
++
++static struct sprd_sip_svc_handle sprd_sip_svc_handle = {};
++
++static int sprd_sip_remap_err(unsigned long err)
++{
++	switch (err) {
++	case 0:
++		return 0;
++
++	case SPRD_SIP_RET_UNK:
++		return -EINVAL;
++
++	default:
++		return -EINVAL;
++	}
++}
++
++struct sprd_sip_svc_handle *sprd_sip_svc_get_handle(void)
++{
++	return &sprd_sip_svc_handle;
++}
++EXPORT_SYMBOL(sprd_sip_svc_get_handle);
++
++static int sprd_sip_svc_perf_set_freq(u32 id, u32 parent_id, u32 freq)
++{
++	struct arm_smccc_res res;
++
++	arm_smccc_smc(SPRD_SIP_SVC_PERF_SET_FREQ,
++			id, parent_id, freq, 0, 0, 0, 0, &res);
++
++	return sprd_sip_remap_err(res.a0);
++}
++
++static int sprd_sip_svc_perf_get_freq(u32 id, u32 parent_id, u32 *p_freq)
++{
++	struct arm_smccc_res res;
++
++	arm_smccc_smc(SPRD_SIP_SVC_PERF_GET_FREQ,
++			id, parent_id, 0, 0, 0, 0, 0, &res);
++
++	if (p_freq != NULL)
++		*p_freq = res.a1;
++
++	return sprd_sip_remap_err(res.a0);
++}
++
++static int sprd_sip_svc_perf_set_div(u32 id, u32 div)
++{
++	struct arm_smccc_res res;
++
++	arm_smccc_smc(SPRD_SIP_SVC_PERF_SET_DIV,
++			id, div, 0, 0, 0, 0, 0, &res);
++
++	return sprd_sip_remap_err(res.a0);
++}
++
++static int sprd_sip_svc_perf_get_div(u32 id, u32 *p_div)
++{
++	struct arm_smccc_res res;
++
++	arm_smccc_smc(SPRD_SIP_SVC_PERF_GET_DIV,
++			id, 0, 0, 0, 0, 0, 0, &res);
++
++	if (p_div != NULL)
++		*p_div = res.a1;
++
++	return sprd_sip_remap_err(res.a0);
++}
++
++static int sprd_sip_svc_perf_set_parent(u32 id, u32 parent_id)
++{
++	struct arm_smccc_res res;
++
++	arm_smccc_smc(SPRD_SIP_SVC_PERF_SET_PARENT,
++			id, parent_id, 0, 0, 0, 0, 0, &res);
++
++	return sprd_sip_remap_err(res.a0);
++}
++
++static int sprd_sip_svc_perf_get_parent(u32 id, u32 *p_parent_id)
++{
++	struct arm_smccc_res res;
++
++	arm_smccc_smc(SPRD_SIP_SVC_PERF_GET_PARENT,
++			id, 0, 0, 0, 0, 0, 0, &res);
++
++	if (p_parent_id != NULL)
++		*p_parent_id = res.a1;
++
++	return sprd_sip_remap_err(res.a0);
++}
++
++static int sprd_sip_svc_dbg_set_hang_hdl(uintptr_t hdl,
++					 uintptr_t pgd,
++					 unsigned long level)
++{
++	struct arm_smccc_res res;
++	pr_notice("hdl for sprd svc sip : func_addr = 0x%lx, pdg = 0x%lx, level = 0x%lx\n",
++		  hdl, pgd, level);
++#ifdef CONFIG_ARM64
++	arm_smccc_smc(SPRD_SIP_SVC_DBG_SET_HANG_HDL_AARCH64,
++		      hdl, pgd, level, 0, 0, 0, 0, &res);
++#else
++	arm_smccc_smc(SPRD_SIP_SVC_DBG_SET_HANG_HDL_AARCH32,
++		      hdl, pgd, level, 0, 0, 0, 0, &res);
++#endif
++
++	return sprd_sip_remap_err(res.a0);
++}
++
++static int sprd_sip_svc_dbg_get_hang_ctx(unsigned long id, unsigned long core_id, uintptr_t *val)
++{
++	struct arm_smccc_res res;
++
++#ifdef CONFIG_ARM64
++	arm_smccc_smc(SPRD_SIP_SVC_DBG_GET_HANG_CTX_AARCH64,
++		      id, core_id, 0, 0, 0, 0, 0, &res);
++#else
++	arm_smccc_smc(SPRD_SIP_SVC_DBG_GET_HANG_CTX_AARCH32,
++		      id, core_id, 0, 0, 0, 0, 0, &res);
++#endif
++
++	if (val != NULL)
++		*val = res.a1;
++
++	return sprd_sip_remap_err(res.a0);
++}
++
++static int sprd_sip_svc_pwr_get_wakeup_source(u32 *major, u32 *second, u32 *thrid)
++{
++	struct arm_smccc_res res;
++
++	arm_smccc_smc(SPRD_SIP_SVC_PWR_GET_WAKEUP_SOURCE_GET, 0, 0, 0, 0, 0, 0, 0, &res);
++
++	if (major != NULL)
++		*major = res.a1;
++
++	if (second != NULL)
++		*second = res.a2;
++
++	if (thrid != NULL)
++		*thrid = res.a3;
++
++	return res.a0;
++}
++
++static u64 sprd_sip_svc_pwr_get_pdbg_info(u32 scene, u32 phase, u64 *r0, u64 *r1, u64 *r2, u64 *r3)
++{
++	struct arm_smccc_res res;
++
++	arm_smccc_smc(SPRD_SIP_SVC_PWR_PDBG_INFO_GET, scene, phase, 0, 0, 0, 0, 0, &res);
++
++	if (r0 != NULL)
++		*r0 = res.a0;
++
++	if (r1 != NULL)
++		*r1 = res.a1;
++
++	if (r2 != NULL)
++		*r2 = res.a2;
++
++	if (r3 != NULL)
++		*r3 = res.a3;
++
++	return res.a0;
++}
++
++static int sprd_sip_svc_dvfs_enable(u32 cluster)
++{
++	struct arm_smccc_res res;
++
++	arm_smccc_smc(SPRD_SIP_SVC_DVFS_ENABLE,
++		      cluster, 0, 0, 0, 0, 0, 0, &res);
++
++	return sprd_sip_remap_err(res.a0);
++}
++
++static int sprd_sip_svc_dvfs_table_update(u32 cluster, u32 temp, u32 *num)
++{
++	struct arm_smccc_res res;
++
++	arm_smccc_smc(SPRD_SIP_SVC_DVFS_TABLE_UPDATE,
++		      cluster, temp, 0, 0, 0, 0, 0, &res);
++
++	if (num)
++		*num = res.a1;
++
++	return sprd_sip_remap_err(res.a0);
++}
++
++static int sprd_sip_svc_dvfs_step_set(u32 cluster, u32 step)
++{
++	struct arm_smccc_res res;
++
++	arm_smccc_smc(SPRD_SIP_SVC_DVFS_STEP_SET,
++		      cluster, step, 0, 0, 0, 0, 0, &res);
++
++	return sprd_sip_remap_err(res.a0);
++}
++
++static int sprd_sip_svc_dvfs_margin_set(u32 cluster, u32 margin)
++{
++	struct arm_smccc_res res;
++
++	arm_smccc_smc(SPRD_SIP_SVC_DVFS_MARGIN_SET,
++		      cluster, margin, 0, 0, 0, 0, 0, &res);
++
++	return sprd_sip_remap_err(res.a0);
++}
++
++static int sprd_sip_svc_dvfs_freq_set(u32 cluster, u32 index)
++{
++	struct arm_smccc_res res;
++
++	arm_smccc_smc(SPRD_SIP_SVC_DVFS_FREQ_SET,
++		      cluster, index, 0, 0, 0, 0, 0, &res);
++
++	return res.a0;
++}
++
++static int sprd_sip_svc_dvfs_freq_get(u32 cluster, u64 *freq)
++{
++	struct arm_smccc_res res;
++
++	arm_smccc_smc(SPRD_SIP_SVC_DVFS_FREQ_GET,
++		      cluster, 0, 0, 0, 0, 0, 0, &res);
++
++	if (freq)
++		*freq = res.a1;
++
++	return sprd_sip_remap_err(res.a0);
++}
++
++static int sprd_sip_svc_dvfs_pair_get(u32 cluster, u32 index, u64 *freq, u64 *vol)
++{
++	struct arm_smccc_res res;
++
++	arm_smccc_smc(SPRD_SIP_SVC_DVFS_PAIR_GET,
++		      cluster, index, 0, 0, 0, 0, 0, &res);
++
++	if (freq)
++		*freq = res.a1;
++
++	if (vol)
++		*vol = res.a2;
++
++	return sprd_sip_remap_err(res.a0);
++}
++
++static int sprd_sip_svc_dvfs_pmic_set(u32 cluster, u32 num)
++{
++	struct arm_smccc_res res;
++
++	arm_smccc_smc(SPRD_SIP_SVC_DVFS_PMIC_SET,
++		      cluster, num, 0, 0, 0, 0, 0, &res);
++
++	return sprd_sip_remap_err(res.a0);
++}
++
++static int sprd_sip_svc_dvfs_bin_set(u32 cluster, u32 bin)
++{
++	struct arm_smccc_res res;
++
++	arm_smccc_smc(SPRD_SIP_SVC_DVFS_BIN_SET,
++		      cluster, bin, 0, 0, 0, 0, 0, &res);
++
++	return sprd_sip_remap_err(res.a0);
++}
++
++static int sprd_sip_svc_dvfs_version_set(u32 cluster, u64 *ver)
++{
++	struct arm_smccc_res res;
++
++	arm_smccc_smc(SPRD_SIP_SVC_DVFS_VERSION_SET,
++		      cluster, *ver, 0, 0, 0, 0, 0, &res);
++
++	return sprd_sip_remap_err(res.a0);
++}
++
++static int sprd_sip_svc_dvfs_init(u32 flag)
++{
++	struct arm_smccc_res res;
++
++	arm_smccc_smc(SPRD_SIP_SVC_DVFS_INIT,
++		      flag, 0, 0, 0, 0, 0, 0, &res);
++
++	return sprd_sip_remap_err(res.a0);
++}
++
++static int sprd_sip_svc_dvfs_debug_init(void)
++{
++	struct arm_smccc_res res;
++
++	arm_smccc_smc(SPRD_SIP_SVC_DVFS_DEBUG_INIT,
++		      0, 0, 0, 0, 0, 0, 0, &res);
++
++	return sprd_sip_remap_err(res.a0);
++}
++
++static int sprd_sip_svc_npu_set_freq(u32 freq)
++{
++	struct arm_smccc_res res;
++
++	arm_smccc_smc(SPRD_SIP_SVC_NPU_SET_FREQ,
++				freq, 0, 0, 0, 0, 0, 0, &res);
++
++	return sprd_sip_remap_err(res.a0);
++}
++
++static int sprd_sip_svc_npu_disable_idle(void)
++{
++	struct arm_smccc_res res;
++
++	arm_smccc_smc(SPRD_SIP_SVC_NPU_DISABLE_IDLE,
++				0, 0, 0, 0, 0, 0, 0, &res);
++
++	return sprd_sip_remap_err(res.a0);
++}
++
++static int sprd_sip_svc_npu_get_max_state(u32 *max_state)
++{
++	struct arm_smccc_res res;
++
++	arm_smccc_smc(SPRD_SIP_SVC_NPU_GET_MAX_STATE,
++				0, 0, 0, 0, 0, 0, 0, &res);
++
++	if (max_state)
++		*max_state = res.a1;
++
++	return sprd_sip_remap_err(res.a0);
++}
++
++static int sprd_sip_svc_npu_get_opp(u32 index, u32 *freq, u32 *volt)
++{
++	struct arm_smccc_res res;
++
++	arm_smccc_smc(SPRD_SIP_SVC_NPU_GET_OPP,
++				index, 0, 0, 0, 0, 0, 0, &res);
++
++	if (freq)
++		*freq = res.a1;
++	if (volt)
++		*volt = res.a2;
++
++	return sprd_sip_remap_err(res.a0);
++}
++
++static int sprd_sip_svc_npu_set_volts(u32 high_temp)
++{
++	struct arm_smccc_res res;
++
++	arm_smccc_smc(SPRD_SIP_SVC_NPU_SET_VOLTS,
++				high_temp, 0, 0, 0, 0, 0, 0, &res);
++
++	return sprd_sip_remap_err(res.a0);
++}
++
++#if IS_ENABLED(CONFIG_SCSI_UFS_CRYPTO)
++static int sprd_sip_svc_storage_ufs_crypto_enable(void)
++{
++	struct arm_smccc_res res;
++
++	arm_smccc_smc(SPRD_SIP_SVC_STORAGE_UFS_CRYPTO_ENABLE,
++			0, 0, 0, 0, 0, 0, 0, &res);
++
++	return res.a0;
++}
++
++static int sprd_sip_svc_storage_ufs_crypto_disable(void)
++{
++	struct arm_smccc_res res;
++
++	arm_smccc_smc(SPRD_SIP_SVC_STORAGE_UFS_CRYPTO_DISABLE,
++			0, 0, 0, 0, 0, 0, 0, &res);
++
++	return res.a0;
++}
++#endif
++
++static int __init sprd_sip_svc_init(void)
++{
++	int ret = 0;
++	struct arm_smccc_res res;
++
++	if (!of_machine_is_compatible("sprd,ums9620"))
++		return -ENODEV;
++
++	/* init perf_ops */
++	arm_smccc_smc(SPRD_SIP_SVC_PERF_REV, 0, 0, 0, 0, 0, 0, 0, &res);
++	sprd_sip_svc_handle.perf_ops.rev.major_ver = res.a0;
++	sprd_sip_svc_handle.perf_ops.rev.minor_ver = res.a1;
++
++	sprd_sip_svc_handle.perf_ops.set_freq = sprd_sip_svc_perf_set_freq;
++	sprd_sip_svc_handle.perf_ops.get_freq = sprd_sip_svc_perf_get_freq;
++
++	sprd_sip_svc_handle.perf_ops.set_div = sprd_sip_svc_perf_set_div;
++	sprd_sip_svc_handle.perf_ops.get_div = sprd_sip_svc_perf_get_div;
++
++	sprd_sip_svc_handle.perf_ops.set_parent = sprd_sip_svc_perf_set_parent;
++	sprd_sip_svc_handle.perf_ops.get_parent = sprd_sip_svc_perf_get_parent;
++
++	pr_notice("SPRD SIP SVC PERF:v%d.%d detected in firmware.\n",
++		sprd_sip_svc_handle.perf_ops.rev.major_ver,
++		sprd_sip_svc_handle.perf_ops.rev.minor_ver);
++
++	/* init debug_ops */
++	arm_smccc_smc(SPRD_SIP_SVC_DBG_REV, 0, 0, 0, 0, 0, 0, 0, &res);
++	sprd_sip_svc_handle.dbg_ops.rev.major_ver = res.a0;
++	sprd_sip_svc_handle.dbg_ops.rev.minor_ver = res.a1;
++
++	sprd_sip_svc_handle.dbg_ops.set_hang_hdl =
++				sprd_sip_svc_dbg_set_hang_hdl;
++	sprd_sip_svc_handle.dbg_ops.get_hang_ctx =
++				sprd_sip_svc_dbg_get_hang_ctx;
++
++	pr_notice("SPRD SIP SVC DBG:v%d.%d detected in firmware.\n",
++		sprd_sip_svc_handle.dbg_ops.rev.major_ver,
++		sprd_sip_svc_handle.dbg_ops.rev.minor_ver);
++
++	/* init pwr_ops */
++	arm_smccc_smc(SPRD_SIP_SVC_PWR_REV, 0, 0, 0, 0, 0, 0, 0, &res);
++	sprd_sip_svc_handle.pwr_ops.rev.major_ver = res.a0;
++	sprd_sip_svc_handle.pwr_ops.rev.minor_ver = res.a1;
++
++	sprd_sip_svc_handle.pwr_ops.get_wakeup_source = sprd_sip_svc_pwr_get_wakeup_source;
++	sprd_sip_svc_handle.pwr_ops.get_pdbg_info = sprd_sip_svc_pwr_get_pdbg_info;
++
++	/* init npu_ops */
++	arm_smccc_smc(SPRD_SIP_SVC_NPU_REV, 0, 0, 0, 0, 0, 0, 0, &res);
++	sprd_sip_svc_handle.npu_ops.rev.major_ver = (u32)(res.a0);
++	sprd_sip_svc_handle.npu_ops.rev.minor_ver = (u32)(res.a1);
++
++	sprd_sip_svc_handle.npu_ops.set_freq =
++				sprd_sip_svc_npu_set_freq;
++	sprd_sip_svc_handle.npu_ops.disable_idle =
++				sprd_sip_svc_npu_disable_idle;
++	sprd_sip_svc_handle.npu_ops.get_max_state =
++				sprd_sip_svc_npu_get_max_state;
++	sprd_sip_svc_handle.npu_ops.get_opp =
++				sprd_sip_svc_npu_get_opp;
++	sprd_sip_svc_handle.npu_ops.set_volts =
++				sprd_sip_svc_npu_set_volts;
++
++	pr_notice("SPRD SIP SVC NPU:v%d.%d detected in firmware.\n",
++		sprd_sip_svc_handle.npu_ops.rev.major_ver,
++		sprd_sip_svc_handle.npu_ops.rev.minor_ver);
++
++	/* init dvfs_ops */
++	arm_smccc_smc(SPRD_SIP_SVC_DVFS_REV, 0, 0, 0, 0, 0, 0, 0, &res);
++	sprd_sip_svc_handle.dvfs_ops.rev.major_ver = (u32)(res.a0);
++	sprd_sip_svc_handle.dvfs_ops.rev.minor_ver = (u32)(res.a1);
++
++	sprd_sip_svc_handle.dvfs_ops.dvfs_enable = sprd_sip_svc_dvfs_enable;
++	sprd_sip_svc_handle.dvfs_ops.table_update = sprd_sip_svc_dvfs_table_update;
++	sprd_sip_svc_handle.dvfs_ops.step_set = sprd_sip_svc_dvfs_step_set;
++	sprd_sip_svc_handle.dvfs_ops.margin_set = sprd_sip_svc_dvfs_margin_set;
++	sprd_sip_svc_handle.dvfs_ops.freq_set = sprd_sip_svc_dvfs_freq_set;
++	sprd_sip_svc_handle.dvfs_ops.freq_get = sprd_sip_svc_dvfs_freq_get;
++	sprd_sip_svc_handle.dvfs_ops.pair_get = sprd_sip_svc_dvfs_pair_get;
++	sprd_sip_svc_handle.dvfs_ops.pmic_set = sprd_sip_svc_dvfs_pmic_set;
++	sprd_sip_svc_handle.dvfs_ops.bin_set = sprd_sip_svc_dvfs_bin_set;
++	sprd_sip_svc_handle.dvfs_ops.version_set = sprd_sip_svc_dvfs_version_set;
++	sprd_sip_svc_handle.dvfs_ops.dvfs_init = sprd_sip_svc_dvfs_init;
++	sprd_sip_svc_handle.dvfs_ops.dvfs_debug_init = sprd_sip_svc_dvfs_debug_init;
++
++	pr_notice("SPRD SIP SVC DVFS:v%d.%d detected in firmware.\n",
++		  sprd_sip_svc_handle.dvfs_ops.rev.major_ver,
++		  sprd_sip_svc_handle.dvfs_ops.rev.minor_ver);
++
++	/* init storage_ops */
++	arm_smccc_smc(SPRD_SIP_SVC_STORAGE_REV, 0, 0, 0, 0, 0, 0, 0, &res);
++	sprd_sip_svc_handle.storage_ops.rev.major_ver = (u32)(res.a0);
++	sprd_sip_svc_handle.storage_ops.rev.minor_ver = (u32)(res.a1);
++
++#if IS_ENABLED(CONFIG_SCSI_UFS_CRYPTO)
++	sprd_sip_svc_handle.storage_ops.ufs_crypto_enable  = sprd_sip_svc_storage_ufs_crypto_enable;
++	sprd_sip_svc_handle.storage_ops.ufs_crypto_disable = sprd_sip_svc_storage_ufs_crypto_disable;
++#endif
++
++	pr_notice("SPRD SIP SVC STORAGE:v%d.%d detected in firmware.\n",
++		  sprd_sip_svc_handle.storage_ops.rev.major_ver,
++		  sprd_sip_svc_handle.storage_ops.rev.minor_ver);
++
++	return ret;
++}
++
++subsys_initcall(sprd_sip_svc_init);
++
++MODULE_DESCRIPTION("sprd implementation-specific services");
++MODULE_LICENSE("GPL v2");
+diff --git a/drivers/nvmem/sprd-efuse.c b/drivers/nvmem/sprd-efuse.c
+index 1a7e4e5d8..39d6287be 100644
+--- a/drivers/nvmem/sprd-efuse.c
++++ b/drivers/nvmem/sprd-efuse.c
+@@ -58,6 +58,7 @@ struct sprd_efuse_variant_data {
+ 	u32 blk_nums;
+ 	u32 blk_offset;
+ 	bool blk_double;
++	bool read_only;
+ };
+ 
+ struct sprd_efuse {
+@@ -405,12 +406,13 @@ static int sprd_efuse_probe(struct platform_device *pdev)
+ 
+ 	econfig.stride = 1;
+ 	econfig.word_size = 1;
+-	econfig.read_only = false;
++	econfig.read_only = efuse->data->read_only;
+ 	econfig.name = "sprd-efuse";
+ 	econfig.size = efuse->data->blk_nums * SPRD_EFUSE_BLOCK_WIDTH;
+ 	econfig.add_legacy_fixed_of_cells = true;
+ 	econfig.reg_read = sprd_efuse_read;
+-	econfig.reg_write = sprd_efuse_write;
++	if (!econfig.read_only)
++		econfig.reg_write = sprd_efuse_write;
+ 	econfig.priv = efuse;
+ 	econfig.dev = &pdev->dev;
+ 	nvmem = devm_nvmem_register(&pdev->dev, &econfig);
+@@ -422,7 +424,15 @@ static int sprd_efuse_probe(struct platform_device *pdev)
+ 	return 0;
+ }
+ 
++static const struct sprd_efuse_variant_data qogirn6pro_data = {
++	.blk_nums = 51,
++	.blk_offset = 53,
++	.blk_double = true,
++	.read_only = true,
++};
++
+ static const struct of_device_id sprd_efuse_of_match[] = {
++	{ .compatible = "sprd,qogirn6pro-efuse", .data = &qogirn6pro_data },
+ 	{ .compatible = "sprd,ums312-efuse", .data = &ums312_data },
+ 	{ }
+ };
+diff --git a/drivers/thermal/Kconfig b/drivers/thermal/Kconfig
+index a09c188b9..336ca97e4 100644
+--- a/drivers/thermal/Kconfig
++++ b/drivers/thermal/Kconfig
+@@ -517,4 +517,12 @@ config LOONGSON2_THERMAL
+ 	  is higher than the high temperature threshold or lower than the low
+ 	  temperature threshold, the interrupt will occur.
+ 
++config SPRD_THERMAL_R5P0
++	bool "Unisoc UMS9620 thermal sensors (r5p0)"
++	depends on ARCH_SPRD && HAS_IOMEM && NVMEM_SPRD_EFUSE=y && THERMAL_OF
++
++config SPRD_UMS9620_VIRTUAL_THERMAL
++	bool "Unisoc UMS9620 virtual SoC thermal sensor"
++	depends on SPRD_THERMAL_R5P0
++
+ endif
+diff --git a/drivers/thermal/Makefile b/drivers/thermal/Makefile
+index d7718978d..a2c535d88 100644
+--- a/drivers/thermal/Makefile
++++ b/drivers/thermal/Makefile
+@@ -68,3 +68,5 @@ obj-$(CONFIG_SPRD_THERMAL)	+= sprd_thermal.o
+ obj-$(CONFIG_KHADAS_MCU_FAN_THERMAL)	+= khadas_mcu_fan.o
+ obj-$(CONFIG_LOONGSON2_THERMAL)	+= loongson2_thermal.o
+ obj-$(CONFIG_THERMAL_CORE_TESTING)	+= testing/
++obj-$(CONFIG_SPRD_THERMAL_R5P0) += sprd_thermal_r5p0.o
++obj-$(CONFIG_SPRD_UMS9620_VIRTUAL_THERMAL) += mu300_thermal.o
+diff --git a/drivers/thermal/mu300_thermal.c b/drivers/thermal/mu300_thermal.c
+new file mode 100644
+index 000000000..e734eb82b
+--- /dev/null
++++ b/drivers/thermal/mu300_thermal.c
+@@ -0,0 +1,162 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * mu300_thermal: the stock virtual thermal sensor of the UMS9620 boards, for mainline kernels.
++ *
++ * The vendor device tree (used unchanged under mainline) has 19 physical on-die zones without a single trip point,
++ * and one zone with trips, "soc-thmzone": 70 and 85 C passive, 110 C critical, with cooling maps from the 85 C trip
++ * to the three CPU clusters (cpu@0, cpu@400, cpu@700) and to vendor cluster, GPU and NPU cooling devices that mainline does
++ * not have. Its sensor is "/virtual-sensor@0" (compatible "virtual-thermal"), whose "thmzone-cells" name the eleven
++ * physical zones it aggregates (lit0-3, mid4-6, big7, gpu, ai0, ai1). The vendor kernel's driver for it is not in
++ * mainline, and there is no in-tree aggregating sensor, so the zone did not exist and nothing in the kernel
++ * throttled: userspace (thermal-guard) capped cpufreq itself.
++ *
++ * This driver binds to that node and reports the hottest of the referenced zones. The thermal core then registers
++ * soc-thmzone from the device tree with its trips and polling delays, binds the cpufreq cooling devices through the
++ * cooling maps (the maps to the vendor cooling nodes are ignored, nothing registers them), and the step_wise
++ * governor throttles the clusters at 85 C; the critical trip powers the device off at 110 C through the thermal
++ * core. thermal-guard notices the bound zone and hands frequency control over (docs/FINDINGS.md 48). The trend
++ * step_wise steps by is this driver's (get_trend, mu300_trend.h): with the core's own, reading against reading, the
++ * sensors' noise kept the cooling at a step or two and the SoC passed 98 C under a full CPU load (FINDINGS 166).
++ *
++ * After kanoqwq's mu300_thermal (github.com/kanoqwq/mu300-linux, branch clean-tf-7.2, commit 5c8c2f9), GPL-2.0.
++ *
++ * Nothing here is invented: no temperatures, no trips, no device tree rewrite, no polling thread of its own. A
++ * physical zone that fails to read is left out of that round and the hottest of the others is reported; only when
++ * none reads does get_temp fail, and then the core logs it once, skips the update (no trip is evaluated, the cooling
++ * devices keep their state) and the zone's sysfs temp read fails too, which thermal-guard takes as "cap it myself".
++ * An unreadable sensor is never reported as cold. The physical zones' drivers are built in and never unregister, so
++ * plain pointers to them are kept. Only the UMS9620 is accepted.
++ */
++#include <linux/err.h>
++#include <linux/jiffies.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/slab.h>
++#include <linux/thermal.h>
++
++#include "mu300_trend.h"
++
++#define MU300_WINDOW		HZ		/* the slope is taken over about this long */
++#define MU300_SPAN		(HZ / 2)	/* the readings of this long are averaged at either end of the window */
++#define MU300_DROP_EVERY	HZ		/* in the throttling band, one step back at most this often */
++
++struct mu300_virtual {
++	struct mu300_history hist;	/* written by get_temp, read by get_trend: both under the zone's lock */
++	unsigned int count;
++	struct thermal_zone_device *zone[];
++};
++
++static int mu300_virtual_get_temp(struct thermal_zone_device *tz, int *temp)
++{
++	struct mu300_virtual *v = thermal_zone_device_priv(tz);
++	int hottest = INT_MIN, value, ret, err = 0;
++	unsigned int i, read = 0;
++
++	for (i = 0; i < v->count; i++) {
++		ret = thermal_zone_get_temp(v->zone[i], &value);
++		if (ret) {
++			err = ret;	/* one flaky sensor must not silence the zone: the others still throttle */
++			continue;
++		}
++		read++;
++		if (value > hottest)
++			hottest = value;
++	}
++	if (!read)
++		return err;
++	*temp = hottest;
++	mu300_record(&v->hist, jiffies, hottest);
++	return 0;
++}
++
++/*
++ * The trend step_wise throttles by, from the slope over about a second (mu300_trend.h, docs/FINDINGS.md 166): the
++ * core's own (each reading against the one 100 ms before) follows the sensors' noise, and step_wise steps the
++ * cooling down on every falling reading, so it never held the SoC under a full CPU load.
++ */
++static int mu300_virtual_get_trend(struct thermal_zone_device *tz, const struct thermal_trip *trip,
++				   enum thermal_trend *trend)
++{
++	struct mu300_virtual *v = thermal_zone_device_priv(tz);
++	long slope;
++	int now;
++
++	if (mu300_slope(&v->hist, HZ, MU300_WINDOW, MU300_SPAN, &now, &slope))
++		return -ENODATA;	/* the core's own trend: this reading against the last */
++	switch (mu300_trend(&v->hist, now, slope, trip->temperature, trip->hysteresis, jiffies, MU300_DROP_EVERY)) {
++	case MU300_RAISING:
++		*trend = THERMAL_TREND_RAISING;
++		break;
++	case MU300_DROPPING:
++		*trend = THERMAL_TREND_DROPPING;
++		break;
++	default:
++		*trend = THERMAL_TREND_STABLE;
++	}
++	return 0;
++}
++
++static const struct thermal_zone_device_ops mu300_virtual_ops = {
++	.get_temp = mu300_virtual_get_temp,
++	.get_trend = mu300_virtual_get_trend,
++};
++
++static int mu300_virtual_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct thermal_zone_device *tz;
++	struct mu300_virtual *v;
++	int count, i;
++
++	if (!of_machine_is_compatible("sprd,ums9620"))
++		return -ENODEV;
++	count = of_count_phandle_with_args(dev->of_node, "thmzone-cells", NULL);
++	if (count <= 0 || count > 32)
++		return dev_err_probe(dev, -EINVAL, "thmzone-cells: %d zones\n", count);
++	v = devm_kzalloc(dev, struct_size(v, zone, count), GFP_KERNEL);
++	if (!v)
++		return -ENOMEM;
++	v->count = count;
++	for (i = 0; i < count; i++) {
++		struct device_node *node = of_parse_phandle(dev->of_node, "thmzone-cells", i);
++
++		if (!node)
++			return dev_err_probe(dev, -EINVAL, "thmzone-cells[%d]: not a node\n", i);
++		/* thermal_of names a zone after its node, so the node name is the zone's type */
++		v->zone[i] = thermal_zone_get_zone_by_name(node->name);
++		if (IS_ERR(v->zone[i])) {
++			int err = PTR_ERR(v->zone[i]);
++
++			/* the sensor driver has not registered it yet: try again later; anything else is a wrong tree */
++			dev_err_probe(dev, err == -ENODEV ? -EPROBE_DEFER : err, "zone %pOFn: not registered\n", node);
++			of_node_put(node);
++			return err == -ENODEV ? -EPROBE_DEFER : err;
++		}
++		of_node_put(node);
++	}
++	tz = devm_thermal_of_zone_register(dev, 0, v, &mu300_virtual_ops);
++	if (IS_ERR(tz))
++		return dev_err_probe(dev, PTR_ERR(tz), "no thermal zone for this sensor in the device tree\n");
++	dev_info(dev, "%s: the hottest of %d zones\n", thermal_zone_device_type(tz), count);
++	return 0;
++}
++
++static const struct of_device_id mu300_virtual_match[] = {
++	{ .compatible = "virtual-thermal" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, mu300_virtual_match);
++
++static struct platform_driver mu300_virtual_driver = {
++	.probe = mu300_virtual_probe,
++	.driver = {
++		.name = "mu300-virtual-thermal",
++		.of_match_table = mu300_virtual_match,
++		.suppress_bind_attrs = true,
++	},
++};
++module_platform_driver(mu300_virtual_driver);
++
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("UMS9620 stock virtual thermal sensor (soc-thmzone) for mainline kernels");
+diff --git a/drivers/thermal/mu300_trend.h b/drivers/thermal/mu300_trend.h
+new file mode 100644
+index 000000000..351b7f7a1
+--- /dev/null
++++ b/drivers/thermal/mu300_trend.h
+@@ -0,0 +1,117 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * mu300_thermal's trend for step_wise (docs/FINDINGS.md 166): plain C with no kernel header, so that
++ * tests/test_mu300_thermal.py compiles and runs it on the host. Temperatures in mC, times in ticks.
++ *
++ * Without a get_trend op the thermal core compares each reading with the one before it, 100 ms earlier while
++ * passive. The hottest of eleven on-die sensors moves up and down by a degree or more between two such readings
++ * whatever the load does; step_wise lowers the cooling state one step on every "dropping" reading above the trip, and
++ * lifts all of it on one "dropping" reading under it. Under the toolkit's CPU stress the three cpufreq cooling devices
++ * sat at 0-3 of their 9-10 steps and the SoC went from 38 to 98 C in three minutes (6.18.56, F50-C).
++ *
++ * Here the trend is the slope between the mean of the readings of the last half second and the mean of those of a
++ * half second about a second earlier, with a dead band. The cooling goes up fast and comes back slowly:
++ *   at or above trip + MU300_HOT_MARGIN: raising (step_wise adds a step every poll) unless the SoC is clearly
++ *     falling already (stable: the state is kept);
++ *   from the trip less its hysteresis (where step_wise throttles) up to there: raising when the slope rises above the
++ *     trip; one step back, at most one per drop_every, when the slope falls or the SoC is under the trip; else stable;
++ *   from MU300_RELEASE under the trip up to the hysteresis: stable. step_wise would lift every step at once on a
++ *     dropping trend here, and the die jumps 10-20 C within a second of that under a full load;
++ *   below: dropping (the cooling of this trip is lifted).
++ */
++#ifndef MU300_TREND_H
++#define MU300_TREND_H
++
++#define MU300_HISTORY		32	/* readings kept: >1.5 s at 100 ms passive polling, plus sysfs reads */
++#define MU300_DEADBAND		1000	/* mC per second: a slope inside +-this is no trend */
++#define MU300_HOT_MARGIN	3000	/* mC above the trip: from here the cooling only goes up */
++#define MU300_RELEASE		5000	/* mC under the trip: from here down the cooling is lifted */
++
++enum mu300_trend { MU300_STABLE, MU300_RAISING, MU300_DROPPING };
++
++struct mu300_sample {
++	unsigned long when;	/* ticks */
++	int temp;		/* mC */
++};
++
++struct mu300_history {
++	struct mu300_sample s[MU300_HISTORY];
++	unsigned int head, filled;
++	unsigned long last_drop;	/* when a step back was last given */
++	int dropped;			/* last_drop is set */
++};
++
++static inline void mu300_record(struct mu300_history *h, unsigned long when, int temp)
++{
++	h->s[h->head].when = when;
++	h->s[h->head].temp = temp;
++	h->head = (h->head + 1) % MU300_HISTORY;
++	if (h->filled < MU300_HISTORY)
++		h->filled++;
++}
++
++/* the I-th newest reading, 1 the newest */
++static inline const struct mu300_sample *mu300_nth(const struct mu300_history *h, unsigned int i)
++{
++	return &h->s[(h->head + MU300_HISTORY - i) % MU300_HISTORY];
++}
++
++/*
++ * The slope in mC per second: the mean of the readings less than SPAN ticks older than the newest, against the mean
++ * of those from the newest one at least WINDOW older (else the oldest kept, when that is at least SPAN older) to SPAN
++ * before it. *now is the newest reading. 0, or -1 without enough history.
++ */
++static inline int mu300_slope(const struct mu300_history *h, unsigned long hz, unsigned long window,
++			      unsigned long span, int *now, long *slope)
++{
++	const struct mu300_sample *last, *s;
++	unsigned int i, p, n_new = 0, n_old = 0;
++	long sum_new = 0, sum_old = 0, age;
++
++	if (h->filled < 2)
++		return -1;
++	last = mu300_nth(h, 1);
++	for (i = 1; i <= h->filled && (long)(last->when - mu300_nth(h, i)->when) < (long)span; i++) {
++		sum_new += mu300_nth(h, i)->temp;
++		n_new++;
++	}
++	for (p = i; p < h->filled && (long)(last->when - mu300_nth(h, p)->when) < (long)window; p++)
++		;
++	if (p > h->filled)
++		return -1;
++	age = (long)(last->when - mu300_nth(h, p)->when);
++	if (age < (long)span)
++		return -1;
++	for (i = p; i <= h->filled; i++) {
++		s = mu300_nth(h, i);
++		if ((long)(mu300_nth(h, p)->when - s->when) >= (long)span)
++			break;
++		sum_old += s->temp;
++		n_old++;
++	}
++	*now = last->temp;
++	*slope = (sum_new / (long)n_new - sum_old / (long)n_old) * (long)hz / age;
++	return 0;
++}
++
++/* the trend for a trip at TRIP mC with HYST mC of hysteresis at time WHEN; DROP_EVERY in ticks */
++static inline enum mu300_trend mu300_trend(struct mu300_history *h, int now, long slope, int trip, int hyst,
++					   unsigned long when, unsigned long drop_every)
++{
++	if (now >= trip + MU300_HOT_MARGIN)
++		return slope < -MU300_DEADBAND ? MU300_STABLE : MU300_RAISING;
++	if (now >= trip - hyst) {
++		if (slope > MU300_DEADBAND && now >= trip)
++			return MU300_RAISING;
++		if ((slope < -MU300_DEADBAND || now < trip) &&
++		    (!h->dropped || (long)(when - h->last_drop) >= (long)drop_every)) {
++			h->last_drop = when;
++			h->dropped = 1;
++			return MU300_DROPPING;
++		}
++		return MU300_STABLE;
++	}
++	return now < trip - MU300_RELEASE ? MU300_DROPPING : MU300_STABLE;
++}
++
++#endif
+diff --git a/drivers/thermal/sprd_thermal_r5p0.c b/drivers/thermal/sprd_thermal_r5p0.c
+new file mode 100644
+index 000000000..d4cb2b83f
+--- /dev/null
++++ b/drivers/thermal/sprd_thermal_r5p0.c
+@@ -0,0 +1,635 @@
++// SPDX-License-Identifier: GPL-2.0
++// Copyright (C) 2018 Spreadtrum Communications Inc.
++
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/module.h>
++#include <linux/nvmem-consumer.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/thermal.h>
++#include <linux/slab.h>
++
++#define SPRD_THM_CTL			0x0
++#define SPRD_THM_INT_EN			0x4
++#define SPRD_THM_INT_EN1		0x8
++#define SPRD_THM_INT_STS		0xc
++#define SPRD_THM_INT_STS1		0x10
++#define SPRD_THM_INT_RAW_STS		0x14
++#define SPRD_THM_INT_RAW_STS1		0x18
++#define SPRD_THM_DET_PERIOD		0x1c
++#define SPRD_THM_INT_CLR		0x20
++#define SPRD_THM_INT_CLR1		0x24
++#define SPRD_THM_INT_CLR_ST		0x28
++#define SPRD_THM0_OVERHEAT_HOT_THRES	0x3c
++#define SPRD_THM1_OVERHEAT_HOT_THRES	0x40
++#define SPRD_THM2_OVERHEAT_HOT_THRES	0x44
++#define SPRD_THM3_OVERHEAT_HOT_THRES	0x48
++#define SPRD_THM4_OVERHEAT_HOT_THRES	0x4c
++#define SPRD_THM5_OVERHEAT_HOT_THRES	0x50
++#define SPRD_THM6_OVERHEAT_HOT_THRES	0x54
++#define SPRD_THM7_OVERHEAT_HOT_THRES	0x58
++#define SPRD_THM_MON_PERIOD		0x5c
++#define SPRD_THM_MON_CTL		0x60
++#define SPRD_THM_INTERNAL_STS1		0x64
++#define SPRD_THM_SENSOR0_TEMP		0x6c
++#define SPRD_THM_SENSOR1_TEMP		0x70
++#define SPRD_THM_SENSOR2_TEMP		0x74
++#define SPRD_THM_SENSOR3_TEMP		0x78
++#define SPRD_THM_SENSOR4_TEMP		0x7c
++#define SPRD_THM_SENSOR5_TEMP		0x80
++#define SPRD_THM_SENSOR6_TEMP		0x84
++#define SPRD_THM_SENSOR7_TEMP		0x88
++#define SPRD_THM_RAW_READ_MSK		0x3ff
++
++/* bits definitions for register THM_CTL */
++#define SPRD_THM_SET_RDY_ST		BIT(13)
++#define SPRD_THM_SET_RDY		BIT(12)
++#define SPRD_SEN7_EN			BIT(9)
++#define SPRD_SEN6_EN			BIT(8)
++#define SPRD_SEN5_EN			BIT(7)
++#define SPRD_SEN4_EN			BIT(6)
++#define SPRD_SEN3_EN			BIT(5)
++#define SPRD_SEN2_EN			BIT(4)
++#define SPRD_SEN1_EN			BIT(3)
++#define SPRD_SEN0_EN			BIT(2)
++#define SPRD_THM_MON_EN			BIT(1)
++#define SPRD_THM_EN			BIT(0)
++
++/* bits definitions for register THM_INT_CTL */
++#define SPRD_SEN7_OVERHEAT_EN		BIT(15)
++#define SPRD_SEN6_OVERHEAT_EN		BIT(14)
++#define SPRD_SEN5_OVERHEAT_EN		BIT(13)
++#define SPRD_SEN4_OVERHEAT_EN		BIT(12)
++#define SPRD_SEN3_OVERHEAT_EN		BIT(11)
++#define SPRD_SEN2_OVERHEAT_EN		BIT(10)
++#define SPRD_SEN1_OVERHEAT_EN		BIT(9)
++#define SPRD_SEN0_OVERHEAT_EN		BIT(8)
++#define SPRD_SEN7_OVERHEAT_ALARM_EN	BIT(7)
++#define SPRD_SEN6_OVERHEAT_ALARM_EN	BIT(6)
++#define SPRD_SEN5_OVERHEAT_ALARM_EN	BIT(5)
++#define SPRD_SEN4_OVERHEAT_ALARM_EN	BIT(4)
++#define SPRD_SEN3_OVERHEAT_ALARM_EN	BIT(3)
++#define SPRD_SEN2_OVERHEAT_ALARM_EN	BIT(2)
++#define SPRD_SEN1_OVERHEAT_ALARM_EN	BIT(1)
++#define SPRD_SEN0_OVERHEAT_ALARM_EN	BIT(0)
++#define SPRD_THM_OTP_TRIP_SHIFT		10
++
++/* bits definitions for register SPRD_THM_INT_EN1 */
++#define SPRD_THM_BIT_INT_EN		BIT(2)
++#define SPRD_THM_OVERHEAT_EN		BIT(1)
++
++/* bits definitions for register SPRD_THM_INTERNAL_STS1 */
++#define SPRD_THM_TEMPER_RDY		BIT(0)
++
++#define SPRD_DET_PERIOD			0x800
++#define SPRD_DET_PERIOD_MASK		GENMASK(19, 0)
++#define SPRD_MON_MODE			0x7
++#define SPRD_MON_MODE_MASK		GENMASK(3, 0)
++#define SPRD_MON_PERIOD			0x10
++#define SPRD_MON_PERIOD_MASK		GENMASK(15, 0)
++#define SPRD_OVERHEAT_HOT_THRES_MASK	GENMASK(19, 0)
++#define SPRD_INT_CLR			GENMASK(24, 0)
++
++/* thm efuse cal para */
++#define SPRD_TEMP_LOW			-40000
++#define SPRD_TEMP_HIGH			120000
++#define SPRD_OTPTEMP			120000
++#define SPRD_HOTTEMP			75000
++#define SPRD_RAW_DATA_LOW		0
++#define SPRD_RAW_DATA_HIGH		1000
++#define SPRD_THM_SEN_NUM		8
++#define SPRD_THM_DT_OFFSET		24
++#define SPRD_THM_RATION_OFFSET		17
++#define SPRD_THM_RATION_SIGN		16
++
++#define SPRD_THM_RDYST_POLLING_TIME	10
++#define SPRD_THM_RDYST_TIMEOUT		700
++#define SPRD_THM_TEMP_READY_POLL_TIME	10000
++#define SPRD_THM_TEMP_READY_TIMEOUT	600000
++
++struct sprd_thermal_sensor {
++	struct thermal_zone_device *thmzone_dev;
++	struct device *dev;
++	struct list_head node;
++	void __iomem *base;
++	u32 enable;
++	u32 overheat_en;
++	u32 overheat_alarm_en;
++	u32 overheat_hot_thres;
++	u32 temp;
++	u32 rawdata;
++	u32 otp_rawdata;
++	u32 hot_rawdata;
++	int ideal_k;
++	int ideal_b;
++	u32 cal_blk;
++	u32 ratio_sign;
++	bool ready;
++	int cal_slope;
++	int cal_offset;
++	int lasttemp;
++	int phy_sen;
++	int id;
++};
++
++struct sprd_thermal_data {
++	struct clk *clk;
++	struct list_head senlist;
++	void __iomem *regbase;
++	int ratio_off;
++	u32 ratio_sign;
++	const struct sprd_thm_variant_data *var_data;
++};
++
++/*
++ * Since different sprd thermal series can have different
++ * ideal_k and ideal_b, we should save ideal_k and ideal_b
++ * in the device data structure. ufc (Unified Calculate formule)
++ */
++struct sprd_thm_variant_data {
++	u32 ideal_k;
++	u32 ideal_b;
++};
++
++static const struct sprd_thm_variant_data qogirn6pro_data = {
++	.ideal_k = 247,
++	.ideal_b = 66870,
++};
++
++static inline void sprd_thm_update_bits(void __iomem *reg, u32 mask, u32 val)
++{
++	u32 tmp, orig;
++
++	orig = readl(reg);
++	tmp = orig & ~mask;
++	tmp |= val & mask;
++	writel(tmp, reg);
++}
++
++static int sprd_thm_cal_read(struct device_node *np, const char *cell_id, u32 *val)
++{
++	struct nvmem_cell *cell;
++	void *buf;
++	size_t len;
++
++	cell = of_nvmem_cell_get(np, cell_id);
++	if (IS_ERR(cell))
++		return PTR_ERR(cell);
++
++	buf = nvmem_cell_read(cell, &len);
++	if (IS_ERR(buf)) {
++		nvmem_cell_put(cell);
++		return PTR_ERR(buf);
++	}
++
++	memcpy(val, buf, min(len, sizeof(u32)));
++
++	kfree(buf);
++	nvmem_cell_put(cell);
++	return 0;
++}
++
++static int sprd_thm_sen_efuse_cal(struct device_node *np,
++				  struct sprd_thermal_data *thm,
++				  struct sprd_thermal_sensor *sen)
++{
++	int ret;
++	/*
++	 * According to thermal datasheet calibration offset
++	 * default val is 64, ratio val default is 1000.
++	 */
++	int dt_offset = 64;
++
++	ret = sprd_thm_cal_read(np, "sen_delta_cal", &dt_offset);
++	if (ret)
++		return ret;
++	if (dt_offset > 127)
++		dt_offset = dt_offset - 256;
++
++	if (thm->ratio_off > 127)
++		thm->ratio_off = thm->ratio_off - 256;
++
++	sen->cal_slope = thm->var_data->ideal_k * (thm->ratio_off + 1000) / 1000;
++	sen->cal_offset = thm->var_data->ideal_b + dt_offset * 250;
++	dev_info(sen->dev, "sen id = %d, cal =%d,offset =%d\n", sen->id,
++		 sen->cal_slope, sen->cal_offset);
++	return 0;
++}
++
++static int sprd_rawdata_to_temp_v1(struct sprd_thermal_sensor *sen)
++{
++	if (sen->rawdata < SPRD_RAW_DATA_LOW)
++		sen->rawdata = SPRD_RAW_DATA_LOW;
++	else if (sen->rawdata > SPRD_RAW_DATA_HIGH)
++		sen->rawdata = SPRD_RAW_DATA_HIGH;
++
++	/*
++	 * According to thermal datasheet adc value conversion
++	 * temperature formula T_final = k_cal * x - b_cal.
++	 */
++	return sen->cal_slope * sen->rawdata - sen->cal_offset;
++}
++
++static int sprd_temp_to_rawdata_v1(int temp, struct sprd_thermal_sensor *sen)
++{
++	u32 rawval;
++
++	if (temp < SPRD_TEMP_LOW)
++		temp = SPRD_TEMP_LOW;
++	else if (temp > SPRD_TEMP_HIGH)
++		temp = SPRD_TEMP_HIGH;
++
++	/*
++	 * Backstepping temperature convert to adc val
++	 * according to the formula T_final = k_cal * x - b_cal.
++	 */
++	rawval = (temp + sen->cal_offset) / sen->cal_slope;
++
++	return rawval >= SPRD_RAW_DATA_HIGH ? (SPRD_RAW_DATA_HIGH - 1) : rawval;
++}
++
++static int sprd_thm_temp_read(struct thermal_zone_device *tz, int *temp)
++{
++	struct sprd_thermal_sensor *sen = thermal_zone_device_priv(tz);
++	int sensor_temp;
++
++	if (sen->ready) {
++		sen->rawdata = readl(sen->base + sen->temp) & SPRD_THM_RAW_READ_MSK;
++		sensor_temp = sprd_rawdata_to_temp_v1(sen);
++		sen->lasttemp = sensor_temp;
++		*temp = sensor_temp;
++	} else {
++		*temp = sen->lasttemp;
++	}
++
++	return 0;
++}
++
++static int sprd_thm_poll_ready_status(struct sprd_thermal_data *thm)
++{
++	u32 thm_ctl_val;
++	int ret;
++
++	/* Wait for thm ready status before config thm parameter */
++	ret = readl_poll_timeout(thm->regbase + SPRD_THM_CTL,
++				 thm_ctl_val,
++				 !(thm_ctl_val & SPRD_THM_SET_RDY_ST),
++				 SPRD_THM_RDYST_POLLING_TIME,
++				 SPRD_THM_RDYST_TIMEOUT);
++	if (ret)
++		return ret;
++
++	sprd_thm_update_bits(thm->regbase + SPRD_THM_CTL, SPRD_THM_MON_EN,
++			     SPRD_THM_MON_EN);
++	sprd_thm_update_bits(thm->regbase + SPRD_THM_CTL, SPRD_THM_SET_RDY,
++			     SPRD_THM_SET_RDY);
++	return ret;
++}
++
++static int sprd_thm_wait_temp_ready(struct sprd_thermal_data *thm)
++{
++	u32 thm_intern_val;
++
++	/* Wait for first temperature data ready before get temperature */
++	return readl_poll_timeout(thm->regbase + SPRD_THM_INTERNAL_STS1,
++				  thm_intern_val,
++				  !(thm_intern_val & SPRD_THM_TEMPER_RDY),
++				  SPRD_THM_TEMP_READY_POLL_TIME,
++				  SPRD_THM_TEMP_READY_TIMEOUT);
++}
++
++static void sprd_thm_sen_threshold_config(struct sprd_thermal_sensor *sen)
++{
++	sen->otp_rawdata = sprd_temp_to_rawdata_v1(SPRD_OTPTEMP, sen);
++	sen->hot_rawdata = sprd_temp_to_rawdata_v1(SPRD_HOTTEMP, sen);
++}
++
++static int sprd_thm_sen_config(struct sprd_thermal_sensor *sen)
++{
++	switch (sen->id) {
++	case 0:
++		sen->temp = SPRD_THM_SENSOR0_TEMP;
++		sen->overheat_hot_thres = SPRD_THM0_OVERHEAT_HOT_THRES;
++		sen->enable = SPRD_SEN0_EN;
++		sen->overheat_en = SPRD_SEN0_OVERHEAT_EN;
++		sen->overheat_alarm_en = SPRD_SEN0_OVERHEAT_ALARM_EN;
++		break;
++	case 1:
++		sen->temp = SPRD_THM_SENSOR1_TEMP;
++		sen->overheat_hot_thres = SPRD_THM1_OVERHEAT_HOT_THRES;
++		sen->enable = SPRD_SEN1_EN;
++		sen->overheat_en = SPRD_SEN1_OVERHEAT_EN;
++		sen->overheat_alarm_en = SPRD_SEN1_OVERHEAT_ALARM_EN;
++		break;
++	case 2:
++		sen->temp = SPRD_THM_SENSOR2_TEMP;
++		sen->overheat_hot_thres = SPRD_THM2_OVERHEAT_HOT_THRES;
++		sen->enable = SPRD_SEN2_EN;
++		sen->overheat_en = SPRD_SEN2_OVERHEAT_EN;
++		sen->overheat_alarm_en = SPRD_SEN2_OVERHEAT_ALARM_EN;
++		break;
++	case 3:
++		sen->temp = SPRD_THM_SENSOR3_TEMP;
++		sen->overheat_hot_thres = SPRD_THM3_OVERHEAT_HOT_THRES;
++		sen->enable = SPRD_SEN3_EN;
++		sen->overheat_en = SPRD_SEN3_OVERHEAT_EN;
++		sen->overheat_alarm_en = SPRD_SEN3_OVERHEAT_ALARM_EN;
++		break;
++	case 4:
++		sen->temp = SPRD_THM_SENSOR4_TEMP;
++		sen->overheat_hot_thres = SPRD_THM4_OVERHEAT_HOT_THRES;
++		sen->enable = SPRD_SEN4_EN;
++		sen->overheat_en = SPRD_SEN4_OVERHEAT_EN;
++		sen->overheat_alarm_en = SPRD_SEN4_OVERHEAT_ALARM_EN;
++		break;
++	case 5:
++		sen->temp = SPRD_THM_SENSOR5_TEMP;
++		sen->overheat_hot_thres = SPRD_THM5_OVERHEAT_HOT_THRES;
++		sen->enable = SPRD_SEN5_EN;
++		sen->overheat_en = SPRD_SEN5_OVERHEAT_EN;
++		sen->overheat_alarm_en = SPRD_SEN5_OVERHEAT_ALARM_EN;
++		break;
++	case 6:
++		sen->temp = SPRD_THM_SENSOR6_TEMP;
++		sen->overheat_hot_thres = SPRD_THM6_OVERHEAT_HOT_THRES;
++		sen->enable = SPRD_SEN6_EN;
++		sen->overheat_en = SPRD_SEN6_OVERHEAT_EN;
++		sen->overheat_alarm_en = SPRD_SEN6_OVERHEAT_ALARM_EN;
++		break;
++	case 7:
++		sen->temp = SPRD_THM_SENSOR7_TEMP;
++		sen->overheat_hot_thres = SPRD_THM7_OVERHEAT_HOT_THRES;
++		sen->enable = SPRD_SEN7_EN;
++		sen->overheat_en = SPRD_SEN7_OVERHEAT_EN;
++		sen->overheat_alarm_en = SPRD_SEN7_OVERHEAT_ALARM_EN;
++		break;
++	default:
++		return -EINVAL;
++	}
++	return 0;
++}
++
++static void sprd_thm_para_config(struct sprd_thermal_data *thm)
++{
++	sprd_thm_update_bits(thm->regbase + SPRD_THM_DET_PERIOD,
++			     SPRD_DET_PERIOD_MASK, SPRD_DET_PERIOD);
++	sprd_thm_update_bits(thm->regbase + SPRD_THM_MON_CTL,
++			     SPRD_MON_MODE_MASK, SPRD_MON_MODE);
++	sprd_thm_update_bits(thm->regbase + SPRD_THM_MON_PERIOD,
++			     SPRD_MON_PERIOD_MASK, SPRD_MON_PERIOD);
++}
++
++static void sprd_thm_sen_init(struct sprd_thermal_data *thm,
++				struct sprd_thermal_sensor *sen)
++{
++	sprd_thm_update_bits(thm->regbase + SPRD_THM_INT_EN,
++			     sen->overheat_alarm_en,
++			     sen->overheat_alarm_en);
++	sprd_thm_update_bits(thm->regbase + sen->overheat_hot_thres,
++			     SPRD_OVERHEAT_HOT_THRES_MASK,
++			     ((sen->otp_rawdata << SPRD_THM_OTP_TRIP_SHIFT) |
++			      sen->hot_rawdata));
++	sprd_thm_update_bits(thm->regbase + SPRD_THM_CTL, sen->enable,
++			     sen->enable);
++}
++
++static int sprd_thm_set_ready(struct sprd_thermal_data *thm)
++{
++	int ret;
++
++	ret = sprd_thm_poll_ready_status(thm);
++	if (ret)
++		return ret;
++
++	sprd_thm_update_bits(thm->regbase + SPRD_THM_INT_EN1,
++			     SPRD_THM_BIT_INT_EN, SPRD_THM_BIT_INT_EN);
++	writel(SPRD_INT_CLR, thm->regbase + SPRD_THM_INT_CLR);
++	sprd_thm_update_bits(thm->regbase + SPRD_THM_CTL,
++			     SPRD_THM_EN, SPRD_THM_EN);
++	return 0;
++}
++
++static const struct thermal_zone_device_ops sprd_thm_ops = {
++	.get_temp = sprd_thm_temp_read,
++};
++
++static int sprd_thm_probe(struct platform_device *pdev)
++{
++	struct device_node *np = pdev->dev.of_node;
++	struct device_node *sen_child;
++	struct sprd_thermal_data *thm;
++	struct sprd_thermal_sensor *sen;
++	struct sprd_thermal_sensor *temp, *pos;
++	struct resource *res;
++	const struct sprd_thm_variant_data *pdata;
++	int ret;
++
++	pdata = of_device_get_match_data(&pdev->dev);
++	if (!pdata) {
++		dev_err(&pdev->dev, "No matching driver data found\n");
++		return -EINVAL;
++	}
++
++	thm = devm_kzalloc(&pdev->dev, sizeof(*thm), GFP_KERNEL);
++	if (!thm)
++		return -ENOMEM;
++
++	thm->var_data = pdata;
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	thm->regbase = devm_ioremap_resource(&pdev->dev, res);
++	if (IS_ERR(thm->regbase))
++		return PTR_ERR(thm->regbase);
++
++	thm->clk = devm_clk_get(&pdev->dev, "enable");
++	if (IS_ERR(thm->clk)) {
++		dev_err(&pdev->dev, "get the clock failed\n");
++		return PTR_ERR(thm->clk);
++	}
++
++	ret = clk_prepare_enable(thm->clk);
++	if (ret) {
++		dev_err(&pdev->dev, "clock prepare enable failed\n");
++		return ret;
++	}
++
++	INIT_LIST_HEAD(&thm->senlist);
++	sprd_thm_para_config(thm);
++
++	ret = sprd_thm_cal_read(np, "thm_ratio_cal", &thm->ratio_off);
++	if (ret)
++		goto disable_clk;
++
++	for_each_child_of_node(np, sen_child) {
++		sen = devm_kzalloc(&pdev->dev, sizeof(*sen), GFP_KERNEL);
++		if (!sen) {
++			ret = -ENOMEM;
++			goto disable_clk;
++		}
++
++		ret = of_property_read_u32(sen_child, "reg", &sen->id);
++		if (ret) {
++			dev_err(&pdev->dev, "get sensor reg failed");
++			goto disable_clk;
++		}
++
++		ret = sprd_thm_sen_config(sen);
++		if (ret)
++			goto disable_clk;
++
++		sen->ready = false;
++		sen->base = thm->regbase;
++		sen->dev = &pdev->dev;
++
++		ret = sprd_thm_sen_efuse_cal(sen_child, thm, sen);
++		if (ret) {
++			dev_err(&pdev->dev, "efuse cal analysis failed");
++			goto disable_clk;
++		}
++
++		sprd_thm_sen_threshold_config(sen);
++		sprd_thm_sen_init(thm, sen);
++
++		sen->thmzone_dev =
++		    devm_thermal_of_zone_register(sen->dev, sen->id,
++						  sen, &sprd_thm_ops);
++		if (IS_ERR(sen->thmzone_dev)) {
++			/* a sensor without a thermal zone is not fatal */
++			dev_warn(&pdev->dev, "no thermal zone for sensor %d (%ld)\n",
++				 sen->id, PTR_ERR(sen->thmzone_dev));
++			continue;
++		}
++
++		list_add_tail(&sen->node, &thm->senlist);
++	}
++
++	sprd_thm_set_ready(thm);
++	ret = sprd_thm_wait_temp_ready(thm);
++	if (ret)
++		goto disable_clk;
++
++	list_for_each_entry_safe(pos, temp, &thm->senlist, node)
++		pos->ready = true;
++
++	platform_set_drvdata(pdev, thm);
++	return 0;
++
++disable_clk:
++	clk_disable_unprepare(thm->clk);
++	return ret;
++}
++
++static int sprd_thm_hw_suspend(struct sprd_thermal_data *thm)
++{
++	struct sprd_thermal_sensor *sen, *temp;
++	int ret;
++
++	list_for_each_entry_safe(sen, temp, &thm->senlist, node) {
++		sprd_thm_update_bits(sen->base + SPRD_THM_CTL,
++				     sen->enable, 0x0);
++	}
++
++	ret = sprd_thm_poll_ready_status(thm);
++	if (ret)
++		return ret;
++
++	sprd_thm_update_bits(thm->regbase + SPRD_THM_CTL,
++			     SPRD_THM_EN, 0x0);
++	return ret;
++}
++
++static int sprd_thm_hw_resume(struct sprd_thermal_data *thm)
++{
++	struct sprd_thermal_sensor *sen, *temp;
++	int ret;
++
++	list_for_each_entry_safe(sen, temp, &thm->senlist, node) {
++		sprd_thm_update_bits(thm->regbase + SPRD_THM_CTL,
++				     sen->enable, sen->enable);
++	}
++
++	ret = sprd_thm_poll_ready_status(thm);
++	if (ret)
++		return ret;
++
++	writel(SPRD_INT_CLR, thm->regbase + SPRD_THM_INT_CLR);
++	sprd_thm_update_bits(thm->regbase + SPRD_THM_CTL,
++			     SPRD_THM_EN, SPRD_THM_EN);
++	return sprd_thm_wait_temp_ready(thm);
++}
++
++static int sprd_thm_suspend(struct platform_device *pdev, pm_message_t state)
++{
++	struct sprd_thermal_data *thm = dev_get_drvdata(&pdev->dev);
++	struct sprd_thermal_sensor *sen, *temp;
++	int ret;
++
++	list_for_each_entry_safe(sen, temp, &thm->senlist, node)
++		sen->ready = false;
++
++	ret = sprd_thm_hw_suspend(thm);
++	if (ret)
++		dev_info(&pdev->dev, "thermal suspend fail\n");
++
++	writel(0x00, thm->regbase + SPRD_THM_CTL);
++	udelay(2000);
++
++	clk_disable_unprepare(thm->clk);
++
++	return ret;
++}
++
++static int sprd_thm_resume(struct platform_device *pdev)
++{
++	struct sprd_thermal_data *thm = dev_get_drvdata(&pdev->dev);
++	struct sprd_thermal_sensor *sen, *temp;
++	int ret;
++
++	ret = clk_prepare_enable(thm->clk);
++	if (ret)
++		return ret;
++
++	ret = sprd_thm_hw_resume(thm);
++	if (ret)
++		goto disable_clk;
++
++	list_for_each_entry_safe(sen, temp, &thm->senlist, node)
++		sen->ready = true;
++	return 0;
++
++disable_clk:
++	clk_disable_unprepare(thm->clk);
++	return ret;
++}
++
++static void sprd_thm_remove(struct platform_device *pdev)
++{
++	struct sprd_thermal_data *thm = platform_get_drvdata(pdev);
++
++	clk_disable_unprepare(thm->clk);
++}
++
++static const struct of_device_id thermal_of_match[] = {
++	{ .compatible = "sprd,thermal_r5p0", .data = &qogirn6pro_data},
++	{ },
++};
++
++static struct platform_driver sprd_thermal_driver = {
++	.probe = sprd_thm_probe,
++	.suspend = sprd_thm_suspend,
++	.resume = sprd_thm_resume,
++	.remove = sprd_thm_remove,
++	.driver = {
++		.name = "sprd-thermal-r5p0",
++		.suppress_bind_attrs = true,
++		.of_match_table = thermal_of_match,
++	},
++};
++
++module_platform_driver(sprd_thermal_driver);
++
++MODULE_AUTHOR("Freeman Liu <freeman.liu@spreadtrum.com>");
++MODULE_DESCRIPTION("Spreadtrum thermal driver");
++MODULE_LICENSE("GPL v2");
+diff --git a/include/linux/sprd_sip_svc.h b/include/linux/sprd_sip_svc.h
+new file mode 100644
+index 000000000..3db9cf975
+--- /dev/null
++++ b/include/linux/sprd_sip_svc.h
+@@ -0,0 +1,191 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Copyright (C) 2012-2015 Spreadtrum Communications Inc.
++ *
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU General Public License
++ * as published by the Free Software Foundation; either version 2
++ * of the License, or (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ */
++#ifndef __SPRD_SIP_SVC_H__
++#define __SPRD_SIP_SVC_H__
++
++#include <linux/init.h>
++#include <linux/types.h>
++
++/*
++ * Provides interfaces to SoC implementation-specific services on this
++ * platform, for example secure platform initialization, configuration,
++ * and some power control services.
++ */
++
++/* structure definitions */
++
++/**
++ * struct sprd_sip_svc_rev_info - version information structure
++ *
++ * @major_ver: Major ABI version. Change here implies risk of backward
++ *	compatibility break.
++ * @minor_ver: Minor ABI version. Change here implies new feature addition,
++ *	or compatible change in ABI.
++ */
++struct sprd_sip_svc_rev_info {
++	u32 major_ver;
++	u32 minor_ver;
++};
++
++/**
++ * struct sprd_sip_svc_perf_ops - represents the various operations provided
++ *	by SPRD SIP PERF
++ *
++ * @set_freq: sets the frequency of a given device
++ * @get_freq: gets the frequency of a given device
++ *
++ * @set_div: sets the clock divisor of a given device
++ * @get_div: gets the clock divisor of a given device
++ *
++ * @set_parent: sets the parent of a given device
++ * @get_parent: gets the parent of a given device
++ */
++struct sprd_sip_svc_perf_ops {
++	struct sprd_sip_svc_rev_info rev;
++
++	int (*set_freq)(u32 id, u32 parent_id, u32 freq);
++	int (*get_freq)(u32 id, u32 parent_id, u32 *p_freq);
++
++	int (*set_div)(u32 id, u32 div);
++	int (*get_div)(u32 id, u32 *p_div);
++
++	int (*set_parent)(u32 id, u32 parent_id);
++	int (*get_parent)(u32 id, u32 *p_parent_id);
++};
++
++/**
++ * struct sprd_sip_svc_dbg_ops - represents the various operations provided
++ *	by SPRD SIP DBG
++ *
++ * @set_hang_handle: set hang handle
++ */
++struct sprd_sip_svc_dbg_ops {
++	struct sprd_sip_svc_rev_info rev;
++
++	int (*set_hang_hdl)(uintptr_t hdl, uintptr_t pdg, unsigned long level);
++	int (*get_hang_ctx)(unsigned long id, unsigned long core_id, uintptr_t *val);
++};
++
++/**
++ * struct sprd_sip_svc_pwr_ops - represents the various operations
++ *      provided by SPRD SIP POWER
++ *
++ * @get_wakeup_source: gets the wakeup source
++ *
++ */
++struct sprd_sip_svc_pwr_ops {
++	struct sprd_sip_svc_rev_info rev;
++	int (*get_wakeup_source)(u32 *major, u32 *second, u32 *thrid);
++	u64 (*get_pdbg_info)(u32 scene, u32 phase, u64 *r0, u64 *r1, u64 *r2, u64 *r3);
++};
++
++/**
++ * struct sprd_sip_svc_dvfs_ops - represents the various operations
++ *      provided by SPRD SIP DVFS
++ *
++ * @dvfs_enable: enable cluster dvfs
++ * @table_update: update dvfs table for cluster
++ *
++ * @step_set: set the cluster dcdc update step
++ * @margin_set: set the cluster dcdc update margin
++ *
++ * @freq_set: set cluster frequency
++ * @freq_get: get cluster current frequency
++ * @pair_get: get freq and volt of index
++ *
++ * @pmic_set: set the dcdc_cpu uses pmic type
++ * @bin_set: set cluster bin info
++ * @version_set: set SOC version info
++ * @dvfs_init: apcpu hwdvfs logic init entry
++ */
++struct sprd_sip_svc_dvfs_ops {
++	struct sprd_sip_svc_rev_info rev;
++
++	int (*dvfs_enable)(u32 cluster);
++	int (*table_update)(u32 cluster, u32 temp, u32 *num);
++	int (*step_set)(u32 cluster, u32 step);
++	int (*margin_set)(u32 cluster, u32 margin);
++	int (*freq_set)(u32 cluster, u32 index);
++	int (*freq_get)(u32 cluster, u64 *freq);
++	int (*pair_get)(u32 cluster, u32 index, u64 *freq, u64 *vol);
++	int (*pmic_set)(u32 cluster, u32 num);
++	int (*bin_set)(u32 cluster, u32 bin);
++	int (*version_set)(u32 cluster, u64 *ver);
++	int (*dvfs_init)(u32 flag);
++	int (*dvfs_debug_init)(void);
++};
++
++/**
++ * struct sprd_sip_svc_npu_ops - represents the various operations
++ *      provided by SPRD SIP NPU
++ *
++ * @set_freq: set npu frequency
++ * @disable_idle: disable npu idle and sw dvfs
++ * @get_max_state: get the number of freq npu supported
++ * @get_opp: get npu opp
++ * @set_volts: set npu top volts
++ *
++ */
++struct sprd_sip_svc_npu_ops {
++	struct sprd_sip_svc_rev_info rev;
++
++	int (*set_freq)(u32 freq);
++	int (*disable_idle)(void);
++	int (*get_max_state)(u32 *max_state);
++	int (*get_opp)(u32 index, u32 *freq, u32 *volt);
++	int (*set_volts)(u32 high_temp);
++};
++
++/**
++ * struct sprd_sip_svc_storage_ops - represents the various operations
++ * 	provided by SPRD SIP STORAGE
++ *
++ * @ufs_crypto_enable: make crypto cfg field configurable to normal world
++ * @ufs_crypto_disable: make crypto cfg field non-configurable to normal world
++ */
++struct sprd_sip_svc_storage_ops {
++	struct sprd_sip_svc_rev_info rev;
++
++#if IS_ENABLED(CONFIG_SCSI_UFS_CRYPTO)
++	int (*ufs_crypto_enable)(void);
++	int (*ufs_crypto_disable)(void);
++#endif
++};
++
++/**
++ * struct sprd_sip_svc_handle - Handle returned to SPRD SIP clients for usage
++ *
++ * @perf_ops: pointer to set of performance operations
++ * @dbg_ops: pointer to set of dbg operations
++ * @storage_ops: pointer to set of storage operations
++ */
++struct sprd_sip_svc_handle {
++	struct sprd_sip_svc_perf_ops perf_ops;
++	struct sprd_sip_svc_dbg_ops dbg_ops;
++	struct sprd_sip_svc_pwr_ops pwr_ops;
++	struct sprd_sip_svc_dvfs_ops dvfs_ops;
++	struct sprd_sip_svc_npu_ops npu_ops;
++	struct sprd_sip_svc_storage_ops storage_ops;
++};
++
++/**
++ * sprd_sip_svc_get_handle() - returns a pointer to SPRD SIP handle
++ *
++ * Return: a pointer to SPRD_SIP handle
++ */
++struct sprd_sip_svc_handle *sprd_sip_svc_get_handle(void);
++
++#endif /* __SPRD_SIP_SVC_H__ */
