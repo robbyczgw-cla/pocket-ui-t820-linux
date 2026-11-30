@@ -50,3 +50,4 @@
 0050-power-supply-aw32257-accept-LK-s-REG06-ceiling-requi.patch
 0051-drm-panfrost-opt-in-to-RG556-TGPLL-devfreq-with-GPU-.patch
 0052-gpio-sprd-mask-non-wakeup-EIC-GPIO-lines-in-hardware.patch
+0053-Input-rg556-singleadc-report-A-and-B-by-position.patch

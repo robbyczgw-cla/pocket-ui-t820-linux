@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 16:06:16 +0100
+Subject: [PATCH 53/81] Input: rg556-singleadc - report A and B by position
+
+The stock DT codes for the face buttons follow the print, as Android
+expects. The RG556 is Nintendo style (X top, A right, B bottom, Y
+left); a photo of pocket-ui's key test and evtest on v19a showed
+printed A (right) = BTN_SOUTH and printed B (bottom) = BTN_EAST, while
+X = BTN_NORTH and Y = BTN_WEST already match their positions.
+
+For the stock singleadc-joypad node, swap A and B to the Linux gamepad
+convention used on the other ROCKNIX handhelds: bottom BTN_SOUTH, right
+BTN_EAST. rg556_singleadc_joypad.positional=0 restores the stock codes.
+
+Based on: Documentation/input/gamepad.rst (BTN_SOUTH = lower face button,
+BTN_EAST = right one, independent of the print) and the stock DT
+singleadc-joypad node (unchanged; only the two codes are swapped).
+
+Origin: ours (pocket-ui RG556 gamepad positional mapping)
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+
+diff --git a/drivers/input/joystick/rg556-singleadc-joypad.c b/drivers/input/joystick/rg556-singleadc-joypad.c
+index 397fb7c55..83d3645eb 100644
+--- a/drivers/input/joystick/rg556-singleadc-joypad.c
++++ b/drivers/input/joystick/rg556-singleadc-joypad.c
+@@ -59,6 +59,11 @@ module_param(fn_as_mode, bool, 0444);
+ MODULE_PARM_DESC(fn_as_mode,
+ 		 "Send the Anbernic key (stock KEY_F10) as BTN_MODE, the Home/menu button of other ROCKNIX handhelds (default: true)");
+ 
++static bool positional = true;
++module_param(positional, bool, 0444);
++MODULE_PARM_DESC(positional,
++		 "Report A/B by position (bottom BTN_SOUTH, right BTN_EAST) instead of the stock DT codes (default: true)");
++
+ static bool mcu_axes = true;
+ module_param(mcu_axes, bool, 0444);
+ MODULE_PARM_DESC(mcu_axes,
+@@ -534,6 +539,7 @@ static void singleadc_power_off_action(void *data)
+ 
+ static int singleadc_parse_buttons(struct device *dev, struct rg556_singleadc *jp)
+ {
++	bool stock_node = of_device_is_compatible(dev->of_node, "singleadc-joypad");
+ 	struct fwnode_handle *child;
+ 	int i = 0;
+ 
+@@ -574,6 +580,22 @@ static int singleadc_parse_buttons(struct device *dev, struct rg556_singleadc *j
+ 		if (fn_as_mode && btn->code == KEY_F10)
+ 			btn->code = BTN_MODE;
+ 
++		/*
++		 * Stock DT face codes follow the print, not the position (photo +
++		 * key test, v19a): the RG556 is Nintendo style (X top, A right,
++		 * B bottom, Y left), and printed A sends BTN_SOUTH, printed B
++		 * BTN_EAST, as Android expects. Linux gamepad convention, as on
++		 * the other ROCKNIX handhelds: bottom SOUTH, right EAST. X (NORTH)
++		 * and Y (WEST) already match. Only for the stock node; a fixed DT
++		 * can use the anbernic compatible with positional codes.
++		 */
++		if (positional && stock_node && btn->type == EV_KEY) {
++			if (btn->code == BTN_SOUTH)		/* A, right */
++				btn->code = BTN_EAST;
++			else if (btn->code == BTN_EAST)		/* B, bottom */
++				btn->code = BTN_SOUTH;
++		}
++
+ 		if (fwnode_property_read_u32(child, "linux,input-type", &btn->type))
+ 			btn->type = EV_KEY;
+ 
