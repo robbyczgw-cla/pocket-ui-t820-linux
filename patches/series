@@ -16,3 +16,4 @@
 0016-nvmem-sc27xx-efuse-UMP9620-UMS9620-s-PMIC.patch
 0017-mailbox-add-Unisoc-r2-mailbox-UMS9620.patch
 0018-ASoC-sprd-import-the-UMS512-vendor-port-audio-stack-.patch
+0019-ASoC-sprd-vendor-build-on-6.18-pcm_construct-pcm_des.patch

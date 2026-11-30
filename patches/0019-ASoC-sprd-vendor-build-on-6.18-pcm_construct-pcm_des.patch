@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 22:05:01 +0100
+Subject: [PATCH 19/81] ASoC: sprd: vendor: build on 6.18
+ (pcm_construct/pcm_destruct)
+
+The import targets 7.2, where the component callbacks are .pcm_new and
+.pcm_free again; 6.18 still calls them .pcm_construct/.pcm_destruct.
+That is the only change the stack needs to compile on 6.18.55.
+
+Origin: ours (pocket-ui Linux 6.18 compatibility fix)
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+
+diff --git a/sound/soc/sprd/vendor/sprd-dmaengine-pcm.c b/sound/soc/sprd/vendor/sprd-dmaengine-pcm.c
+index 991e28430..57a3f8996 100755
+--- a/sound/soc/sprd/vendor/sprd-dmaengine-pcm.c
++++ b/sound/soc/sprd/vendor/sprd-dmaengine-pcm.c
+@@ -1976,8 +1976,9 @@ static struct snd_soc_component_driver sprd_soc_platform = {
+ 	.trigger = sprd_pcm_comp_trigger,
+ 	.pointer = sprd_pcm_comp_pointer,
+ 	.mmap = sprd_pcm_comp_mmap,
+-	.pcm_new = sprd_pcm_comp_new,
+-	.pcm_free = sprd_pcm_comp_free,
++	/* 6.18 names; 7.x renamed them back to .pcm_new/.pcm_free */
++	.pcm_construct = sprd_pcm_comp_new,
++	.pcm_destruct = sprd_pcm_comp_free,
+ };
+ 
+ static void pm_normal_dma_chan_release(struct sprd_runtime_data *rtd)
