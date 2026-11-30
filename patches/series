@@ -20,3 +20,4 @@
 0020-ASoC-sprd-vendor-add-MCDT-r2p0-UMS9620.patch
 0021-ASoC-sprd-vendor-UMS9620-flavour-with-the-UMP9620-co.patch
 0022-ASoC-sprd-vendor-card-leave-out-dai-links-without-a-.patch
+0023-soc-sprd-audcp-boot-UMS9620-vendor-binding-keep-an-L.patch

@@ -1,0 +1,210 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 22:10:30 +0100
+Subject: [PATCH 23/81] soc: sprd: audcp-boot: UMS9620 vendor binding, keep an
+ LK-booted DSP
+
+On UMS9620 (RG556) the stock LK loads the l_agdsp partition and starts the
+audio DSP itself ("audio cp boot ok!" in LK); the vendor kernel driver
+never loads firmware at probe. Match the vendor node unisoc,audcp-boot,
+take the DSP and shared-memory regions from audio-mem-mgr (the vendor
+node has no memory-region), and leave a DSP alone that is powered with
+its boot vector in our region. Otherwise load agdsp.bin and boot it as on
+UMS512. force_boot=1 always reloads. No power domain on the vendor DT.
+
+Origin: derived (thwonp/linux-mainline-sprd @ 8dd3fac (sprd-audcp-boot.c) & RG556 UMS9620 vendor binding)
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+
+diff --git a/drivers/soc/sprd/sprd-audcp-boot.c b/drivers/soc/sprd/sprd-audcp-boot.c
+index 19037c078..63b36ef85 100644
+--- a/drivers/soc/sprd/sprd-audcp-boot.c
++++ b/drivers/soc/sprd/sprd-audcp-boot.c
+@@ -8,6 +8,7 @@
+ #include <linux/mfd/syscon.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
++#include <linux/of_device.h>
+ #include <linux/of_address.h>
+ #include <linux/of_reserved_mem.h>
+ #include <linux/platform_device.h>
+@@ -18,6 +19,10 @@
+ #define AGDSP_BOOT_OFFSET		0x80
+ #define AGDSP_BOOT_PROTECT_MAGIC	0x9620
+ 
++static bool force_boot;
++module_param(force_boot, bool, 0444);
++MODULE_PARM_DESC(force_boot, "load agdsp.bin and (re)boot the DSP even if the bootloader started it");
++
+ enum audcp_ctrl {
+ 	CTRL_SYS_SHUTDOWN,
+ 	CTRL_CORE_SHUTDOWN,
+@@ -52,7 +57,20 @@ static const char * const audcp_ctrl_name[CTRL_MAX] = {
+ 	[CTRL_ACCESS_ENABLE] = "accessenable",
+ };
+ 
++struct audcp_boot_data {
++	/*
++	 * UMS9620 (RG556 and friends): the stock LK loads l_agdsp and boots
++	 * the DSP before the kernel starts ("audio cp boot ok!" in LK), the
++	 * vendor kernel driver only reboots it on request. Leave a running
++	 * DSP alone; boot it from agdsp.bin only if LK did not.
++	 */
++	bool keep_running_dsp;
++	/* the vendor UMS9620 node has no memory-region; use audio-mem-mgr's */
++	bool regions_from_audio_mem;
++};
++
+ struct audcp_boot {
++	const struct audcp_boot_data *data;
+ 	struct device *dev;
+ 	struct regmap *map[CTRL_MAX];
+ 	u32 reg[CTRL_MAX];
+@@ -116,6 +134,36 @@ static void audcp_boot_start(struct audcp_boot *b)
+ 	audcp_set(b, CTRL_SYS_RESET, false);
+ }
+ 
++/* PMU "sys status" field: 0 = power-up finished, 7 = powered off (vendor) */
++#define AUDCP_SYS_STATUS_OFF	7
++
++static u32 audcp_read_field(struct audcp_boot *b, enum audcp_ctrl c)
++{
++	u32 val = 0;
++
++	if (!b->map[c])
++		return ~0U;
++	regmap_read(b->map[c], b->reg[c], &val);
++	return (val & b->mask[c]) >> (ffs(b->mask[c]) - 1);
++}
++
++/*
++ * The DSP counts as running if it is powered and its boot vector points
++ * into our DSP region, i.e. somebody (LK) loaded and started it there.
++ */
++static bool audcp_dsp_running(struct audcp_boot *b)
++{
++	u32 sys = audcp_read_field(b, CTRL_SYS_STATUS);
++	u32 vec = audcp_read_field(b, CTRL_BOOTVECTOR);
++	u32 want = (b->fw_phys + AGDSP_BOOT_OFFSET) >> 1;
++
++	dev_info(b->dev, "dsp state: sys %#x core %#x sleep %#x vector %#x (expect %#x)\n",
++		 sys, audcp_read_field(b, CTRL_CORE_STATUS),
++		 audcp_read_field(b, CTRL_SLEEP_STATUS), vec, want);
++
++	return sys != AUDCP_SYS_STATUS_OFF && sys != ~0U && vec == want;
++}
++
+ static int audcp_boot_load_firmware(struct audcp_boot *b)
+ {
+ 	const struct firmware *fw;
+@@ -148,10 +196,26 @@ static int audcp_boot_map_region(struct device *dev, int idx,
+ 				 void __iomem **virt, phys_addr_t *phys,
+ 				 size_t *size)
+ {
++	struct audcp_boot *b = dev_get_drvdata(dev);
++	struct device_node *owner = dev->of_node, *mgr = NULL;
+ 	struct reserved_mem *rmem;
+ 	struct device_node *np;
+ 
+-	np = of_parse_phandle(dev->of_node, "memory-region", idx);
++	if (b && b->data && b->data->regions_from_audio_mem) {
++		/*
++		 * audio-mem-mgr's memory-region = <audio-mem audiodsp-mem>;
++		 * we want <audiodsp-mem audio-mem>, as on UMS512.
++		 */
++		mgr = of_find_compatible_node(NULL, NULL,
++					      "unisoc,audio-mem-sharkl5");
++		if (!mgr)
++			return -ENODEV;
++		owner = mgr;
++		idx = idx ? 0 : 1;
++	}
++
++	np = of_parse_phandle(owner, "memory-region", idx);
++	of_node_put(mgr);
+ 	if (!np)
+ 		return -ENODEV;
+ 
+@@ -183,6 +247,8 @@ static int audcp_boot_probe(struct platform_device *pdev)
+ 	if (!b)
+ 		return -ENOMEM;
+ 	b->dev = dev;
++	b->data = of_device_get_match_data(dev);
++	platform_set_drvdata(pdev, b);
+ 
+ 	of_property_read_u32(dev->of_node, "dsp-reboot-mode", &b->dsp_reboot_mode);
+ 
+@@ -213,6 +279,13 @@ static int audcp_boot_probe(struct platform_device *pdev)
+ 	audcp_boot_map_region(dev, 1, &b->smsg_virt, NULL, &b->smsg_size);
+ 
+ 	np = of_parse_phandle(dev->of_node, "sprd,audcp-aon-iram", 0);
++	if (!np && b->data && b->data->regions_from_audio_mem) {
++		struct device_node *mgr = of_find_compatible_node(NULL, NULL,
++						"unisoc,audio-mem-sharkl5");
++
++		np = of_parse_phandle(mgr, "sprd,audcp-aon-iram", 0);
++		of_node_put(mgr);
++	}
+ 	if (np) {
+ 		struct resource res;
+ 
+@@ -224,16 +297,27 @@ static int audcp_boot_probe(struct platform_device *pdev)
+ 		of_node_put(np);
+ 	}
+ 
+-	ret = audcp_boot_load_firmware(b);
+-	if (ret)
+-		return ret;
++	if (b->data && b->data->keep_running_dsp && !force_boot &&
++	    audcp_dsp_running(b)) {
++		dev_info(dev, "audio DSP already running (booted by the bootloader), not touching it\n");
++	} else {
++		ret = audcp_boot_load_firmware(b);
++		if (ret)
++			return ret;
++
++		/*
++		 * The boot sequence drives the AUDCP power/reset controls
++		 * directly through the PMU/AON regmaps, exactly like the
++		 * vendor sprd_audcp_boot driver.
++		 */
++		audcp_boot_start(b);
++		dev_info(dev, "audio DSP booted from %s (fw@%pa, vector=%#x)\n",
++			 AGDSP_FIRMWARE_NAME, &b->fw_phys, b->boot_vector);
++	}
+ 
+-	/*
+-	 * The boot sequence drives the AUDCP power/reset controls directly
+-	 * through the PMU/AON regmaps, exactly like the vendor
+-	 * sprd_audcp_boot driver.
+-	 */
+-	audcp_boot_start(b);
++	if (b->data && b->data->keep_running_dsp &&
++	    !of_property_present(dev->of_node, "#power-domain-cells"))
++		return 0;	/* vendor DT: nothing consumes a power domain */
+ 
+ 	/*
+ 	 * Everything in AGCP address space (audcpahb/audcpapb clock gates,
+@@ -260,16 +344,18 @@ static int audcp_boot_probe(struct platform_device *pdev)
+ 		return dev_err_probe(dev, ret, "failed to add genpd provider\n");
+ 	}
+ 
+-	platform_set_drvdata(pdev, b);
+-
+-	dev_info(dev, "audio DSP booted (fw@%pa, vector=%#x)\n",
+-		 &b->fw_phys, b->boot_vector);
+-
+ 	return 0;
+ }
+ 
++static const struct audcp_boot_data ums9620_audcp_data = {
++	.keep_running_dsp = true,
++	.regions_from_audio_mem = true,
++};
++
+ static const struct of_device_id audcp_boot_match[] = {
+ 	{ .compatible = "sprd,ums512-audcp-boot" },
++	/* vendor binding as in the stock UMS9620 (RG556) device tree */
++	{ .compatible = "unisoc,audcp-boot", .data = &ums9620_audcp_data },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(of, audcp_boot_match);
