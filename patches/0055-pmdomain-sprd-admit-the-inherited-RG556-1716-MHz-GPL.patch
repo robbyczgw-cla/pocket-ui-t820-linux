@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 23:22:50 +0100
+Subject: [PATCH 55/81] pmdomain: sprd: admit the inherited RG556 1716 MHz GPLL
+
+The RG556 v19p clock readback reports an inherited GPLL at 1716 MHz and GPLL/2 at 858 MHz. The upper rate bound blocks the board before it can qualify indices 5 and 6. Extend the bound to that observed root rate. The divided rates are 686.4 and 858 MHz, derived using the same ratios as the measured W202DS 655.2/819 and 676/845 MHz profiles. The RG556 stock DT nominal rates are 680 and 850 MHz at 700 and 750 mV. All inherited map, voltage slot, regulator and transition readback checks still apply.
+
+References: Yeamika/w202ds-linux 82cb17b1, Devices/gpu/README.md and Devices/gpu/source/panfrost/panfrost_ums9620.c; RG556 stock DTB, gpu@23140000 operating-points.
+Origin: derived (Yeamika/w202ds-linux @ 82cb17b1 (panfrost_ums9620))
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+
+diff --git a/drivers/pmdomain/sprd/ums9620-gfx.c b/drivers/pmdomain/sprd/ums9620-gfx.c
+index aa56a2f9d..a47e7fbb7 100644
+--- a/drivers/pmdomain/sprd/ums9620-gfx.c
++++ b/drivers/pmdomain/sprd/ums9620-gfx.c
+@@ -60,7 +60,7 @@
+ #define GPU_GPLL_DIV_2P5_INDEX	5
+ #define GPU_GPLL_DIV_2_INDEX	6
+ #define GPU_GPLL_MIN_HZ		1638000000UL
+-#define GPU_GPLL_MAX_HZ		1700000000UL
++#define GPU_GPLL_MAX_HZ		1716000000UL
+ #define GPU_LAST_STOCK_SLOT	4
+ #define GPU_NIC_BASE		0x23018000
+ #define GPU_NIC_SIZE		0x100
