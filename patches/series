@@ -40,3 +40,4 @@
 0040-Bluetooth-add-btsprdsdio-for-the-Unisoc-Marlin3-Lite.patch
 0041-wifi-sc23xx-build-on-6.18-add_key-del_key-take-the-n.patch
 0042-Bluetooth-btsprdsdio-take-a-fixed-BD-address-from-a-.patch
+0043-wifi-sc23xx-defer-the-SDIO-probe-until-wcnmodem.bin-.patch

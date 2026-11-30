@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 12:22:16 +0100
+Subject: [PATCH 43/81] wifi: sc23xx: defer the SDIO probe until wcnmodem.bin
+ is reachable
+
+Built in, the probe runs before the filesystem with the firmware is mounted
+(the RG556 test image: ROCKNIX userland, firmware under /storage). Every
+deferred-probe pass then powered the chip, scanned the SDIO card and failed
+the download. Look for wcnmodem.bin first (firmware_request_nowarn, a file
+lookup) and return -EPROBE_DEFER without touching the chip. As a module
+loaded from the rootfs nothing changes: the file is there.
+
+Origin: ours (pocket-ui RG556 Wi-Fi bring-up)
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+
+diff --git a/drivers/net/wireless/unisoc/sdio.c b/drivers/net/wireless/unisoc/sdio.c
+index 7c7edf115..0d1bd54f0 100644
+--- a/drivers/net/wireless/unisoc/sdio.c
++++ b/drivers/net/wireless/unisoc/sdio.c
+@@ -8,6 +8,7 @@
+  * Copyright (C) 2021-2022 Unisoc (Shanghai) Technologies Co. Ltd
+  */
+ 
++#include <linux/firmware.h>
+ #include <linux/kthread.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+@@ -612,6 +613,25 @@ static int sc23xx_sdio_probe(struct platform_device *pdev)
+ 		goto err_free;
+ 	}
+ 
++	/*
++	 * Built in (a monolithic kernel such as the RG556 test image), this
++	 * probe runs long before the filesystem holding wcnmodem.bin is
++	 * mounted. Powering the chip only to fail the download costs a card
++	 * scan on every deferred-probe pass, so look for the file first and
++	 * defer without touching the chip; userspace re-triggers the probe
++	 * (drivers_probe) once the firmware path is in place.
++	 */
++	{
++		const struct firmware *fw;
++
++		if (firmware_request_nowarn(&fw, "wcnmodem.bin", &pdev->dev)) {
++			dev_info(&pdev->dev, "wcnmodem.bin not reachable yet, deferring\n");
++			ret = -EPROBE_DEFER;
++			goto err_chn_deinit;
++		}
++		release_firmware(fw);
++	}
++
+ 	/*
+ 	 * Power the chip on and download the firmware. Unlike the one-shot
+ 	 * WCN_AUTO cali cycle, this wlan client holds the chip powered for
