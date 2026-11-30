@@ -1,0 +1,377 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 12:08:15 +0100
+Subject: [PATCH 24/81] ASoC: sprd: vendor: UMP9620 headphone jack detection
+ (plug state)
+
+The vendor port had only a headset stub, so the RG556's 3.5 mm jack never
+reported anything and userspace could not switch between speaker and
+headphones by itself.
+
+Add ump9620/sprd-headset-jack.c (SND_SOC_UNISOC_UMP9620_JACK, default y)
+behind the existing headset interface. It brings up the codec's detect
+block like Unisoc's sprd-headset-ump9620.c (5.4 BSP): DCL 32K and INTC
+clocks on, VREF/LDETL/LDETH/GDET/MDET enabled, headmic pull-down armed.
+Instead of the vendor EIC state machine a freezable delayed work polls the
+live comparator status in ANA_STS0 (default bit 15, HDST_INSERT_ALL) and
+debounces it. The result is the ALSA jack "Headphone Jack" (kcontrol and
+SW_HEADPHONE_INSERT), which ALSA UCM JackControl and PipeWire use.
+
+No mic, button or 3/4-pole detection; the probe never returns
+-EPROBE_DEFER, so a missing detect block cannot take the card down.
+Module parameters jack_poll_ms, jack_insert_bit, jack_active_low,
+jack_debounce and the read-only jack_sts0 are for the first device test.
+
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Origin: derived (weikaizhi4/android_kernel_ums9620 @ dfab7ff34 (sprd-headset-ump9620.c))
+
+diff --git a/sound/soc/sprd/vendor/Kconfig b/sound/soc/sprd/vendor/Kconfig
+index b64dd060a..defacd48c 100644
+--- a/sound/soc/sprd/vendor/Kconfig
++++ b/sound/soc/sprd/vendor/Kconfig
+@@ -31,3 +31,14 @@ config SND_SOC_UNISOC_VBC_V4_UMP9620
+ 	  the r2 mailbox (UNISOC_MBOX_R2). Binds to the vendor compatibles of
+ 	  the stock RG556 device tree. The machine card keeps its vendor name
+ 	  "unisoc,vbc-v4-codec-sc2730" and ALSA card name sprdphone-sc2730.
++
++config SND_SOC_UNISOC_UMP9620_JACK
++	bool "UMP9620 headphone jack detection (plug state only)"
++	depends on SND_SOC_UNISOC_VBC_V4_UMP9620
++	default y
++	help
++	  Reports headphone plug and unplug of the UMP9620 3.5 mm jack as the
++	  ALSA jack "Headphone Jack" (kcontrol and input switch event), for
++	  ALSA UCM JackControl and PipeWire. Polls the codec's detect status;
++	  no mic, button or headset-type detection. Off: the old stub, the
++	  jack then always reads unplugged.
+diff --git a/sound/soc/sprd/vendor/Makefile b/sound/soc/sprd/vendor/Makefile
+index e1eb6e2f1..d1376244a 100644
+--- a/sound/soc/sprd/vendor/Makefile
++++ b/sound/soc/sprd/vendor/Makefile
+@@ -46,6 +46,8 @@ snd-soc-unisoc-vbc-v4-sc2730-y := $(vbc-v4-head) mcdt_hw.o $(vbc-v4-common) \
+ snd-soc-unisoc-vbc-v4-ump9620-y := $(vbc-v4-head) ump9620/mcdt_hw_r2p0.o \
+ 	$(vbc-v4-common) ump9620/sprd-audio-power.o \
+ 	ump9620/sprd-audio-power-dev.o ump9620/sprd-codec.o $(vbc-v4-tail)
++snd-soc-unisoc-vbc-v4-ump9620-$(CONFIG_SND_SOC_UNISOC_UMP9620_JACK) += \
++	ump9620/sprd-headset-jack.o
+ 
+ obj-$(CONFIG_SND_SOC_UNISOC_VBC_V4_SC2730) += snd-soc-unisoc-vbc-v4-sc2730.o
+ obj-$(CONFIG_SND_SOC_UNISOC_VBC_V4_UMP9620) += snd-soc-unisoc-vbc-v4-ump9620.o
+diff --git a/sound/soc/sprd/vendor/sprd-headset-stub.c b/sound/soc/sprd/vendor/sprd-headset-stub.c
+index 51693ec65..01dc9829c 100644
+--- a/sound/soc/sprd/vendor/sprd-headset-stub.c
++++ b/sound/soc/sprd/vendor/sprd-headset-stub.c
+@@ -2,12 +2,15 @@
+ /*
+  * No-op headset stubs: jack detection is not required for the
+  * NORMAL_AP01 speaker playback path. sprd_codec_intc_irq/enable live in
+- * sprd-codec.c itself.
++ * sprd-codec.c itself. With SND_SOC_UNISOC_UMP9620_JACK the headset half
++ * comes from ump9620/sprd-headset-jack.c instead.
+  */
++#include <linux/kconfig.h>
+ #include <linux/platform_device.h>
+ 
+ #include "sprd-headset.h"
+ 
++#if !IS_ENABLED(CONFIG_SND_SOC_UNISOC_UMP9620_JACK)
+ void sprd_headset_set_global_variables(struct sprd_headset_global_vars *glb)
+ {
+ }
+@@ -39,6 +42,7 @@ void sprd_headset_remove(void)
+ void headset_set_audio_state(bool enable)
+ {
+ }
++#endif
+ 
+ /*
+  * sprd_codec_intc_enable's real implementation lives in the (unported)
+diff --git a/sound/soc/sprd/vendor/ump9620/sprd-headset-jack.c b/sound/soc/sprd/vendor/ump9620/sprd-headset-jack.c
+new file mode 100644
+index 000000000..ea1989c37
+--- /dev/null
++++ b/sound/soc/sprd/vendor/ump9620/sprd-headset-jack.c
+@@ -0,0 +1,283 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * UMP9620 headphone jack: plug state only.
++ *
++ * The detect block bring-up follows Unisoc's sprd-headset-ump9620.c (5.4 BSP,
++ * GPL-2.0, sprd_headset_regulator_init() and sprd_headset_eic_init()): the
++ * 32 kHz DCL clock and the interrupt-controller clock stay on, the detect
++ * references (VREF, LDETL, LDETH, GDET, MDET) are enabled and the headmic
++ * pull-down is armed. What is left out on purpose: mic and button detection
++ * (no capture path in this port), 3/4-pole typing, Type-C analog headsets and
++ * the internal EIC state machine. Instead a freezable delayed work polls the
++ * live comparator status in ANA_STS0 and debounces it in software, so a
++ * wrong guess about the EIC sequencing cannot leave the jack stuck.
++ *
++ * The state is reported as the ALSA jack "Headphone Jack" (kcontrol and
++ * SW_HEADPHONE_INSERT input event), which is what ALSA UCM's JackControl and
++ * PipeWire/WirePlumber act on. Nothing here touches the playback path.
++ *
++ * Module parameters (snd_soc_unisoc_vbc_v4_ump9620.jack_*) exist for the
++ * first device day: which ANA_STS0 bit to follow (15 = HDST_INSERT_ALL,
++ * 11 = HDST_INSERT_LDETL), its polarity, poll interval and debounce count.
++ */
++#include <linux/bits.h>
++#include <linux/minmax.h>
++#include <linux/moduleparam.h>
++#include <linux/notifier.h>
++#include <linux/of.h>
++#include <linux/regulator/consumer.h>
++#include <linux/workqueue.h>
++#include <sound/jack.h>
++#include <sound/soc.h>
++
++#include "sprd-codec.h"
++#include "sprd-headset.h"
++
++static unsigned int jack_poll_ms = 250;
++module_param(jack_poll_ms, uint, 0644);
++MODULE_PARM_DESC(jack_poll_ms, "UMP9620 jack: poll interval in ms (0 at boot = detection off)");
++
++static unsigned int jack_insert_bit = 15;
++module_param(jack_insert_bit, uint, 0644);
++MODULE_PARM_DESC(jack_insert_bit, "UMP9620 jack: ANA_STS0 bit that means plugged (15 INSERT_ALL, 11 LDETL)");
++
++static bool jack_active_low;
++module_param(jack_active_low, bool, 0644);
++MODULE_PARM_DESC(jack_active_low, "UMP9620 jack: the status bit reads 0 when plugged");
++
++static unsigned int jack_debounce = 3;
++module_param(jack_debounce, uint, 0644);
++MODULE_PARM_DESC(jack_debounce, "UMP9620 jack: equal samples before a change is reported");
++
++static unsigned int jack_sts0;
++module_param(jack_sts0, uint, 0444);
++MODULE_PARM_DESC(jack_sts0, "UMP9620 jack: last raw ANA_STS0 value (read only)");
++
++struct ump9620_jack {
++	struct device *dev;
++	struct snd_soc_jack jack;
++	struct delayed_work work;
++	struct regulator *dcl_32k;
++	struct regulator *intc_clk;
++	int state;		/* -1 unknown, 0 out, 1 in */
++	int candidate;
++	unsigned int same;
++	bool ready;
++};
++
++static struct ump9620_jack hp_jack = { .state = -1, .candidate = -1 };
++static BLOCKING_NOTIFIER_HEAD(hp_chain_list);
++
++void sprd_headset_set_global_variables(struct sprd_headset_global_vars *glb)
++{
++	/* the register helpers in sprd-audio-ump9620.h keep a per-file regmap */
++	arch_audio_codec_set_regmap(glb->regmap);
++	arch_audio_codec_set_reg_offset(glb->codec_reg_offset);
++}
++
++static int jack_read(unsigned int reg, unsigned int *val)
++{
++	if (!codec_regmap)
++		return -ENODEV;
++	return sci_adi_read(CODEC_REG(reg), val);
++}
++
++static int jack_set_bits(unsigned int reg, unsigned int bits)
++{
++	if (!codec_regmap)
++		return -ENODEV;
++	return sci_adi_set(CODEC_REG(reg), bits);
++}
++
++static int jack_write(unsigned int reg, unsigned int val, unsigned int mask)
++{
++	if (!codec_regmap)
++		return -ENODEV;
++	return sci_adi_write(CODEC_REG(reg), val, mask);
++}
++
++static void jack_put_supplies(struct ump9620_jack *j)
++{
++	if (j->intc_clk) {
++		regulator_disable(j->intc_clk);
++		regulator_put(j->intc_clk);
++		j->intc_clk = NULL;
++	}
++	if (j->dcl_32k) {
++		regulator_disable(j->dcl_32k);
++		regulator_put(j->dcl_32k);
++		j->dcl_32k = NULL;
++	}
++}
++
++static int jack_get_supply(struct device *dev, const char *id, struct regulator **out)
++{
++	struct regulator *r = regulator_get(dev, id);
++	int ret;
++
++	if (IS_ERR(r))
++		return PTR_ERR(r);
++	ret = regulator_enable(r);
++	if (ret) {
++		regulator_put(r);
++		return ret;
++	}
++	*out = r;
++	return 0;
++}
++
++static int jack_hw_init(struct ump9620_jack *j)
++{
++	unsigned int v;
++	int ret;
++
++	/* the vendor driver keeps both on from boot (sprd_headset_regulator_init) */
++	ret = jack_get_supply(j->dev, "CLK_DCL_32K", &j->dcl_32k);
++	if (!ret)
++		ret = jack_get_supply(j->dev, "DIG_CLK_INTC", &j->intc_clk);
++	if (ret) {
++		jack_put_supplies(j);
++		return ret;
++	}
++
++	/* detect references, as sprd_headset_eic_init() */
++	ret = jack_set_bits(ANA_HDT0, HEDET_VREF_EN | HEDET_GDET_EN);
++	ret = ret ?: jack_set_bits(ANA_HDT2, HEDET_LDETL_EN | HEDET_LDETH_EN | HEDET_MDET_EN);
++	ret = ret ?: jack_set_bits(ANA_PMU2, BIT(12));		/* BIAS_RSV1 */
++	/* headmic pull-down while unplugged (sprd_hmicbias_hw_control_enable) */
++	ret = ret ?: jack_set_bits(ANA_HDT1, HEDET_PLGPD_EN);
++	/* debounced EIC data readable, internal EIC interrupts off: we poll */
++	ret = ret ?: jack_write(ANA_INT1, EIC_DBNC_DMSK(0xffff), EIC_DBNC_DMSK(0xffff));
++	ret = ret ?: jack_write(ANA_INT6, EIC_DBNC_IE(0), EIC_DBNC_IE(0xffff));
++	ret = ret ?: jack_read(ANA_STS0, &v);
++	if (ret) {
++		jack_put_supplies(j);
++		return ret;
++	}
++	jack_sts0 = v;
++	dev_info(j->dev, "jack: HDT0..2 %#x %#x %#x, ANA_STS0 %#x\n",
++		 jack_read(ANA_HDT0, &v) ? 0 : v, jack_read(ANA_HDT1, &v) ? 0 : v,
++		 jack_read(ANA_HDT2, &v) ? 0 : v, jack_sts0);
++	return 0;
++}
++
++static void jack_work(struct work_struct *work)
++{
++	struct ump9620_jack *j = container_of(to_delayed_work(work), struct ump9620_jack, work);
++	unsigned int sts0;
++	int in;
++
++	if (jack_read(ANA_STS0, &sts0))
++		goto again;
++	if (sts0 != jack_sts0)
++		dev_dbg(j->dev, "jack: ANA_STS0 %#x -> %#x\n", jack_sts0, sts0);
++	jack_sts0 = sts0;
++
++	in = !!(sts0 & BIT(jack_insert_bit & 15)) ^ jack_active_low;
++	if (in != j->candidate) {
++		j->candidate = in;
++		j->same = 1;
++	} else if (j->same < UINT_MAX) {
++		j->same++;
++	}
++
++	if (j->same >= max(jack_debounce, 1U) && in != j->state) {
++		j->state = in;
++		dev_info(j->dev, "jack: headphone %s (ANA_STS0 %#x, bit %u)\n",
++			 in ? "plugged" : "unplugged", sts0, jack_insert_bit & 15);
++		snd_soc_jack_report(&j->jack, in ? SND_JACK_HEADPHONE : 0, SND_JACK_HEADPHONE);
++		blocking_notifier_call_chain(&hp_chain_list, in, NULL);
++	}
++again:
++	if (jack_poll_ms)
++		queue_delayed_work(system_freezable_wq, &j->work, msecs_to_jiffies(jack_poll_ms));
++}
++
++/*
++ * Called from the codec's component probe. Never returns -EPROBE_DEFER:
++ * the codec would then fail and take the whole card with it.
++ */
++int sprd_headset_soc_probe(struct snd_soc_component *codec)
++{
++	struct ump9620_jack *j = &hp_jack;
++	struct snd_soc_card *card = codec->card;
++	struct device_node *np;
++	u32 jack_type = 0;
++	int ret;
++
++	if (j->ready)
++		return 0;
++	if (!card || !card->dev || !card->dev->of_node)
++		return -ENODEV;
++
++	np = of_parse_phandle(card->dev->of_node, "sprd-audio-card,headset", 0);
++	if (!np || !of_device_is_available(np)) {
++		of_node_put(np);
++		dev_info(codec->dev, "jack: no headset node, detection off\n");
++		return -ENODEV;
++	}
++	of_property_read_u32(np, "sprd,jack-type", &jack_type);
++	of_node_put(np);
++
++	if (!jack_poll_ms) {
++		dev_info(codec->dev, "jack: detection off (jack_poll_ms=0)\n");
++		return -ENODEV;
++	}
++
++	j->dev = codec->dev;
++	ret = jack_hw_init(j);
++	if (ret) {
++		dev_warn(codec->dev, "jack: detect block not ready (%d), detection off\n", ret);
++		return ret == -EPROBE_DEFER ? -ENODEV : ret;
++	}
++
++	ret = snd_soc_card_jack_new(card, "Headphone Jack", SND_JACK_HEADPHONE, &j->jack);
++	if (ret) {
++		jack_put_supplies(j);
++		dev_warn(codec->dev, "jack: cannot create the ALSA jack (%d)\n", ret);
++		return ret == -EPROBE_DEFER ? -ENODEV : ret;
++	}
++
++	j->state = -1;
++	j->candidate = -1;
++	j->same = 0;
++	INIT_DELAYED_WORK(&j->work, jack_work);
++	/* first sample after the PMIC audio block had a moment to settle */
++	queue_delayed_work(system_freezable_wq, &j->work, msecs_to_jiffies(1000));
++	j->ready = true;
++	dev_info(codec->dev, "jack: polling ANA_STS0 bit %u%s every %u ms, debounce %u, DT jack-type %u\n",
++		 jack_insert_bit & 15, jack_active_low ? " (active low)" : "", jack_poll_ms,
++		 jack_debounce, jack_type);
++	return 0;
++}
++
++void sprd_headset_remove(void)
++{
++	struct ump9620_jack *j = &hp_jack;
++
++	if (!j->ready)
++		return;
++	j->ready = false;
++	cancel_delayed_work_sync(&j->work);
++	jack_put_supplies(j);
++	j->state = -1;
++}
++
++int headset_register_notifier(struct notifier_block *nb)
++{
++	return blocking_notifier_chain_register(&hp_chain_list, nb);
++}
++
++int headset_unregister_notifier(struct notifier_block *nb)
++{
++	return blocking_notifier_chain_unregister(&hp_chain_list, nb);
++}
++
++int headset_get_plug_state(void)
++{
++	return hp_jack.state > 0;
++}
++
++void headset_set_audio_state(bool on)
++{
++}
