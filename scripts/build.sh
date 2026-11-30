@@ -130,8 +130,11 @@ else
         echo "Pass --firmware-dir DIR (with wireless-regdb files) or --no-extra-firmware." >&2
         exit 1
     fi
-    fw_abs="$(cd "$FIRMWARE_DIR" && pwd)"
-    sed -i 's|^CONFIG_EXTRA_FIRMWARE_DIR=.*|CONFIG_EXTRA_FIRMWARE_DIR="'"$fw_abs"'"|' "$KBUILD_OUT/.config"
+    # Copy the files into the source tree and use a relative directory (Kbuild resolves it
+    # against srctree): the .config embedded in the kernel (IKCONFIG) then names no host path.
+    mkdir -p "$SRC_TREE/firmware"
+    cp "$FIRMWARE_DIR/regulatory.db" "$FIRMWARE_DIR/regulatory.db.p7s" "$SRC_TREE/firmware/"
+    sed -i 's|^CONFIG_EXTRA_FIRMWARE_DIR=.*|CONFIG_EXTRA_FIRMWARE_DIR="firmware"|' "$KBUILD_OUT/.config"
 fi
 
 export KBUILD_BUILD_USER="$BUILD_USER"
