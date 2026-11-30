@@ -53,3 +53,4 @@
 0053-Input-rg556-singleadc-report-A-and-B-by-position.patch
 0054-drm-panfrost-qualify-RG556-GPU-OPPs-above-384-MHz.patch
 0055-pmdomain-sprd-admit-the-inherited-RG556-1716-MHz-GPL.patch
+0056-drm-sprd-add-RG556-UMS9620-DPU-r6p0-display-handoff-.patch

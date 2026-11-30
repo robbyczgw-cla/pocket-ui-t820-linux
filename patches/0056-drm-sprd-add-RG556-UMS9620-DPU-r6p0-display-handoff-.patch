@@ -1,0 +1,692 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 15:26:23 +0100
+Subject: [PATCH 56/81] drm: sprd: add RG556 UMS9620 DPU r6p0 display handoff
+ driver
+
+KMS on the pipeline LK leaves running: no power domain switching (the vpu_pd_top driver freezes the chip),
+no DPU/DSI/panel reset, LK's timings from the stock DT's display-timings. Layer 0 points at our buffers and is
+latched (CTRL[4], IRQ 18), VSync from DPU IRQ 4, brightness as DCS 0x51 generic short writes with the stock
+oled-backlight table, DPMS off = layer 0 off (DPU background black) + brightness 0. Removes simpledrm through the
+aperture helpers. Registers and latch handling follow the W202DS r6p0 driver (Yeamika/w202ds-linux@82cb17b,
+GPL-2.0-only). rg556_lk_display.enable=0 keeps simpledrm. Built, not run on a device.
+
+Origin: derived (Yeamika/w202ds-linux @ 82cb17b (w202_r6p0_main.c) & weikaizhi4/android_kernel_ums9620 (dpu_r6p0.c))
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+
+diff --git a/drivers/gpu/drm/sprd/Kconfig b/drivers/gpu/drm/sprd/Kconfig
+index 52da8db05..e3946db96 100644
+--- a/drivers/gpu/drm/sprd/Kconfig
++++ b/drivers/gpu/drm/sprd/Kconfig
+@@ -13,3 +13,17 @@ config DRM_SPRD
+ 	  Choose this option if you have a Unisoc chipset.
+ 	  If M is selected the module will be called sprd_drm.
+ 
++
++config DRM_RG556_LK_DISPLAY
++	bool "Anbernic RG556: take over the bootloader's display (UMS9620 DPU r6p0)"
++	depends on DRM=y && DRM_SPRD=y && OF && ARM64
++	select DRM_GEM_DMA_HELPER
++	select DRM_KMS_HELPER
++	select DRM_CLIENT_SELECTION
++	select APERTURE_HELPERS
++	select BACKLIGHT_CLASS_DEVICE
++	select MFD_SYSCON
++	select VIDEOMODE_HELPERS
++	help
++	  KMS on the display LK leaves running on the Anbernic RG556: no power domain switching, no DPU/DSI/panel
++	  reset; layer 0 flips with VSync from the DPU and DCS 0x51 brightness. rg556_lk_display.enable=0 keeps simpledrm.
+diff --git a/drivers/gpu/drm/sprd/Makefile b/drivers/gpu/drm/sprd/Makefile
+index e82e6a6f8..1c2cdbfe8 100644
+--- a/drivers/gpu/drm/sprd/Makefile
++++ b/drivers/gpu/drm/sprd/Makefile
+@@ -5,4 +5,5 @@ sprd-drm-y := sprd_drm.o \
+ 	sprd_dsi.o \
+ 	megacores_pll.o
+ 
+-obj-$(CONFIG_DRM_SPRD) += sprd-drm.o
+\ No newline at end of file
++obj-$(CONFIG_DRM_SPRD) += sprd-drm.o
++obj-$(CONFIG_DRM_RG556_LK_DISPLAY) += rg556_lk_display.o
+diff --git a/drivers/gpu/drm/sprd/rg556_lk_display.c b/drivers/gpu/drm/sprd/rg556_lk_display.c
+new file mode 100644
+index 000000000..e4c70e4b5
+--- /dev/null
++++ b/drivers/gpu/drm/sprd/rg556_lk_display.c
+@@ -0,0 +1,636 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Anbernic RG556 (Unisoc UMS9620): KMS on the display the bootloader (LK) left running.
++ *
++ * LK powers the VPU domain, programs DPU r6p0, DSI0/D-PHY and the CH13721B OLED panel (video burst, RGB888, no DSC)
++ * and scans out layer 0 from 0xb0000000. This driver takes that pipeline over as it is: it never switches the power
++ * domain (the vpu_pd_top driver freezes the chip today), never resets DPU/DSI/panel and keeps LK's timings. It only
++ * points layer 0 at its own buffers, latches them, reports VSync from the DPU interrupt and sets the brightness with
++ * the panel's DCS 0x51 command through DSI0's generic packet interface (values from the stock DT's oled-backlight).
++ *
++ * Register layout and the latch/IRQ handling follow the W202DS r6p0 driver (Yeamika/w202ds-linux@82cb17b,
++ * Devices/drm/source/baseline, GPL-2.0-only): layers at 0x30 + 0x40 n, LAYER_ENABLE 0x2c, CTRL[4] latches layer
++ * shadows and raises IRQ 18, VSYNC is IRQ 4.
++ *
++ * Off (DPMS) disables layer 0 (the DPU shows its black background) and sets the panel to brightness 0; panel
++ * sleep-in/out and a cold start are not done here.
++ *
++ * Fallback: before simpledrm is removed, LK's unchanged layer registers are latched once and VSync is counted for
++ * 100 ms; without both the driver steps back and simpledrm keeps the picture. rg556_lk_display.enable=0 on the
++ * command line keeps simpledrm without touching the DPU at all.
++ */
++#include <linux/aperture.h>
++#include <linux/backlight.h>
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/mfd/syscon.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/of_irq.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++
++#include <video/display_timing.h>
++#include <video/of_display_timing.h>
++#include <video/videomode.h>
++
++#include <drm/clients/drm_client_setup.h>
++#include <drm/drm_atomic_helper.h>
++#include <drm/drm_connector.h>
++#include <drm/drm_drv.h>
++#include <drm/drm_fb_dma_helper.h>
++#include <drm/drm_fbdev_dma.h>
++#include <drm/drm_fourcc.h>
++#include <drm/drm_framebuffer.h>
++#include <drm/drm_gem_atomic_helper.h>
++#include <drm/drm_gem_dma_helper.h>
++#include <drm/drm_gem_framebuffer_helper.h>
++#include <drm/drm_modes.h>
++#include <drm/drm_probe_helper.h>
++#include <drm/drm_simple_kms_helper.h>
++#include <drm/drm_vblank.h>
++
++#define DRV_NAME		"rg556-lk-display"
++
++#define DPU_PATH		"/soc/dpuvsp/dpu@31000000"
++#define DSI_PATH		"/soc/dpuvsp/dsi@31300000"
++#define VPU_PD_PATH		"/soc/mm/power-domain@0"
++#define PANEL_PATH		"/lcds/lcd_ch13721b_gvo548_truly_mipi_fhd"
++#define LK_FB_BASE		0xb0000000
++#define LK_FB_SIZE		0x9e4000
++
++/* DPU r6p0 */
++#define DPU_VERSION		0x00
++#define DPU_CTRL		0x08
++#define DPU_LATCH		BIT(4)		/* layer shadow update, IRQ 18 when done */
++#define DPU_LAYER_ENABLE	0x2c
++#define DPU_INT_EN		0x250
++#define DPU_INT_CLR		0x254
++#define DPU_INT_STS		0x258
++#define DPU_INT_VSYNC		BIT(4)
++#define DPU_INT_LAY_DONE	BIT(18)
++#define DPU_INT_ERRORS		(BIT(2) | BIT(6) | BIT(7) | BIT(8))
++#define LAY_ADDR		0x30
++#define LAY_CTRL		0x40
++#define LAY_DST_SIZE		0x44
++#define LAY_SRC_SIZE		0x48
++#define LAY_PITCH		0x4c
++#define LAY_POS			0x50
++#define LAY_ALPHA		0x54
++#define LAY_CROP		0x60
++#define LAY_CONST_ALPHA		BIT(2)
++#define LAY_ARGB8888		(3u << 4)
++#define LAY_RGB565		(4u << 4)
++
++/* DSI0 host (generic packets) */
++#define DSI_GEN_HDR		0x6c
++#define DSI_CMD_MODE_STATUS	0x98
++#define DSI_GEN_WDATA_EMPTY	BIT(3)
++#define DSI_GEN_CMD_EMPTY	BIT(5)
++#define DCS_SET_BRIGHTNESS	0x51
++
++static bool enable = true;
++module_param(enable, bool, 0444);
++MODULE_PARM_DESC(enable, "Take over LK's display (default true; false keeps simpledrm)");
++
++struct rg556_lk {
++	struct drm_device drm;
++	struct drm_simple_display_pipe pipe;
++	struct drm_connector connector;
++	struct drm_display_mode mode;
++	void __iomem *dpu;
++	void __iomem *dsi;
++	struct clk *clks[5];
++	struct backlight_device *bl;
++	u8 levels[256];		/* brightness -> DCS 0x51 value, stock DT oled-backlight */
++	struct mutex hw_lock;	/* layer registers, latch, DSI generic FIFO */
++	struct completion latched;
++	bool on;
++	int irq;
++	u64 vsyncs, latches, timeouts, errors;
++};
++
++static struct rg556_lk *to_lk(struct drm_device *drm)
++{
++	return container_of(drm, struct rg556_lk, drm);
++}
++
++static irqreturn_t rg556_lk_irq(int irq, void *data)
++{
++	struct rg556_lk *lk = data;
++	u32 status = readl(lk->dpu + DPU_INT_STS);
++
++	if (!status)
++		return IRQ_NONE;
++	writel(status, lk->dpu + DPU_INT_CLR);
++	if (status & DPU_INT_ERRORS) {
++		lk->errors++;
++		drm_err_ratelimited(&lk->drm, "DPU error IRQ %08x\n", status);
++	}
++	if (status & DPU_INT_VSYNC) {
++		lk->vsyncs++;
++		drm_crtc_handle_vblank(&lk->pipe.crtc);
++	}
++	if (status & DPU_INT_LAY_DONE) {
++		lk->latches++;
++		complete(&lk->latched);
++	}
++	return IRQ_HANDLED;
++}
++
++/* Latch the layer shadows; true once the DPU took them (IRQ 18). */
++static bool rg556_lk_latch(struct rg556_lk *lk)
++{
++	reinit_completion(&lk->latched);
++	writel(DPU_INT_LAY_DONE, lk->dpu + DPU_INT_CLR);
++	writel(readl(lk->dpu + DPU_CTRL) | DPU_LATCH, lk->dpu + DPU_CTRL);
++	if (wait_for_completion_timeout(&lk->latched, msecs_to_jiffies(150)))
++		return true;
++	lk->timeouts++;
++	drm_err_ratelimited(&lk->drm, "layer latch timeout, ctrl %08x\n", readl(lk->dpu + DPU_CTRL));
++	return false;
++}
++
++static int rg556_lk_dsi_wait(struct rg556_lk *lk, u32 mask)
++{
++	int i;
++
++	for (i = 0; i < 20000; i++) {
++		if ((readl(lk->dsi + DSI_CMD_MODE_STATUS) & mask) == mask)
++			return 0;
++		udelay(1);
++	}
++	return -ETIMEDOUT;
++}
++
++/* Generic short write with two parameters (data type 0x23), as the stock DT's brightness table sends it. */
++static int rg556_lk_dsi_short2(struct rg556_lk *lk, u8 p0, u8 p1)
++{
++	int ret;
++
++	lockdep_assert_held(&lk->hw_lock);
++	ret = rg556_lk_dsi_wait(lk, DSI_GEN_CMD_EMPTY | DSI_GEN_WDATA_EMPTY);
++	if (ret)
++		return ret;
++	writel(0x23 | (p0 << 8) | (p1 << 16), lk->dsi + DSI_GEN_HDR);
++	return rg556_lk_dsi_wait(lk, DSI_GEN_CMD_EMPTY | DSI_GEN_WDATA_EMPTY);
++}
++
++static int rg556_lk_bl_update(struct backlight_device *bl)
++{
++	struct rg556_lk *lk = bl_get_data(bl);
++	int level = backlight_get_brightness(bl);
++	int ret;
++
++	mutex_lock(&lk->hw_lock);
++	ret = rg556_lk_dsi_short2(lk, DCS_SET_BRIGHTNESS, level ? lk->levels[min(level, 255)] : 0);
++	mutex_unlock(&lk->hw_lock);
++	if (ret)
++		drm_err(&lk->drm, "brightness %d not sent: %d\n", level, ret);
++	return ret;
++}
++
++static const struct backlight_ops rg556_lk_bl_ops = {
++	.options = BL_CORE_SUSPENDRESUME,
++	.update_status = rg556_lk_bl_update,
++};
++
++/* Stock DT: 256 entries "23 00 00 02 51 <value>" (generic short write, no wait, two bytes). */
++static void rg556_lk_read_levels(struct rg556_lk *lk, struct device_node *panel)
++{
++	struct device_node *np = of_get_child_by_name(panel, "oled-backlight");
++	const u8 *p = NULL;
++	int len = 0, i;
++
++	if (np)
++		p = of_get_property(np, "brightness-levels", &len);
++	if (p && len == 256 * 6) {
++		for (i = 0; i < 256; i++) {
++			const u8 *c = p + i * 6;
++
++			if (c[0] != 0x23 || c[3] != 2 || c[4] != DCS_SET_BRIGHTNESS)
++				break;
++			lk->levels[i] = c[5];
++		}
++		if (i == 256)
++			goto out;
++	}
++	drm_warn(&lk->drm, "no usable oled-backlight table (%d bytes), using level = value\n", len);
++	for (i = 0; i < 256; i++)
++		lk->levels[i] = i;
++out:
++	of_node_put(np);
++}
++
++static void rg556_lk_write_layer0(struct rg556_lk *lk, struct drm_framebuffer *fb, u32 dma)
++{
++	u32 size = fb->width | (fb->height << 16);
++	u32 ctrl = LAY_CONST_ALPHA |
++		   (fb->format->format == DRM_FORMAT_RGB565 ? LAY_RGB565 : LAY_ARGB8888);
++
++	writel(dma, lk->dpu + LAY_ADDR);
++	writel(ctrl, lk->dpu + LAY_CTRL);
++	writel(size, lk->dpu + LAY_DST_SIZE);
++	writel(size, lk->dpu + LAY_SRC_SIZE);
++	writel(fb->pitches[0] / fb->format->cpp[0], lk->dpu + LAY_PITCH);
++	writel(0, lk->dpu + LAY_POS);
++	writel(0xff, lk->dpu + LAY_ALPHA);
++	writel(0, lk->dpu + LAY_CROP);
++	writel(BIT(0), lk->dpu + DPU_LAYER_ENABLE);
++}
++
++static void rg556_lk_send_event(struct drm_crtc *crtc)
++{
++	struct drm_pending_vblank_event *event = crtc->state->event;
++	unsigned long flags;
++
++	if (!event)
++		return;
++	crtc->state->event = NULL;
++	spin_lock_irqsave(&crtc->dev->event_lock, flags);
++	drm_crtc_send_vblank_event(crtc, event);
++	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
++}
++
++static void rg556_lk_update(struct drm_simple_display_pipe *pipe, struct drm_plane_state *old)
++{
++	struct rg556_lk *lk = to_lk(pipe->crtc.dev);
++	struct drm_plane_state *state = pipe->plane.state;
++	struct drm_framebuffer *fb = state->fb;
++	struct drm_gem_dma_object *obj;
++
++	if (fb && lk->on && state->visible) {
++		obj = drm_fb_dma_get_gem_obj(fb, 0);
++		if (!WARN_ON_ONCE(!obj || upper_32_bits(obj->dma_addr))) {
++			mutex_lock(&lk->hw_lock);
++			rg556_lk_write_layer0(lk, fb, lower_32_bits(obj->dma_addr));
++			rg556_lk_latch(lk);
++			mutex_unlock(&lk->hw_lock);
++		}
++	}
++	/* The latch is the frame boundary (W202DS: report it instead of waiting one more vblank). */
++	rg556_lk_send_event(&pipe->crtc);
++}
++
++static void rg556_lk_enable(struct drm_simple_display_pipe *pipe, struct drm_crtc_state *crtc,
++			    struct drm_plane_state *plane)
++{
++	struct rg556_lk *lk = to_lk(pipe->crtc.dev);
++
++	/* The default commit tail enables the CRTC before it updates the planes: the first frame follows in update. */
++	lk->on = true;
++	drm_crtc_vblank_on(&pipe->crtc);
++	backlight_enable(lk->bl);
++}
++
++static void rg556_lk_disable(struct drm_simple_display_pipe *pipe)
++{
++	struct rg556_lk *lk = to_lk(pipe->crtc.dev);
++
++	backlight_disable(lk->bl);
++	mutex_lock(&lk->hw_lock);
++	lk->on = false;
++	writel(0, lk->dpu + DPU_LAYER_ENABLE);	/* DPU background: black on the OLED */
++	rg556_lk_latch(lk);
++	mutex_unlock(&lk->hw_lock);
++	drm_crtc_vblank_off(&pipe->crtc);
++	rg556_lk_send_event(&pipe->crtc);
++}
++
++static int rg556_lk_check(struct drm_simple_display_pipe *pipe, struct drm_plane_state *plane,
++			  struct drm_crtc_state *crtc)
++{
++	struct rg556_lk *lk = to_lk(pipe->crtc.dev);
++	struct drm_framebuffer *fb = plane->fb;
++
++	if (!fb)
++		return 0;
++	/* One full-screen layer, no scaling, no offset; KMS rotation is not offered (sway turns the picture). */
++	if (plane->src_x || plane->src_y || fb->offsets[0] ||
++	    fb->width != lk->mode.hdisplay || fb->height != lk->mode.vdisplay ||
++	    plane->src_w != fb->width << 16 || plane->src_h != fb->height << 16 ||
++	    plane->crtc_x || plane->crtc_y ||
++	    plane->crtc_w != lk->mode.hdisplay || plane->crtc_h != lk->mode.vdisplay ||
++	    fb->pitches[0] % fb->format->cpp[0] || fb->pitches[0] / fb->format->cpp[0] > 0x7fff)
++		return -EINVAL;
++	return 0;
++}
++
++/* VSync IRQs stay on while the pipe runs: the DPU reports every frame anyway. */
++static int rg556_lk_enable_vblank(struct drm_simple_display_pipe *pipe) { return 0; }
++static void rg556_lk_disable_vblank(struct drm_simple_display_pipe *pipe) { }
++
++static const struct drm_simple_display_pipe_funcs rg556_lk_pipe_funcs = {
++	.check = rg556_lk_check,
++	.enable = rg556_lk_enable,
++	.disable = rg556_lk_disable,
++	.update = rg556_lk_update,
++	.enable_vblank = rg556_lk_enable_vblank,
++	.disable_vblank = rg556_lk_disable_vblank,
++};
++
++static int rg556_lk_get_modes(struct drm_connector *connector)
++{
++	struct rg556_lk *lk = to_lk(connector->dev);
++	struct drm_display_mode *mode = drm_mode_duplicate(connector->dev, &lk->mode);
++
++	if (!mode)
++		return 0;
++	mode->type |= DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED;
++	drm_mode_probed_add(connector, mode);
++	return 1;
++}
++
++static const struct drm_connector_helper_funcs rg556_lk_connector_helpers = {
++	.get_modes = rg556_lk_get_modes,
++};
++
++static const struct drm_connector_funcs rg556_lk_connector_funcs = {
++	.fill_modes = drm_helper_probe_single_connector_modes,
++	.destroy = drm_connector_cleanup,
++	.reset = drm_atomic_helper_connector_reset,
++	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
++	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
++};
++
++static const struct drm_mode_config_funcs rg556_lk_mode_config_funcs = {
++	.fb_create = drm_gem_fb_create,
++	.atomic_check = drm_atomic_helper_check,
++	.atomic_commit = drm_atomic_helper_commit,
++};
++
++DEFINE_DRM_GEM_DMA_FOPS(rg556_lk_fops);
++
++static const struct drm_driver rg556_lk_driver = {
++	.driver_features = DRIVER_GEM | DRIVER_MODESET | DRIVER_ATOMIC,
++	.fops = &rg556_lk_fops,
++	DRM_GEM_DMA_DRIVER_OPS,
++	DRM_FBDEV_DMA_DRIVER_OPS,
++	.name = "rg556-lk",
++	.desc = "RG556 display taken over from the bootloader",
++	.major = 1,
++	.minor = 0,
++};
++
++/* LK's panel timings from the stock DT (display-timings/native-mode: 1080x1920, 153.6 MHz). */
++static int rg556_lk_read_mode(struct rg556_lk *lk, struct device_node *panel)
++{
++	struct device_node *timings = of_get_child_by_name(panel, "display-timings");
++	struct display_timing dt;
++	struct videomode vm;
++	int ret;
++
++	if (!timings)
++		return -ENOENT;
++	ret = of_get_display_timing(timings, "timing0", &dt);
++	of_node_put(timings);
++	if (ret)
++		return ret;
++	videomode_from_timing(&dt, &vm);
++	drm_display_mode_from_videomode(&vm, &lk->mode);
++	lk->mode.width_mm = 68;
++	lk->mode.height_mm = 121;
++	drm_mode_set_name(&lk->mode);
++	return 0;
++}
++
++/* Hold LK's DPU clocks if their providers exist; with clk_ignore_unused nothing gates them otherwise. */
++static void rg556_lk_hold_clocks(struct rg556_lk *lk, struct device_node *dpu)
++{
++	static const char * const names[] = { "clk_dpuvsp_eb", "clk_dpuvsp_disp_eb", "clk_master_div6_eb",
++					      "clk_dpu_core", "clk_dpu_dpi" };
++	int i, held = 0;
++
++	for (i = 0; i < ARRAY_SIZE(names); i++) {
++		struct clk *c = of_clk_get_by_name(dpu, names[i]);
++
++		if (IS_ERR(c) || clk_prepare_enable(c)) {
++			if (!IS_ERR(c))
++				clk_put(c);
++			continue;
++		}
++		lk->clks[i] = c;
++		held++;
++	}
++	drm_info(&lk->drm, "holding %d of %zu DPU clocks%s\n", held, ARRAY_SIZE(names),
++		 held < ARRAY_SIZE(names) ? " (rest: providers missing, left as LK set them)" : "");
++}
++
++static int rg556_lk_probe(struct platform_device *pdev)
++{
++	struct device_node *dpu_np, *dsi_np, *pd_np, *panel_np;
++	struct drm_connector *connector;
++	struct backlight_properties props = {};
++	static const u32 formats[] = { DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_RGB565 };
++	struct regmap *pmu;
++	struct rg556_lk *lk;
++	u32 args[2], status, lay;
++	int ret;
++
++	dpu_np = of_find_node_by_path(DPU_PATH);
++	dsi_np = of_find_node_by_path(DSI_PATH);
++	pd_np = of_find_node_by_path(VPU_PD_PATH);
++	panel_np = of_find_node_by_path(PANEL_PATH);
++	if (!dpu_np || !dsi_np || !pd_np || !panel_np) {
++		ret = -ENODEV;
++		goto out_nodes;
++	}
++
++	/* Read only: the VPU domain must be on (LK). Never switch it. */
++	pmu = syscon_regmap_lookup_by_phandle_args(pd_np, "pmu-pwr-status-syscon", 2, args);
++	if (IS_ERR(pmu)) {
++		ret = PTR_ERR(pmu);
++		goto out_nodes;
++	}
++	ret = regmap_read(pmu, args[0], &status);
++	if (ret)
++		goto out_nodes;
++	if (status & args[1]) {
++		dev_err(&pdev->dev, "VPU domain is off (status %08x): nothing to take over\n", status);
++		ret = -EHOSTDOWN;
++		goto out_nodes;
++	}
++
++	lk = devm_drm_dev_alloc(&pdev->dev, &rg556_lk_driver, struct rg556_lk, drm);
++	if (IS_ERR(lk)) {
++		ret = PTR_ERR(lk);
++		goto out_nodes;
++	}
++	mutex_init(&lk->hw_lock);
++	init_completion(&lk->latched);
++
++	lk->dpu = devm_of_iomap(&pdev->dev, dpu_np, 0, NULL);
++	lk->dsi = devm_of_iomap(&pdev->dev, dsi_np, 0, NULL);
++	if (IS_ERR(lk->dpu) || IS_ERR(lk->dsi)) {
++		ret = -ENOMEM;
++		goto out_nodes;
++	}
++	if (readl(lk->dpu + DPU_VERSION) != 0x600) {
++		dev_err(&pdev->dev, "DPU version %08x, not r6p0\n", readl(lk->dpu + DPU_VERSION));
++		ret = -ENODEV;
++		goto out_nodes;
++	}
++	lay = readl(lk->dpu + DPU_LAYER_ENABLE);
++	drm_info(&lk->drm, "LK layer0 addr %08x size %08x pitch %u ctrl %08x, layers on %08x\n",
++		 readl(lk->dpu + LAY_ADDR), readl(lk->dpu + LAY_DST_SIZE), readl(lk->dpu + LAY_PITCH),
++		 readl(lk->dpu + LAY_CTRL), lay);
++	if (!(lay & BIT(0))) {
++		dev_err(&pdev->dev, "LK left layer 0 off: no running picture to take over\n");
++		ret = -ENODEV;
++		goto out_nodes;
++	}
++
++	ret = rg556_lk_read_mode(lk, panel_np);
++	if (ret) {
++		dev_err(&pdev->dev, "no panel timings in %s: %d\n", PANEL_PATH, ret);
++		goto out_nodes;
++	}
++	rg556_lk_read_levels(lk, panel_np);
++	rg556_lk_hold_clocks(lk, dpu_np);
++
++	lk->irq = irq_of_parse_and_map(dpu_np, 0);
++	if (!lk->irq) {
++		ret = -EINVAL;
++		goto out_nodes;
++	}
++
++	/* The DPU only reaches the low 4 GiB; the CMA pools on the RG556 lie below 4 GiB. */
++	ret = dma_coerce_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
++	if (ret)
++		goto out_nodes;
++
++	ret = drmm_mode_config_init(&lk->drm);
++	if (ret)
++		goto out_nodes;
++	lk->drm.mode_config.funcs = &rg556_lk_mode_config_funcs;
++	lk->drm.mode_config.min_width = 0;
++	lk->drm.mode_config.min_height = 0;
++	lk->drm.mode_config.max_width = 4096;
++	lk->drm.mode_config.max_height = 4096;
++
++	connector = &lk->connector;
++	ret = drm_connector_init(&lk->drm, connector, &rg556_lk_connector_funcs, DRM_MODE_CONNECTOR_DSI);
++	if (ret)
++		goto out_nodes;
++	drm_connector_helper_add(connector, &rg556_lk_connector_helpers);
++	connector->display_info.width_mm = lk->mode.width_mm;
++	connector->display_info.height_mm = lk->mode.height_mm;
++
++	ret = drm_simple_display_pipe_init(&lk->drm, &lk->pipe, &rg556_lk_pipe_funcs, formats,
++					   ARRAY_SIZE(formats), NULL, connector);
++	if (ret)
++		goto out_nodes;
++	drm_mode_config_reset(&lk->drm);
++	ret = drm_vblank_init(&lk->drm, 1);
++	if (ret)
++		goto out_nodes;
++
++	props.type = BACKLIGHT_RAW;
++	props.max_brightness = 255;
++	props.brightness = 228;		/* the stock default after power on */
++	lk->bl = devm_backlight_device_register(&pdev->dev, "rg556-panel", &pdev->dev, lk,
++						&rg556_lk_bl_ops, &props);
++	if (IS_ERR(lk->bl)) {
++		ret = PTR_ERR(lk->bl);
++		goto out_nodes;
++	}
++
++	writel(0, lk->dpu + DPU_INT_EN);
++	writel(~0u, lk->dpu + DPU_INT_CLR);
++	ret = devm_request_irq(&pdev->dev, lk->irq, rg556_lk_irq, 0, DRV_NAME, lk);
++	if (ret)
++		goto out_nodes;
++	writel(DPU_INT_VSYNC | DPU_INT_LAY_DONE | DPU_INT_ERRORS, lk->dpu + DPU_INT_EN);
++
++	/*
++	 * Fallback first: latch LK's own, unchanged layer registers. Only when the DPU answers (IRQ 18) and VSync
++	 * arrives is simpledrm removed; otherwise it keeps the picture and this driver steps back.
++	 */
++	mutex_lock(&lk->hw_lock);
++	ret = rg556_lk_latch(lk) ? 0 : -ETIMEDOUT;
++	mutex_unlock(&lk->hw_lock);
++	if (!ret) {
++		u64 v = lk->vsyncs;
++
++		msleep(100);
++		if (lk->vsyncs == v)
++			ret = -ENODATA;
++	}
++	if (ret) {
++		writel(0, lk->dpu + DPU_INT_EN);
++		dev_err(&pdev->dev, "DPU did not answer (%s), keeping simpledrm\n",
++			ret == -ETIMEDOUT ? "no layer latch" : "no VSync in 100 ms");
++		ret = -ENODEV;
++		goto out_nodes;
++	}
++
++	/* simpledrm (and its fbcon) let go of LK's buffer before the DPU is pointed elsewhere. */
++	ret = aperture_remove_conflicting_devices(LK_FB_BASE, LK_FB_SIZE, DRV_NAME);
++	if (ret)
++		goto out_nodes;
++
++	platform_set_drvdata(pdev, lk);
++	ret = drm_dev_register(&lk->drm, 0);
++	if (ret)
++		goto out_nodes;
++	drm_info(&lk->drm, "took over LK's display: " DRM_MODE_FMT ", DCS 0x51 brightness\n",
++		 DRM_MODE_ARG(&lk->mode));
++	drm_client_setup(&lk->drm, NULL);
++	ret = 0;
++
++out_nodes:
++	of_node_put(panel_np);
++	of_node_put(pd_np);
++	of_node_put(dsi_np);
++	of_node_put(dpu_np);
++	return ret;
++}
++
++static void rg556_lk_shutdown(struct platform_device *pdev)
++{
++	struct rg556_lk *lk = platform_get_drvdata(pdev);
++
++	if (lk)
++		drm_atomic_helper_shutdown(&lk->drm);
++}
++
++static struct platform_driver rg556_lk_platform_driver = {
++	.probe = rg556_lk_probe,
++	.shutdown = rg556_lk_shutdown,
++	.driver = { .name = DRV_NAME },
++};
++
++/*
++ * No DT node of its own (the stock tree's dpu node is sprd,qogirn6pro-dpu with the vendor's power domain): register a
++ * device when the RG556's panel node is there. Late, so simpledrm already shows the boot log.
++ */
++static int __init rg556_lk_init(void)
++{
++	struct device_node *panel;
++	struct platform_device *pdev;
++	int ret;
++
++	if (!enable)
++		return 0;
++	panel = of_find_node_by_path(PANEL_PATH);
++	if (!panel)
++		return 0;
++	of_node_put(panel);
++	ret = platform_driver_register(&rg556_lk_platform_driver);
++	if (ret)
++		return ret;
++	pdev = platform_device_register_simple(DRV_NAME, -1, NULL, 0);
++	if (IS_ERR(pdev)) {
++		platform_driver_unregister(&rg556_lk_platform_driver);
++		return PTR_ERR(pdev);
++	}
++	return 0;
++}
++late_initcall(rg556_lk_init);
++
++MODULE_DESCRIPTION("RG556 display taken over from the bootloader (UMS9620 DPU r6p0)");
++MODULE_LICENSE("GPL");
