@@ -1,0 +1,505 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 18:08:19 +0100
+Subject: [PATCH 51/81] drm/panfrost: opt in to RG556 TGPLL devfreq with GPU
+ thermal cap
+
+Keep VDDGPU at the inherited selector and expose only the qualified 153.6 and 384 MHz hardware indices. Use the W202DS gpu-thmzone device-link and PM QoS hysteresis to cap the RG556 at 153.6 MHz until cool and whenever the sensor is hot or unreadable.
+
+References: Yeamika/w202ds-linux 82cb17b1, Devices/gpu/source/panfrost/panfrost_ums9620.c; dikeckaan/mu300-linux 833616a, docs/FINDINGS.md section 31m and upstream/modules/mali/platform/qogirn6pro.
+Origin: derived (Yeamika/w202ds-linux @ 82cb17b1 & dikeckaan/mu300-linux @ 833616a)
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+
+diff --git a/drivers/gpu/drm/panfrost/panfrost_devfreq.c b/drivers/gpu/drm/panfrost/panfrost_devfreq.c
+index 5d0dce103..72c99a366 100644
+--- a/drivers/gpu/drm/panfrost/panfrost_devfreq.c
++++ b/drivers/gpu/drm/panfrost/panfrost_devfreq.c
+@@ -4,13 +4,25 @@
+ #include <linux/clk.h>
+ #include <linux/devfreq.h>
+ #include <linux/devfreq_cooling.h>
++#include <linux/moduleparam.h>
+ #include <linux/nvmem-consumer.h>
++#include <linux/of.h>
++#include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_opp.h>
++#include <linux/pm_qos.h>
++#include <linux/slab.h>
++#include <linux/thermal.h>
++#include <linux/workqueue.h>
++#include <linux/ums9620-gpu.h>
+ 
+ #include "panfrost_device.h"
+ #include "panfrost_devfreq.h"
+ 
++static bool ums9620_dvfs;
++module_param(ums9620_dvfs, bool, 0444);
++MODULE_PARM_DESC(ums9620_dvfs, "Enable RG556 TGPLL devfreq (153.6/384 MHz)");
++
+ static void panfrost_devfreq_update_utilization(struct panfrost_devfreq *pfdevfreq)
+ {
+ 	ktime_t now, last;
+@@ -38,9 +50,12 @@ static int panfrost_devfreq_target(struct device *dev, unsigned long *freq,
+ 		return PTR_ERR(opp);
+ 	dev_pm_opp_put(opp);
+ 
+-	err = dev_pm_opp_set_rate(dev, *freq);
++	if (pfdev->pfdevfreq.ums9620_dvfs)
++		err = ums9620_gpu_set_rate(dev, *freq, NULL);
++	else
++		err = dev_pm_opp_set_rate(dev, *freq);
+ 	if (!err)
+-		pfdev->pfdevfreq.current_frequency = *freq;
++		WRITE_ONCE(pfdev->pfdevfreq.current_frequency, *freq);
+ 
+ 	return err;
+ }
+@@ -59,7 +74,10 @@ static int panfrost_devfreq_get_dev_status(struct device *dev,
+ 	struct panfrost_devfreq *pfdevfreq = &pfdev->pfdevfreq;
+ 	unsigned long irqflags;
+ 
+-	status->current_frequency = clk_get_rate(pfdev->clock);
++	if (pfdevfreq->ums9620_dvfs)
++		status->current_frequency = READ_ONCE(pfdevfreq->current_frequency);
++	else
++		status->current_frequency = clk_get_rate(pfdev->clock);
+ 
+ 	spin_lock_irqsave(&pfdevfreq->lock, irqflags);
+ 
+@@ -76,7 +94,7 @@ static int panfrost_devfreq_get_dev_status(struct device *dev,
+ 
+ 	dev_dbg(pfdev->dev, "busy %lu total %lu %lu %% freq %lu MHz\n",
+ 		status->busy_time, status->total_time,
+-		status->busy_time / (status->total_time / 100),
++		status->busy_time / max(1UL, status->total_time / 100),
+ 		status->current_frequency / 1000 / 1000);
+ 
+ 	return 0;
+@@ -89,6 +107,187 @@ static struct devfreq_dev_profile panfrost_devfreq_profile = {
+ 	.get_dev_status = panfrost_devfreq_get_dev_status,
+ };
+ 
++/* W202DS GPU-zone hysteresis; RG556's initial profile caps at index 2. */
++#define UMS9620_GPU_HOT_MC	75000
++#define UMS9620_GPU_COOL_MC	65000
++#define UMS9620_GPU_POLL_MS	1000
++
++struct panfrost_ums9620_thermal {
++	struct device *dev;
++	struct thermal_zone_device *zone;
++	struct delayed_work work;
++	struct dev_pm_qos_request qos;
++	bool capped;
++};
++
++static int panfrost_ums9620_bind_sensor(struct panfrost_ums9620_thermal *thermal)
++{
++	struct platform_device *supplier;
++	struct of_phandle_args args;
++	struct device_node *zone;
++	struct device_link *link;
++	int ret;
++
++	zone = of_find_node_by_path("/thermal-zones/gpu-thmzone");
++	if (!zone)
++		return -EOPNOTSUPP;
++
++	ret = of_parse_phandle_with_args(zone, "thermal-sensors",
++					 "#thermal-sensor-cells", 0, &args);
++	of_node_put(zone);
++	if (ret)
++		return ret == -ENODEV ? -EOPNOTSUPP : ret;
++
++	supplier = of_find_device_by_node(args.np);
++	of_node_put(args.np);
++	if (!supplier)
++		return -EPROBE_DEFER;
++
++	/* A thermal zone is borrowed from its supplier. Keep the supplier
++	 * bound until devres has stopped polling, including during probe.
++	 */
++	link = device_link_add(thermal->dev, &supplier->dev,
++			       DL_FLAG_AUTOREMOVE_CONSUMER);
++	put_device(&supplier->dev);
++	if (!link)
++		return -EINVAL;
++	if (READ_ONCE(link->status) != DL_STATE_CONSUMER_PROBE)
++		return -EPROBE_DEFER;
++
++	thermal->zone = thermal_zone_get_zone_by_name("gpu-thmzone");
++	if (IS_ERR(thermal->zone)) {
++		ret = PTR_ERR(thermal->zone);
++		return ret == -ENODEV ? -EPROBE_DEFER : ret;
++	}
++
++	return 0;
++}
++
++static void panfrost_ums9620_poll_sensor(struct work_struct *work)
++{
++	struct panfrost_ums9620_thermal *thermal =
++		container_of(to_delayed_work(work), typeof(*thermal), work);
++	bool capped;
++	int temp = 0, ret;
++
++	ret = thermal_zone_get_temp(thermal->zone, &temp);
++	capped = ret || temp >= UMS9620_GPU_HOT_MC ||
++		 (thermal->capped && temp > UMS9620_GPU_COOL_MC);
++	if (capped != thermal->capped) {
++		if (ret)
++			dev_warn(thermal->dev, "GPU temperature read failed (%d)\n", ret);
++		ret = dev_pm_qos_update_request(&thermal->qos, capped ?
++					       UMS9620_GPU_LOW_HZ / 1000 :
++					       PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE);
++		if (ret < 0) {
++			dev_err_ratelimited(thermal->dev, "GPU thermal cap update failed (%d)\n",
++					    ret);
++		} else {
++			thermal->capped = capped;
++			dev_info(thermal->dev, "GPU thermal cap %s\n",
++				 capped ? "153.6 MHz" : "released");
++		}
++	}
++
++	queue_delayed_work(system_freezable_power_efficient_wq, &thermal->work,
++			   msecs_to_jiffies(UMS9620_GPU_POLL_MS));
++}
++
++static void panfrost_ums9620_stop_sensor(void *data)
++{
++	struct panfrost_ums9620_thermal *thermal = data;
++
++	cancel_delayed_work_sync(&thermal->work);
++	dev_pm_qos_remove_request(&thermal->qos);
++}
++
++static int panfrost_ums9620_start_sensor(struct device *dev)
++{
++	struct panfrost_ums9620_thermal *thermal;
++	int ret;
++
++	thermal = devm_kzalloc(dev, sizeof(*thermal), GFP_KERNEL);
++	if (!thermal)
++		return -ENOMEM;
++
++	thermal->dev = dev;
++	ret = panfrost_ums9620_bind_sensor(thermal);
++	if (ret)
++		return dev_err_probe(dev, ret, "GPU temperature provider unavailable\n");
++
++	ret = dev_pm_qos_add_request(dev, &thermal->qos, DEV_PM_QOS_MAX_FREQUENCY,
++				     UMS9620_GPU_LOW_HZ / 1000);
++	if (ret < 0)
++		return ret == -ENODEV ? -EOPNOTSUPP : ret;
++
++	thermal->capped = true;
++	INIT_DEFERRABLE_WORK(&thermal->work, panfrost_ums9620_poll_sensor);
++	ret = devm_add_action_or_reset(dev, panfrost_ums9620_stop_sensor, thermal);
++	if (ret)
++		return ret;
++
++	queue_delayed_work(system_freezable_power_efficient_wq, &thermal->work,
++			   msecs_to_jiffies(UMS9620_GPU_POLL_MS));
++	return 0;
++}
++
++static void panfrost_ums9620_remove_opps(void *data)
++{
++	dev_pm_opp_remove_all_dynamic(data);
++}
++
++static int panfrost_ums9620_devfreq_init(struct panfrost_device *pfdev)
++{
++	struct panfrost_devfreq *pfdevfreq = &pfdev->pfdevfreq;
++	struct device *dev = pfdev->dev;
++	struct devfreq_dev_profile *profile;
++	struct devfreq *devfreq;
++	int ret, uv;
++
++	ret = ums9620_gpu_set_rate(dev, UMS9620_GPU_LOW_HZ, &uv);
++	if (ret)
++		return ret;
++
++	profile = devm_kmemdup(dev, &panfrost_devfreq_profile, sizeof(*profile),
++			       GFP_KERNEL);
++	if (!profile)
++		return -ENOMEM;
++
++	ret = devm_add_action_or_reset(dev, panfrost_ums9620_remove_opps, dev);
++	if (ret)
++		return ret;
++	ret = dev_pm_opp_add(dev, UMS9620_GPU_LOW_HZ, uv);
++	if (ret)
++		return ret;
++	ret = dev_pm_opp_add(dev, UMS9620_GPU_HIGH_HZ, uv);
++	if (ret)
++		return ret;
++
++	ret = panfrost_ums9620_start_sensor(dev);
++	if (ret)
++		return ret;
++
++	profile->initial_freq = UMS9620_GPU_LOW_HZ;
++	pfdevfreq->current_frequency = UMS9620_GPU_LOW_HZ;
++	pfdevfreq->fast_rate = UMS9620_GPU_HIGH_HZ;
++	pfdevfreq->ums9620_dvfs = true;
++	/* The domain already owns and holds VDDGPU. */
++	pfdevfreq->opp_of_table_added = true;
++	spin_lock_init(&pfdevfreq->lock);
++	panfrost_devfreq_reset(pfdevfreq);
++	pfdevfreq->gov_data.upthreshold = 45;
++	pfdevfreq->gov_data.downdifferential = 5;
++
++	devfreq = devm_devfreq_add_device(dev, profile, DEVFREQ_GOV_SIMPLE_ONDEMAND,
++					  &pfdevfreq->gov_data);
++	if (IS_ERR(devfreq))
++		return PTR_ERR(devfreq);
++
++	pfdevfreq->devfreq = devfreq;
++	dev_info(dev, "RG556 GPU devfreq: 153.6/384 MHz, inherited VDDGPU %d uV\n", uv);
++	return 0;
++}
++
+ static int panfrost_read_speedbin(struct device *dev)
+ {
+ 	u32 val;
+@@ -125,6 +324,12 @@ int panfrost_devfreq_init(struct panfrost_device *pfdev)
+ 	struct panfrost_devfreq *pfdevfreq = &pfdev->pfdevfreq;
+ 	unsigned long freq = ULONG_MAX;
+ 
++	if (ums9620_dvfs) {
++		ret = panfrost_ums9620_devfreq_init(pfdev);
++		if (ret != -ENODEV)
++			return ret;
++	}
++
+ 	if (pfdev->comp->num_supplies > 1) {
+ 		/*
+ 		 * GPUs with more than 1 supply require platform-specific handling:
+@@ -229,6 +434,15 @@ void panfrost_devfreq_fini(struct panfrost_device *pfdev)
+ 		devfreq_cooling_unregister(pfdevfreq->cooling);
+ 		pfdevfreq->cooling = NULL;
+ 	}
++	if (pfdevfreq->ums9620_dvfs && pfdevfreq->devfreq) {
++		int ret;
++
++		devm_devfreq_remove_device(pfdev->dev, pfdevfreq->devfreq);
++		pfdevfreq->devfreq = NULL;
++		ret = ums9620_gpu_set_rate(pfdev->dev, UMS9620_GPU_LOW_HZ, NULL);
++		if (ret)
++			dev_warn(pfdev->dev, "could not restore the GPU start rate: %d\n", ret);
++	}
+ }
+ 
+ void panfrost_devfreq_resume(struct panfrost_device *pfdev)
+diff --git a/drivers/gpu/drm/panfrost/panfrost_devfreq.h b/drivers/gpu/drm/panfrost/panfrost_devfreq.h
+index 48dbe185f..26644df70 100644
+--- a/drivers/gpu/drm/panfrost/panfrost_devfreq.h
++++ b/drivers/gpu/drm/panfrost/panfrost_devfreq.h
+@@ -18,6 +18,7 @@ struct panfrost_devfreq {
+ 	struct thermal_cooling_device *cooling;
+ 	struct devfreq_simple_ondemand_data gov_data;
+ 	bool opp_of_table_added;
++	bool ums9620_dvfs;
+ 
+ 	unsigned long current_frequency;
+ 	unsigned long fast_rate;
+diff --git a/drivers/pmdomain/sprd/ums9620-gfx.c b/drivers/pmdomain/sprd/ums9620-gfx.c
+index 29f1c557d..f05fa5971 100644
+--- a/drivers/pmdomain/sprd/ums9620-gfx.c
++++ b/drivers/pmdomain/sprd/ums9620-gfx.c
+@@ -10,11 +10,13 @@
+ #include <linux/mfd/syscon.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
++#include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_domain.h>
+ #include <linux/regmap.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/reset.h>
++#include <linux/ums9620-gpu.h>
+ 
+ #define PMU_VPU_CFG		0x308
+ #define PMU_VPU_STATE		0x510
+@@ -52,7 +54,7 @@
+ #define GPU_MAX_UV		750000
+ #define GPU_START_INDEX		2
+ #define GPU_LAST_MAP_INDEX	6
+-#define GPU_CORE_RATE		153600000
++#define GPU_HIGH_INDEX		3
+ #define GPU_NIC_BASE		0x23018000
+ #define GPU_NIC_SIZE		0x100
+ #define GPU_NIC_PORT_STRIDE	0x80
+@@ -96,6 +98,8 @@ struct ums9620_gfx_domain {
+ 	struct clk *source[ARRAY_SIZE(gpu_sources)];
+ 	void __iomem *nic;
+ 	bool needs_reboot;
++	int gpu_uv;
++	struct mutex dvfs_lock;
+ 	struct regulator *supply;
+ 	struct reset_control *reset;
+ };
+@@ -299,7 +303,7 @@ static int ums9620_gpu_on(struct generic_pm_domain *pd)
+ 		sources_enabled++;
+ 	}
+ 	rate = clk_get_rate(gpu->source[GPU_START_INDEX]);
+-	if (rate != GPU_CORE_RATE) {
++	if (rate != UMS9620_GPU_LOW_HZ) {
+ 		ret = dev_err_probe(gpu->dev, -EINVAL,
+ 				    "GPU index %u clock has unexpected rate %lu Hz\n",
+ 				    GPU_START_INDEX, rate);
+@@ -356,6 +360,7 @@ static int ums9620_gpu_on(struct generic_pm_domain *pd)
+ 	if (ret)
+ 		goto needs_reboot;
+ 
++	WRITE_ONCE(gpu->gpu_uv, uv);
+ 	dev_info(gpu->dev, "GPU test: fixed 153.6 MHz, NIC400/LPC ready for Panfrost\n");
+ 	return 0;
+ 
+@@ -386,6 +391,95 @@ static int ums9620_gpu_on(struct generic_pm_domain *pd)
+ 	return dev_err_probe(gpu->dev, ret, "GPU test stopped; reboot before retry\n");
+ }
+ 
++static int ums9620_gpu_change_index(struct ums9620_gfx_domain *gpu,
++				    unsigned int index, unsigned long rate, int *uv)
++{
++	unsigned int value;
++	int ret, inherited_uv;
++
++	/* Derived from W202DS ums_core_set_rate(): qualify the selector,
++	 * supply and shared TOP slot before switching the hardware index.
++	 * GenPD keeps the GPU powered and owns the only voltage request.
++	 */
++	inherited_uv = READ_ONCE(gpu->gpu_uv);
++	if (!inherited_uv || READ_ONCE(gpu->needs_reboot))
++		return -EHOSTDOWN;
++	if (clk_get_rate(gpu->source[index]) != rate ||
++	    (uv && clk_get_rate(gpu->source[GPU_HIGH_INDEX]) != UMS9620_GPU_HIGH_HZ))
++		return -EINVAL;
++	if (regulator_get_voltage(gpu->supply) != inherited_uv)
++		return -ERANGE;
++	ret = regmap_read(gpu->top_dvfs, TOP_GPU_VOLT_SLOT0, &value);
++	if (ret)
++		return ret;
++	if ((value & TOP_GPU_VOLT_MASK) * GPU_VOLT_STEP_UV != inherited_uv)
++		return -ERANGE;
++	ret = regmap_read(gpu->dvfs, GPU_DVFS_MAP(index), &value);
++	if (ret)
++		return ret;
++	if ((value & (GPU_MAP_SELECTOR | GPU_MAP_VOLT_SLOT)) != index)
++		return -EIO;
++
++	ret = regmap_update_bits(gpu->dvfs, GPU_DVFS_INDEX, GPU_INDEX_MASK, index);
++	if (ret)
++		return ret;
++	usleep_range(1000, 1500);
++	ret = regmap_read(gpu->dvfs, GPU_DVFS_INDEX, &value);
++	if (ret)
++		return ret;
++	if ((value & GPU_INDEX_MASK) != index ||
++	    regulator_get_voltage(gpu->supply) != inherited_uv)
++		return -EIO;
++
++	if (uv)
++		*uv = inherited_uv;
++
++	return 0;
++}
++
++int ums9620_gpu_set_rate(struct device *dev, unsigned long rate, int *uv)
++{
++	struct ums9620_gfx_domain *gpu;
++	struct platform_device *provider;
++	struct device_node *np;
++	unsigned int index;
++	int ret;
++
++	np = of_parse_phandle(dev->of_node, "power-domains", 0);
++	if (!of_device_is_compatible(np, "sprd,ums9620-gpu-pd")) {
++		of_node_put(np);
++		return -ENODEV;
++	}
++
++	provider = of_find_device_by_node(np);
++	of_node_put(np);
++	if (!provider)
++		return -EPROBE_DEFER;
++	gpu = platform_get_drvdata(provider);
++	if (!gpu) {
++		ret = -EPROBE_DEFER;
++		goto put;
++	}
++
++	if (rate == UMS9620_GPU_LOW_HZ)
++		index = GPU_START_INDEX;
++	else if (rate == UMS9620_GPU_HIGH_HZ)
++		index = GPU_HIGH_INDEX;
++	else {
++		ret = -EINVAL;
++		goto put;
++	}
++
++	mutex_lock(&gpu->dvfs_lock);
++	ret = ums9620_gpu_change_index(gpu, index, rate, uv);
++	mutex_unlock(&gpu->dvfs_lock);
++
++put:
++	put_device(&provider->dev);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(ums9620_gpu_set_rate);
++
+ static int ums9620_gfx_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -446,6 +540,7 @@ static int ums9620_gfx_probe(struct platform_device *pdev)
+ 		if (IS_ERR(domain->reset))
+ 			return dev_err_probe(dev, PTR_ERR(domain->reset), "GPU reset\n");
+ 
++		mutex_init(&domain->dvfs_lock);
+ 		domain->pd.name = "ums9620-gpu";
+ 		domain->pd.power_on = ums9620_gpu_on;
+ 		domain->pd.power_off = ums9620_gpu_off;
+@@ -477,8 +572,10 @@ static int ums9620_gfx_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
++	platform_set_drvdata(pdev, domain);
+ 	ret = of_genpd_add_provider_simple(dev->of_node, &domain->pd);
+ 	if (ret) {
++		platform_set_drvdata(pdev, NULL);
+ 		pm_genpd_remove(&domain->pd);
+ 		return ret;
+ 	}
+diff --git a/include/linux/ums9620-gpu.h b/include/linux/ums9620-gpu.h
+new file mode 100644
+index 000000000..b77167ec0
+--- /dev/null
++++ b/include/linux/ums9620-gpu.h
+@@ -0,0 +1,24 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_UMS9620_GPU_H
++#define _LINUX_UMS9620_GPU_H
++
++#include <linux/errno.h>
++#include <linux/kconfig.h>
++
++struct device;
++
++/* The qualified TGPLL stages share the voltage inherited from LK. */
++#define UMS9620_GPU_LOW_HZ	153600000UL
++#define UMS9620_GPU_HIGH_HZ	384000000UL
++
++#if IS_REACHABLE(CONFIG_SPRD_UMS9620_GFX_PD)
++int ums9620_gpu_set_rate(struct device *dev, unsigned long rate, int *uv);
++#else
++static inline int ums9620_gpu_set_rate(struct device *dev, unsigned long rate,
++				      int *uv)
++{
++	return -ENODEV;
++}
++#endif
++
++#endif
