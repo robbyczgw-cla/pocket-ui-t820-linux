@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 11:48:10 +0100
+Subject: [PATCH 33/81] power: supply: reject uncalibrated UMP9620 temperature
+ samples
+
+Reject the fallback that can expose ADC millivolts as tenths of degrees. Guard property reads while the power supply is registered but before FGU calibration and IRQ setup have completed.
+
+Origin: ours (pocket-ui RG556 fuel gauge fix)
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+
+diff --git a/drivers/power/supply/sc27xx_fuel_gauge.c b/drivers/power/supply/sc27xx_fuel_gauge.c
+index 984343160..0f0d087f5 100644
+--- a/drivers/power/supply/sc27xx_fuel_gauge.c
++++ b/drivers/power/supply/sc27xx_fuel_gauge.c
+@@ -151,6 +151,7 @@ struct sc27xx_fgu_data {
+ 	int vt_len;
+ 	struct iio_channel *charge_chan;
+ 	bool bat_present;
++	bool ready;
+ 	int internal_resist;
+ 	int total_cap;
+ 	int init_cap;
+@@ -661,9 +662,13 @@ static int sc27xx_fgu_get_temp(struct sc27xx_fgu_data *data, int *temp)
+ 	int ret, mv, uv, i;
+ 
+ 	ret = iio_read_channel_processed(data->channel, &mv);
+-	if (ret < 0 || !data->vt_len) {
++	if (ret < 0)
++		return ret;
++	if (!data->vt_len) {
++		if (data->var == &ump9620_info)
++			return -ENODATA;
+ 		*temp = mv;
+-		return ret < 0 ? ret : 0;
++		return 0;
+ 	}
+ 
+ 	/* the voltage falls as the temperature rises; interpolate between the two pairs around it */
+@@ -757,6 +762,10 @@ static int sc27xx_fgu_get_property(struct power_supply *psy,
+ 	int value;
+ 
+ 	mutex_lock(&data->lock);
++	if (!data->ready) {
++		ret = -EAGAIN;
++		goto error;
++	}
+ 
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_STATUS:
+@@ -1477,6 +1486,9 @@ static int sc27xx_fgu_probe(struct platform_device *pdev)
+ 		return ret;
+ 	}
+ 
++	mutex_lock(&data->lock);
++	data->ready = true;
++	mutex_unlock(&data->lock);
+ 	return 0;
+ }
+ 
