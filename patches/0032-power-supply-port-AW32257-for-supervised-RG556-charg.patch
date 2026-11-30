@@ -1,0 +1,412 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 11:46:56 +0100
+Subject: [PATCH 32/81] power: supply: port AW32257 for supervised RG556
+ charging
+
+Register programming and part identification from the Spreadtrum GPL driver and Awinic register map. Preserve the undocumented control bits and keep boost disabled. Require VBUS, a calibrated FGU, the stock normal JEITA band and a readback of the existing hardware safety limits.
+
+Source: https://github.com/weikaizhi4/android_kernel_ums9620/blob/dfab7ff34200ccb596babf90e228290ee9fa06b5/drivers/power/supply/aw32257_charger.c
+Origin: derived (weikaizhi4/android_kernel_ums9620 @ dfab7ff34 (aw32257_charger.c, Copyright (C) 2021 Spreadtrum Communications Inc.))
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index dca4be23e..441a9672d 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -806,6 +806,13 @@ config CHARGER_BQ25980
+ 	  Say Y to enable support for the TI BQ25980, BQ25975 and BQ25960
+ 	  series of fast battery chargers.
+ 
++config CHARGER_AW32257
++	tristate "AW32257 charger on Anbernic RG556"
++	depends on I2C && EXTCON && FUEL_GAUGE_SC27XX
++	help
++	  Enable the supervised charging driver for the Anbernic RG556.
++	  By default this driver reports VBUS and keeps charging disabled.
++
+ config CHARGER_BQ256XX
+ 	tristate "TI BQ256XX battery charger driver"
+ 	depends on I2C
+diff --git a/drivers/power/supply/Makefile b/drivers/power/supply/Makefile
+index 99a820d38..3ee2ac7f2 100644
+--- a/drivers/power/supply/Makefile
++++ b/drivers/power/supply/Makefile
+@@ -102,6 +102,7 @@ obj-$(CONFIG_CHARGER_BQ2515X)	+= bq2515x_charger.o
+ obj-$(CONFIG_CHARGER_BQ257XX)	+= bq257xx_charger.o
+ obj-$(CONFIG_CHARGER_BQ25890)	+= bq25890_charger.o
+ obj-$(CONFIG_CHARGER_BQ25980)	+= bq25980_charger.o
++obj-$(CONFIG_CHARGER_AW32257)	+= aw32257.o
+ obj-$(CONFIG_CHARGER_BQ256XX)	+= bq256xx_charger.o
+ obj-$(CONFIG_CHARGER_RK817)	+= rk817_charger.o
+ obj-$(CONFIG_CHARGER_SMB347)	+= smb347-charger.o
+diff --git a/drivers/power/supply/aw32257.c b/drivers/power/supply/aw32257.c
+new file mode 100644
+index 000000000..70e6abe04
+--- /dev/null
++++ b/drivers/power/supply/aw32257.c
+@@ -0,0 +1,364 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Copyright (C) 2021 Spreadtrum Communications Inc. (register access adapted from aw32257_charger.c). */
++#include <linux/bitfield.h>
++#include <linux/extcon.h>
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/pm.h>
++#include <linux/power_supply.h>
++#include <linux/property.h>
++#include <linux/workqueue.h>
++
++#define AW32257_STATUS			0x00
++#define AW32257_CHARGE_STATE		GENMASK(5, 4)
++#define AW32257_BOOST			BIT(3)
++#define AW32257_CONTROL			0x01
++#define AW32257_TERMINATION		BIT(3)
++#define AW32257_CHARGE_DISABLE		BIT(2)
++#define AW32257_HIGH_IMPEDANCE		BIT(1)
++#define AW32257_BOOST_MODE		BIT(0)
++#define AW32257_CONTROL_MASK		GENMASK(3, 0)
++#define AW32257_DISABLED		(AW32257_CHARGE_DISABLE | AW32257_HIGH_IMPEDANCE)
++#define AW32257_VOLTAGE			0x02
++#define AW32257_VOREG			GENMASK(7, 2)
++#define AW32257_OTG_ENABLE		BIT(0)
++#define AW32257_ID			0x03
++#define AW32257_ID_MASK			GENMASK(7, 3)
++#define AW32257_ID_VALUE		0x50
++#define AW32257_CURRENT			0x04
++#define AW32257_SAFETY			0x06
++#define AW32257_SAFE_CURRENT		GENMASK(7, 4)
++#define AW32257_SAFE_VOLTAGE		GENMASK(3, 0)
++
++/*
++ * RG556 PAC 1.11 battery SDP JEITA table. This first implementation
++ * enables only the normal temperature band. Values are in tenths of °C.
++ */
++#define RG556_JEITA_COOL		150
++#define RG556_JEITA_COOL_RECOVERY	180
++#define RG556_JEITA_WARM		450
++#define RG556_JEITA_WARM_RECOVERY	420
++#define RG556_MIN_BATTERY_UV		3450000
++#define RG556_MAX_BATTERY_UV		4350000
++#define RG556_VOREG_4340		0x2a
++#define RG556_MAX_SAFE_VOLTAGE		0x07	/* 4.34 V */
++#define RG556_MAX_SAFE_CURRENT		0x0a	/* 1.86 A at stock 33 mOhm */
++
++/* Experimental bench mode for a verified, current-limited 5 V source. */
++static bool charge_enabled;
++module_param(charge_enabled, bool, 0444);
++MODULE_PARM_DESC(charge_enabled, "Enable supervised RG556 charging (default off)");
++
++struct aw32257 {
++	struct i2c_client *client;
++	struct extcon_dev *extcon;
++	struct power_supply *psy;
++	struct delayed_work monitor;
++	bool in_normal_band;
++	bool fault_latched;
++	bool online;
++	int status;
++};
++
++static int aw32257_write_checked(struct aw32257 *chip, u8 reg, u8 mask, u8 value)
++{
++	int ret = i2c_smbus_read_byte_data(chip->client, reg);
++
++	if (ret < 0)
++		return ret;
++
++	if ((ret & mask) == value)
++		return 0;
++
++	ret = i2c_smbus_write_byte_data(chip->client, reg, (ret & ~mask) | value);
++	if (ret < 0)
++		return ret;
++
++	ret = i2c_smbus_read_byte_data(chip->client, reg);
++	if (ret < 0)
++		return ret;
++
++	return (ret & mask) == value ? 0 : -EIO;
++}
++
++static int aw32257_disable(struct aw32257 *chip)
++{
++	int ret = aw32257_write_checked(chip, AW32257_CONTROL, AW32257_CONTROL_MASK,
++					AW32257_DISABLED);
++
++	if (ret)
++		dev_err_ratelimited(&chip->client->dev, "cannot confirm charger disabled: %d\n", ret);
++	return ret;
++}
++
++static bool aw32257_battery_allows_charge(struct aw32257 *chip)
++{
++	struct power_supply *battery;
++	union power_supply_propval value;
++	int ret, temp;
++
++	battery = power_supply_get_by_reference(dev_fwnode(&chip->client->dev),
++						"awinic,fuel-gauge");
++	if (IS_ERR_OR_NULL(battery))
++		goto inhibit;
++
++	ret = power_supply_get_property(battery, POWER_SUPPLY_PROP_PRESENT, &value);
++	if (ret || !value.intval)
++		goto put_and_inhibit;
++
++	ret = power_supply_get_property(battery, POWER_SUPPLY_PROP_VOLTAGE_NOW, &value);
++	if (ret || value.intval < RG556_MIN_BATTERY_UV || value.intval >= RG556_MAX_BATTERY_UV)
++		goto put_and_inhibit;
++
++	ret = power_supply_get_property(battery, POWER_SUPPLY_PROP_TEMP, &value);
++	if (ret)
++		goto put_and_inhibit;
++
++	temp = value.intval;
++	power_supply_put(battery);
++	if (temp < RG556_JEITA_COOL || temp >= RG556_JEITA_WARM)
++		goto inhibit;
++	if (temp >= RG556_JEITA_COOL_RECOVERY && temp <= RG556_JEITA_WARM_RECOVERY)
++		chip->in_normal_band = true;
++
++	return chip->in_normal_band;
++
++put_and_inhibit:
++	power_supply_put(battery);
++inhibit:
++	chip->in_normal_band = false;
++	return false;
++}
++
++static int aw32257_enable(struct aw32257 *chip)
++{
++	int ret;
++
++	/* REG06 locks after other register access. Verify the existing ceiling. */
++	ret = i2c_smbus_read_byte_data(chip->client, AW32257_SAFETY);
++	if (ret < 0)
++		return ret;
++	if (FIELD_GET(AW32257_SAFE_CURRENT, ret) > RG556_MAX_SAFE_CURRENT ||
++	    FIELD_GET(AW32257_SAFE_VOLTAGE, ret) > RG556_MAX_SAFE_VOLTAGE)
++		return -ERANGE;
++
++	/* 496 mA charge and 62 mA termination, both code zero at 33 mOhm.
++	 * REG04 bit 7 is reset on write. Readback of that bit is always zero.
++	 */
++	ret = aw32257_write_checked(chip, AW32257_CURRENT, 0xff, 0);
++	if (ret)
++		return ret;
++
++	ret = aw32257_write_checked(chip, AW32257_VOLTAGE,
++				    AW32257_VOREG | AW32257_OTG_ENABLE,
++				    FIELD_PREP(AW32257_VOREG, RG556_VOREG_4340));
++	if (ret)
++		return ret;
++
++	return aw32257_write_checked(chip, AW32257_CONTROL, AW32257_CONTROL_MASK,
++				     AW32257_TERMINATION);
++}
++
++static int aw32257_read_status(struct aw32257 *chip)
++{
++	int ret = i2c_smbus_read_byte_data(chip->client, AW32257_STATUS);
++
++	if (ret < 0)
++		return ret;
++	if (ret & AW32257_BOOST)
++		return -EIO;
++
++	switch (FIELD_GET(AW32257_CHARGE_STATE, ret)) {
++	case 0:
++		return POWER_SUPPLY_STATUS_NOT_CHARGING;
++	case 1:
++		return POWER_SUPPLY_STATUS_CHARGING;
++	case 2:
++		return POWER_SUPPLY_STATUS_FULL;
++	default:
++		dev_warn_ratelimited(&chip->client->dev, "charge fault, REG00=%#02x\n", ret);
++		return -EIO;
++	}
++}
++
++static void aw32257_monitor(struct work_struct *work)
++{
++	struct aw32257 *chip = container_of(to_delayed_work(work), struct aw32257, monitor);
++	int vbus = extcon_get_state(chip->extcon, EXTCON_USB);
++	bool online = vbus > 0;
++	int status, ret;
++
++	status = online ? POWER_SUPPLY_STATUS_NOT_CHARGING : POWER_SUPPLY_STATUS_DISCHARGING;
++	if (vbus < 0)
++		status = POWER_SUPPLY_STATUS_UNKNOWN;
++
++	if (!online)
++		chip->in_normal_band = false;
++	if (vbus == 0)
++		chip->fault_latched = false;
++
++	if (online && charge_enabled && !chip->fault_latched &&
++	    aw32257_battery_allows_charge(chip)) {
++		ret = aw32257_enable(chip);
++		if (!ret)
++			ret = aw32257_read_status(chip);
++		if (ret >= 0) {
++			status = ret;
++			goto publish;
++		}
++
++		chip->fault_latched = true;
++		status = POWER_SUPPLY_STATUS_UNKNOWN;
++		dev_err(&chip->client->dev, "charging inhibited until VBUS removal: %d\n", ret);
++	}
++
++	if (aw32257_disable(chip)) {
++		chip->fault_latched = true;
++		status = POWER_SUPPLY_STATUS_UNKNOWN;
++	}
++
++publish:
++	if (online != chip->online || status != chip->status) {
++		WRITE_ONCE(chip->online, online);
++		WRITE_ONCE(chip->status, status);
++		power_supply_changed(chip->psy);
++	}
++	schedule_delayed_work(&chip->monitor, HZ);
++}
++
++static enum power_supply_property aw32257_properties[] = {
++	POWER_SUPPLY_PROP_ONLINE,
++	POWER_SUPPLY_PROP_STATUS,
++};
++
++static int aw32257_get_property(struct power_supply *psy, enum power_supply_property prop,
++				union power_supply_propval *val)
++{
++	struct aw32257 *chip = power_supply_get_drvdata(psy);
++
++	switch (prop) {
++	case POWER_SUPPLY_PROP_ONLINE:
++		val->intval = READ_ONCE(chip->online);
++		return 0;
++	case POWER_SUPPLY_PROP_STATUS:
++		val->intval = READ_ONCE(chip->status);
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static const struct power_supply_desc aw32257_desc = {
++	.name = "aw32257",
++	.type = POWER_SUPPLY_TYPE_USB,
++	.properties = aw32257_properties,
++	.num_properties = ARRAY_SIZE(aw32257_properties),
++	.get_property = aw32257_get_property,
++};
++
++static int aw32257_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	static char *supplied_to[] = { "sc27xx-fgu" };
++	struct power_supply_config cfg = {
++		.fwnode = dev_fwnode(dev),
++		.supplied_to = supplied_to,
++		.num_supplicants = ARRAY_SIZE(supplied_to),
++	};
++	struct aw32257 *chip;
++	int id, ret;
++
++	if (!device_property_present(dev, "awinic,fuel-gauge"))
++		return -ENODEV;
++	if (!i2c_check_functionality(client->adapter, I2C_FUNC_SMBUS_BYTE_DATA))
++		return -EOPNOTSUPP;
++
++	id = i2c_smbus_read_byte_data(client, AW32257_ID);
++	if (id < 0)
++		return dev_err_probe(dev, id, "cannot read chip ID\n");
++	if ((id & AW32257_ID_MASK) != AW32257_ID_VALUE)
++		return dev_err_probe(dev, -ENODEV, "unexpected chip ID %#02x\n", id);
++
++	chip = devm_kzalloc(dev, sizeof(*chip), GFP_KERNEL);
++	if (!chip)
++		return -ENOMEM;
++
++	chip->client = client;
++	chip->status = POWER_SUPPLY_STATUS_UNKNOWN;
++	ret = aw32257_disable(chip);
++	if (ret)
++		return ret;
++
++	ret = aw32257_write_checked(chip, AW32257_VOLTAGE, AW32257_OTG_ENABLE, 0);
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot disable OTG\n");
++
++	chip->extcon = extcon_get_edev_by_phandle(dev, 0);
++	if (IS_ERR(chip->extcon))
++		return dev_err_probe(dev, PTR_ERR(chip->extcon), "VBUS detection unavailable\n");
++
++	cfg.drv_data = chip;
++	chip->psy = devm_power_supply_register(dev, &aw32257_desc, &cfg);
++	if (IS_ERR(chip->psy))
++		return dev_err_probe(dev, PTR_ERR(chip->psy), "cannot register power supply\n");
++
++	i2c_set_clientdata(client, chip);
++	INIT_DELAYED_WORK(&chip->monitor, aw32257_monitor);
++	schedule_delayed_work(&chip->monitor, 0);
++
++	return 0;
++}
++
++static int aw32257_suspend(struct device *dev)
++{
++	struct aw32257 *chip = i2c_get_clientdata(to_i2c_client(dev));
++	int ret;
++
++	cancel_delayed_work_sync(&chip->monitor);
++	ret = aw32257_disable(chip);
++	chip->in_normal_band = false;
++	if (ret) {
++		chip->fault_latched = true;
++		schedule_delayed_work(&chip->monitor, 0);
++	}
++	return ret;
++}
++
++static int aw32257_resume(struct device *dev)
++{
++	struct aw32257 *chip = i2c_get_clientdata(to_i2c_client(dev));
++
++	schedule_delayed_work(&chip->monitor, 0);
++	return 0;
++}
++
++static void aw32257_stop(struct i2c_client *client)
++{
++	struct aw32257 *chip = i2c_get_clientdata(client);
++
++	cancel_delayed_work_sync(&chip->monitor);
++	aw32257_disable(chip);
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(aw32257_pm, aw32257_suspend, aw32257_resume);
++
++static const struct of_device_id aw32257_of_match[] = {
++	{ .compatible = "aw32257" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, aw32257_of_match);
++
++static struct i2c_driver aw32257_driver = {
++	.driver = {
++		.name = "aw32257",
++		.of_match_table = aw32257_of_match,
++		.pm = pm_sleep_ptr(&aw32257_pm),
++	},
++	.probe = aw32257_probe,
++	.remove = aw32257_stop,
++	.shutdown = aw32257_stop,
++};
++module_i2c_driver(aw32257_driver);
++
++MODULE_DESCRIPTION("Awinic AW32257 charger on Anbernic RG556");
++MODULE_LICENSE("GPL");
