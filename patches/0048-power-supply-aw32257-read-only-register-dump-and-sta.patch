@@ -1,0 +1,144 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 21:26:10 +0100
+Subject: [PATCH 48/81] power: supply: aw32257: read-only register dump and
+ state log
+
+v19k on the RG556: VBUS online, charging allowed (CEN=0, HZ=0 written
+and read back), but REG00 STAT stays 0 ("ready") and the battery
+discharges. The driver only looked at STAT; the fault code and the
+REG05 status bits that say why were never visible, and the board has no
+i2c-dev.
+
+- /sys/bus/i2c/devices/6-006a/registers prints REG00..REG06 (reads
+  only; REG06 is never written).
+- When REG00 or REG05 change while VBUS is present, log them decoded:
+  STAT, the charge-mode fault (VBUS OVP, sleep, bad adaptor/UVLO,
+  output OVP, thermal, no battery), boost, VBUS DPM active, CD pin
+  level (datasheet V1.5, registers 00h and 05h).
+
+No change to what the driver writes.
+
+Origin: ours (pocket-ui RG556 charger diagnostics)
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+
+diff --git a/drivers/power/supply/aw32257.c b/drivers/power/supply/aw32257.c
+index 79d5129b0..af94b8043 100644
+--- a/drivers/power/supply/aw32257.c
++++ b/drivers/power/supply/aw32257.c
+@@ -30,6 +30,10 @@
+ #define AW32257_ITERM			GENMASK(2, 0)
+ #define RG556_ICHG_MAX_CODE		7	/* 1488 mA: below the REG06 ceiling of 1.86 A */
+ #define RG556_ITERM_124MA		1	/* code 1 = 124 mA, nearest below stock 160 mA */
++#define AW32257_FAULT			GENMASK(2, 0)
++#define AW32257_SPECIAL			0x05
++#define AW32257_DPM_STATUS		BIT(4)
++#define AW32257_CD_STATUS		BIT(3)
+ #define AW32257_SAFETY			0x06
+ #define AW32257_SAFE_CURRENT		GENMASK(7, 4)
+ #define AW32257_SAFE_VOLTAGE		GENMASK(3, 0)
+@@ -101,6 +105,7 @@ struct aw32257 {
+ 	bool fault_latched;
+ 	bool online;
+ 	int status;
++	u8 last_reg00, last_reg05;	/* for the change log */
+ };
+ 
+ static int aw32257_write_checked(struct aw32257 *chip, u8 reg, u8 mask, u8 value)
+@@ -264,12 +269,57 @@ static int aw32257_enable(struct aw32257 *chip, const struct aw32257_target *tgt
+ 				     AW32257_TERMINATION);
+ }
+ 
++/* REG00 charge-mode fault codes, datasheet V1.5 */
++static const char * const aw32257_fault_names[] = {
++	"normal", "VBUS OVP", "sleep (VBUS < VBAT + VSLP)", "bad adaptor or VBUS < UVLO",
++	"output OVP", "thermal shutdown", "NA", "no battery",
++};
++static const char * const aw32257_stat_names[] = { "ready", "charging", "done", "fault" };
++
++/* Log REG00/REG05 when they change: STAT, FAULT, DPM and CD pin, read only. */
++static void aw32257_log_state(struct aw32257 *chip, int reg00)
++{
++	int reg05 = i2c_smbus_read_byte_data(chip->client, AW32257_SPECIAL);
++
++	if (reg05 < 0)
++		reg05 = 0xff;
++	if ((u8)reg00 == chip->last_reg00 && (u8)reg05 == chip->last_reg05)
++		return;
++	chip->last_reg00 = reg00;
++	chip->last_reg05 = reg05;
++	dev_info(&chip->client->dev,
++		 "REG00=%#04x (%s, fault: %s%s) REG05=%#04x (DPM %s, CD pin %s)\n",
++		 reg00, aw32257_stat_names[FIELD_GET(AW32257_CHARGE_STATE, reg00)],
++		 aw32257_fault_names[FIELD_GET(AW32257_FAULT, reg00)],
++		 reg00 & AW32257_BOOST ? ", boost" : "",
++		 reg05, reg05 & AW32257_DPM_STATUS ? "active" : "off",
++		 reg05 & AW32257_CD_STATUS ? "HIGH (charging blocked)" : "low");
++}
++
++/* /sys/bus/i2c/devices/6-006a/registers: REG00..REG06, read only */
++static ssize_t registers_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct i2c_client *client = to_i2c_client(dev);
++	int len = 0, reg, val;
++
++	for (reg = 0; reg <= AW32257_SAFETY; reg++) {
++		val = i2c_smbus_read_byte_data(client, reg);
++		if (val < 0)
++			len += sysfs_emit_at(buf, len, "REG%02X=err%d\n", reg, val);
++		else
++			len += sysfs_emit_at(buf, len, "REG%02X=0x%02x\n", reg, val);
++	}
++	return len;
++}
++static DEVICE_ATTR_RO(registers);
++
+ static int aw32257_read_status(struct aw32257 *chip)
+ {
+ 	int ret = i2c_smbus_read_byte_data(chip->client, AW32257_STATUS);
+ 
+ 	if (ret < 0)
+ 		return ret;
++	aw32257_log_state(chip, ret);
+ 	if (ret & AW32257_BOOST)
+ 		return -EIO;
+ 
+@@ -318,6 +368,11 @@ static void aw32257_monitor(struct work_struct *work)
+ 		dev_err(&chip->client->dev, "charging inhibited until VBUS removal: %d\n", ret);
+ 	}
+ 
++	if (online) {
++		ret = i2c_smbus_read_byte_data(chip->client, AW32257_STATUS);
++		if (ret >= 0)
++			aw32257_log_state(chip, ret);
++	}
+ 	if (aw32257_disable(chip, !online)) {
+ 		chip->fault_latched = true;
+ 		status = POWER_SUPPLY_STATUS_UNKNOWN;
+@@ -362,6 +417,14 @@ static const struct power_supply_desc aw32257_desc = {
+ 	.get_property = aw32257_get_property,
+ };
+ 
++static struct attribute *aw32257_dbg_attrs[] = {
++	&dev_attr_registers.attr,
++	NULL
++};
++static const struct attribute_group aw32257_dbg_group = {
++	.attrs = aw32257_dbg_attrs,
++};
++
+ static int aw32257_probe(struct i2c_client *client)
+ {
+ 	struct device *dev = &client->dev;
+@@ -410,6 +473,11 @@ static int aw32257_probe(struct i2c_client *client)
+ 		return dev_err_probe(dev, PTR_ERR(chip->psy), "cannot register power supply\n");
+ 
+ 	i2c_set_clientdata(client, chip);
++	chip->last_reg00 = 0xff;
++	chip->last_reg05 = 0xff;
++	ret = devm_device_add_group(dev, &aw32257_dbg_group);
++	if (ret)
++		dev_warn(dev, "no registers attribute: %d\n", ret);
+ 	INIT_DELAYED_WORK(&chip->monitor, aw32257_monitor);
+ 	schedule_delayed_work(&chip->monitor, 0);
+ 
