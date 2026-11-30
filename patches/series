@@ -47,3 +47,4 @@
 0047-power-supply-aw32257-charge-a-deeply-discharged-batt.patch
 0048-power-supply-aw32257-read-only-register-dump-and-sta.patch
 0049-cpufreq-let-the-core-publish-available-frequencies-o.patch
+0050-power-supply-aw32257-accept-LK-s-REG06-ceiling-requi.patch

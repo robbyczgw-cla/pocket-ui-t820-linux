@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 21:43:26 +0100
+Subject: [PATCH 50/81] power: supply: aw32257: accept LK's REG06 ceiling,
+ require ceiling >= ICHG
+
+On the RG556 (v19l, wall charger) the AW32257 read REG00=0xc0,
+REG01=0x34, REG06=0xe7: no fault, but CEN set by us. aw32257_enable()
+refused any REG06 current ceiling above code 0x0a (1.86 A) with
+-ERANGE; LK leaves 0xe (2356 mA, 4.34 V), so charging was latched off
+until VBUS removal and the battery discharged on every charger.
+
+REG06 is a ceiling: the chip clamps ICHG and VOREG to it (Awinic
+AW32257 datasheet V1.5, "Safety Voltage and Safety Current Limit"; it
+locks after the first access to another register). The stock
+aw32257_charger.ko never writes REG06 and charges with LK's value.
+
+New rules: current ceiling >= the ICHG code we program (REG06 ISAFE and
+REG04 ICHG use the same code table), voltage ceiling <= 4.34 V (code 7).
+REG06 is not written. The charge current itself comes from REG04
+(ichg_ma, at most 1488 mA, read back). Log REG06, the ceiling and the
+effective current once; say why when REG06 is refused.
+
+Origin: ours (pocket-ui RG556 charger REG06 ceiling fix)
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+
+diff --git a/drivers/power/supply/aw32257.c b/drivers/power/supply/aw32257.c
+index af94b8043..25a30a4d6 100644
+--- a/drivers/power/supply/aw32257.c
++++ b/drivers/power/supply/aw32257.c
+@@ -67,7 +67,6 @@
+ #define RG556_VOREG_4340		0x2a
+ #define RG556_VOREG_4100		0x1e
+ #define RG556_MAX_SAFE_VOLTAGE		0x07	/* 4.34 V */
+-#define RG556_MAX_SAFE_CURRENT		0x0a	/* 1.86 A at stock 33 mOhm */
+ 
+ /* Experimental bench mode for a verified, current-limited 5 V source. */
+ static bool charge_enabled;
+@@ -106,6 +105,7 @@ struct aw32257 {
+ 	bool online;
+ 	int status;
+ 	u8 last_reg00, last_reg05;	/* for the change log */
++	int last_reg06;
+ };
+ 
+ static int aw32257_write_checked(struct aw32257 *chip, u8 reg, u8 mask, u8 value)
+@@ -242,13 +242,36 @@ static int aw32257_enable(struct aw32257 *chip, const struct aw32257_target *tgt
+ {
+ 	int ret;
+ 
+-	/* REG06 locks after other register access. Verify the existing ceiling. */
++	/*
++	 * REG06 locks after other register access; LK leaves it at 0xe7 on the
++	 * RG556 (2356 mA / 4.34 V) and the stock driver never writes it. It is a
++	 * ceiling: the chip clamps ICHG and VOREG to it. The charge current
++	 * comes from our own REG04 (at most 1488 mA, read back), so a higher
++	 * current ceiling is fine. Rules: current ceiling >= the ICHG we set
++	 * (REG06 ISAFE and REG04 ICHG share one code table), voltage ceiling
++	 * <= 4.34 V. REG06 is never written, as in the stock driver.
++	 */
+ 	ret = i2c_smbus_read_byte_data(chip->client, AW32257_SAFETY);
+ 	if (ret < 0)
+ 		return ret;
+-	if (FIELD_GET(AW32257_SAFE_CURRENT, ret) > RG556_MAX_SAFE_CURRENT ||
+-	    FIELD_GET(AW32257_SAFE_VOLTAGE, ret) > RG556_MAX_SAFE_VOLTAGE)
++	if (FIELD_GET(AW32257_SAFE_VOLTAGE, ret) > RG556_MAX_SAFE_VOLTAGE ||
++	    FIELD_GET(AW32257_SAFE_CURRENT, ret) < tgt->ichg_code) {
++		dev_err_ratelimited(&chip->client->dev,
++				    "REG06=%#04x: ceiling below ICHG code %u or above 4.34 V\n",
++				    ret, tgt->ichg_code);
+ 		return -ERANGE;
++	}
++	if (ret != chip->last_reg06) {
++		unsigned int isafe = FIELD_GET(AW32257_SAFE_CURRENT, ret);
++		unsigned int vsafe = FIELD_GET(AW32257_SAFE_VOLTAGE, ret);
++		/* ISAFE codes as ICHG (datasheet V1.5): 496, 620, then 868 + 124 mA per step */
++		unsigned int ceil_ma = isafe == 0 ? 496 : isafe == 1 ? 620 : 868 + 124 * (isafe - 2);
++
++		chip->last_reg06 = ret;
++		dev_info(&chip->client->dev, "REG06=%#04x: ceiling %u mA, %u mV; charging at %u mA\n",
++			 ret, ceil_ma, 4200 + 20 * vsafe,
++			 min_t(unsigned int, aw32257_ichg_table_ma[tgt->ichg_code], ceil_ma));
++	}
+ 
+ 	/* ichg_ma (default 496 mA) and 124 mA termination at 33 mOhm.
+ 	 * REG04 bit 7 is reset on write. Readback of that bit is always zero.
+@@ -475,6 +498,7 @@ static int aw32257_probe(struct i2c_client *client)
+ 	i2c_set_clientdata(client, chip);
+ 	chip->last_reg00 = 0xff;
+ 	chip->last_reg05 = 0xff;
++	chip->last_reg06 = -1;
+ 	ret = devm_device_add_group(dev, &aw32257_dbg_group);
+ 	if (ret)
+ 		dev_warn(dev, "no registers attribute: %d\n", ret);
