@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 16:30:35 +0100
+Subject: [PATCH 46/81] power: supply: aw32257: charge current option, CEN-only
+ inhibit with VBUS, 124 mA termination
+
+Checked against the Awinic AW32257 datasheet V1.5 (registers 00h-06h):
+
+- The charge current is a module option, aw32257.ichg_ma, rounded down
+  to the REG04 table at 33 mOhm (496, 620, 868, 992, 1116, 1240, 1364,
+  1488 mA; the table is not linear). Default 496 mA as the stock SDP
+  profile; at most 1488 mA, below the REG06 ceiling of 1.86 A that the
+  driver still checks. The chip has no input current limit register and
+  we have no BC1.2 detection, so the stock 1.5 A (CDP) / 2.0 A (DCP)
+  steps are left to the user; VBUS DPM (4.55 V) still backs off a
+  sagging source.
+- With VBUS present and charging not allowed, set only CEN. HZ stays
+  for suspend, shutdown and an absent VBUS. There is no power path: the
+  system runs from the battery with CEN alone too, so this does not stop
+  the drain while charging is inhibited; it avoids having to leave HZ
+  again before the input is used.
+- Termination 124 mA (code 1), the nearest step below the stock 160 mA.
+- Unlike the bq2415x, the AW32257 has no 32-s host watchdog: REG00 bit 7
+  is the read-only OTG pin status, not TMR_RST. Nothing to kick.
+
+Origin: ours (pocket-ui RG556 charger tuning (Awinic AW32257 datasheet V1.5))
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+
+diff --git a/drivers/power/supply/aw32257.c b/drivers/power/supply/aw32257.c
+index c927d7b51..147b35c59 100644
+--- a/drivers/power/supply/aw32257.c
++++ b/drivers/power/supply/aw32257.c
+@@ -26,6 +26,10 @@
+ #define AW32257_ID_MASK			GENMASK(7, 3)
+ #define AW32257_ID_VALUE		0x50
+ #define AW32257_CURRENT			0x04
++#define AW32257_ICHG			GENMASK(6, 3)
++#define AW32257_ITERM			GENMASK(2, 0)
++#define RG556_ICHG_MAX_CODE		7	/* 1488 mA: below the REG06 ceiling of 1.86 A */
++#define RG556_ITERM_124MA		1	/* code 1 = 124 mA, nearest below stock 160 mA */
+ #define AW32257_SAFETY			0x06
+ #define AW32257_SAFE_CURRENT		GENMASK(7, 4)
+ #define AW32257_SAFE_VOLTAGE		GENMASK(3, 0)
+@@ -49,6 +53,28 @@ static bool charge_enabled;
+ module_param(charge_enabled, bool, 0444);
+ MODULE_PARM_DESC(charge_enabled, "Enable supervised RG556 charging (default off)");
+ 
++/*
++ * No input current limit register and no BC1.2 port detection here: the
++ * charge current is a choice. 496 mA = stock SDP (any USB port); up to
++ * 1488 mA for a known wall charger (stock DCP is 2.0 A). VBUS DPM (4.55 V)
++ * still backs off a sagging source.
++ */
++static unsigned int ichg_ma = 496;
++module_param(ichg_ma, uint, 0444);
++MODULE_PARM_DESC(ichg_ma, "Charge current in mA, rounded down to 496/620/868/992/1116/1240/1364/1488 (default 496 = stock USB port)");
++
++/* REG04 ICHG at 33 mOhm, datasheet V1.5 (not linear: code 1 = 620, code 2 = 868) */
++static const u16 aw32257_ichg_table_ma[] = { 496, 620, 868, 992, 1116, 1240, 1364, 1488 };
++
++static u8 aw32257_ichg_code(void)
++{
++	u8 code = 0;
++
++	while (code < RG556_ICHG_MAX_CODE && aw32257_ichg_table_ma[code + 1] <= ichg_ma)
++		code++;
++	return code;
++}
++
+ struct aw32257 {
+ 	struct i2c_client *client;
+ 	struct extcon_dev *extcon;
+@@ -81,10 +107,16 @@ static int aw32257_write_checked(struct aw32257 *chip, u8 reg, u8 mask, u8 value
+ 	return (ret & mask) == value ? 0 : -EIO;
+ }
+ 
+-static int aw32257_disable(struct aw32257 *chip)
++/*
++ * hz: also high impedance (suspend, shutdown, no VBUS). With VBUS present
++ * only CEN: the AW32257 has no power path, so the system runs from the
++ * battery either way, but HZ would also have to be cleared by the host
++ * before the input comes back (datasheet V1.5, HZ mode).
++ */
++static int aw32257_disable(struct aw32257 *chip, bool hz)
+ {
+ 	int ret = aw32257_write_checked(chip, AW32257_CONTROL, AW32257_CONTROL_MASK,
+-					AW32257_DISABLED);
++					hz ? AW32257_DISABLED : AW32257_CHARGE_DISABLE);
+ 
+ 	if (ret)
+ 		dev_err_ratelimited(&chip->client->dev, "cannot confirm charger disabled: %d\n", ret);
+@@ -142,10 +174,12 @@ static int aw32257_enable(struct aw32257 *chip)
+ 	    FIELD_GET(AW32257_SAFE_VOLTAGE, ret) > RG556_MAX_SAFE_VOLTAGE)
+ 		return -ERANGE;
+ 
+-	/* 496 mA charge and 62 mA termination, both code zero at 33 mOhm.
++	/* ichg_ma (default 496 mA) and 124 mA termination at 33 mOhm.
+ 	 * REG04 bit 7 is reset on write. Readback of that bit is always zero.
+ 	 */
+-	ret = aw32257_write_checked(chip, AW32257_CURRENT, 0xff, 0);
++	ret = aw32257_write_checked(chip, AW32257_CURRENT, 0xff,
++				    FIELD_PREP(AW32257_ICHG, aw32257_ichg_code()) |
++				    FIELD_PREP(AW32257_ITERM, RG556_ITERM_124MA));
+ 	if (ret)
+ 		return ret;
+ 
+@@ -212,7 +246,7 @@ static void aw32257_monitor(struct work_struct *work)
+ 		dev_err(&chip->client->dev, "charging inhibited until VBUS removal: %d\n", ret);
+ 	}
+ 
+-	if (aw32257_disable(chip)) {
++	if (aw32257_disable(chip, !online)) {
+ 		chip->fault_latched = true;
+ 		status = POWER_SUPPLY_STATUS_UNKNOWN;
+ 	}
+@@ -285,7 +319,7 @@ static int aw32257_probe(struct i2c_client *client)
+ 
+ 	chip->client = client;
+ 	chip->status = POWER_SUPPLY_STATUS_UNKNOWN;
+-	ret = aw32257_disable(chip);
++	ret = aw32257_disable(chip, false);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -306,6 +340,9 @@ static int aw32257_probe(struct i2c_client *client)
+ 	INIT_DELAYED_WORK(&chip->monitor, aw32257_monitor);
+ 	schedule_delayed_work(&chip->monitor, 0);
+ 
++	dev_info(dev, "charging %s, %u mA, 4.34 V, termination 124 mA\n",
++		 charge_enabled ? "enabled (15-45 C)" : "off (aw32257.charge_enabled=1)",
++		 aw32257_ichg_table_ma[aw32257_ichg_code()]);
+ 	return 0;
+ }
+ 
+@@ -315,7 +352,7 @@ static int aw32257_suspend(struct device *dev)
+ 	int ret;
+ 
+ 	cancel_delayed_work_sync(&chip->monitor);
+-	ret = aw32257_disable(chip);
++	ret = aw32257_disable(chip, true);
+ 	chip->in_normal_band = false;
+ 	if (ret) {
+ 		chip->fault_latched = true;
+@@ -337,7 +374,7 @@ static void aw32257_stop(struct i2c_client *client)
+ 	struct aw32257 *chip = i2c_get_clientdata(client);
+ 
+ 	cancel_delayed_work_sync(&chip->monitor);
+-	aw32257_disable(chip);
++	aw32257_disable(chip, true);
+ }
+ 
+ static DEFINE_SIMPLE_DEV_PM_OPS(aw32257_pm, aw32257_suspend, aw32257_resume);
