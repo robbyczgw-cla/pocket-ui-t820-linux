@@ -44,3 +44,4 @@
 0044-arm64-RG556-bring-up-UMS9620-I-cache-workaround-and-.patch
 0045-cpufreq-thermal-add-UMS9620-firmware-DVFS-and-therma.patch
 0046-power-supply-aw32257-charge-current-option-CEN-only-.patch
+0047-power-supply-aw32257-charge-a-deeply-discharged-batt.patch
