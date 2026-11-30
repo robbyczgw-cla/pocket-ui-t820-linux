@@ -1,0 +1,111 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 22:10:29 +0100
+Subject: [PATCH 22/81] ASoC: sprd: vendor: card: leave out dai-links without a
+ driver
+
+The stock UMS9620 sound node has 59 dai-links, including the offload
+compress platform (unisoc,qogirn6pro-compress-platform) and the
+DisplayPort codec (sprd,dptx) this port has no driver for; one missing
+component keeps the whole card from probing. Skip links whose parts are
+disabled or of those compatibles, and links named in skip_links= (for
+triage on the device). PCM device numbers then follow the kept links.
+
+Origin: ours (pocket-ui RG556 audio bring-up)
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+
+diff --git a/sound/soc/sprd/vendor/sprd-asoc-card-utils.c b/sound/soc/sprd/vendor/sprd-asoc-card-utils.c
+index cba59647b..48c6e7d07 100755
+--- a/sound/soc/sprd/vendor/sprd-asoc-card-utils.c
++++ b/sound/soc/sprd/vendor/sprd-asoc-card-utils.c
+@@ -603,6 +603,73 @@ static int asoc_sprd_card_dai_link_of(struct device_node *node,
+ 	return ret;
+ }
+ 
++/*
++ * The stock UMS9620 (RG556) sound node lists 59 dai-links, some of them for
++ * parts this port has no driver for: the offload compress platform
++ * (unisoc,qogirn6pro-compress-platform) and the DisplayPort codec
++ * (sprd,dptx). One missing component keeps the whole card from probing,
++ * so leave such links out. skip_links= drops more by link-name for triage
++ * on the device (comma separated).
++ */
++static char *skip_links;
++module_param(skip_links, charp, 0444);
++MODULE_PARM_DESC(skip_links, "comma-separated dai-link names to leave out");
++
++static const char * const sprd_card_unsupported_compat[] = {
++	"unisoc,qogirn6pro-compress-platform",
++	"sprd,dptx",
++};
++
++static bool sprd_card_link_skipped(struct device *dev, struct device_node *np)
++{
++	static const char * const parts[] = { "plat", "cpu", "codec" };
++	const char *name = NULL;
++	int i, j;
++
++	of_property_read_string(np, "link-name", &name);
++
++	if (name && skip_links) {
++		const char *p = skip_links;
++		size_t len = strlen(name);
++
++		while (p && *p) {
++			if (!strncmp(p, name, len) && (p[len] == ',' || !p[len])) {
++				dev_info(dev, "skipping dai-link %s (skip_links)\n", name);
++				return true;
++			}
++			p = strchr(p, ',');
++			if (p)
++				p++;
++		}
++	}
++
++	for (i = 0; i < ARRAY_SIZE(parts); i++) {
++		struct device_node *sub = of_get_child_by_name(np, parts[i]);
++		struct of_phandle_args args;
++		bool bad = false;
++
++		if (!sub)
++			continue;
++		if (!of_parse_phandle_with_args(sub, "sound-dai", "#sound-dai-cells",
++						0, &args)) {
++			if (!of_device_is_available(args.np))
++				bad = true;
++			for (j = 0; !bad && j < ARRAY_SIZE(sprd_card_unsupported_compat); j++)
++				bad = of_device_is_compatible(args.np,
++						sprd_card_unsupported_compat[j]);
++			of_node_put(args.np);
++		}
++		of_node_put(sub);
++		if (bad) {
++			dev_info(dev, "skipping dai-link %s: no driver for its %s\n",
++				 name ? name : np->name, parts[i]);
++			return true;
++		}
++	}
++
++	return false;
++}
++
+ static int asoc_sprd_card_parse_of(struct device_node *node,
+ 				   struct sprd_card_data *priv)
+ {
+@@ -665,6 +732,8 @@ static int asoc_sprd_card_parse_of(struct device_node *node,
+ 		int i = 0;
+ 
+ 		for_each_child_of_node(node, np) {
++			if (sprd_card_link_skipped(dev, np))
++				continue;
+ 			dev_dbg(dev, "\tlink %d:\n", i);
+ 			ret = asoc_sprd_card_dai_link_of(np, priv, i, false);
+ 			if (ret < 0) {
+@@ -676,6 +745,7 @@ static int asoc_sprd_card_parse_of(struct device_node *node,
+ 			}
+ 			i++;
+ 		}
++		priv->snd_card.num_links = i;
+ 	} else {
+ 		/* For single DAI link & old style of DT node */
+ 		ret = asoc_sprd_card_dai_link_of(node, priv, 0, true);
