@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 22:08:59 +0100
+Subject: [PATCH 05/81] gpio: sprd: enable the optional AP GPIO clock
+
+Enable the optional AP GPIO bus clock during sprd-gpio probe if provided in DT.
+
+Origin: ours (pocket-ui RG556 bring-up)
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+
+diff --git a/drivers/gpio/gpio-sprd.c b/drivers/gpio/gpio-sprd.c
+index 2cc8abe70..2a774f8da 100644
+--- a/drivers/gpio/gpio-sprd.c
++++ b/drivers/gpio/gpio-sprd.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include <linux/bitops.h>
++#include <linux/clk.h>
+ #include <linux/gpio/driver.h>
+ #include <linux/kernel.h>
+ #include <linux/mod_devicetable.h>
+@@ -223,6 +224,11 @@ static int sprd_gpio_probe(struct platform_device *pdev)
+ {
+ 	struct gpio_irq_chip *irq;
+ 	struct sprd_gpio *sprd_gpio;
++	struct clk *clk;
++
++	clk = devm_clk_get_optional_enabled(&pdev->dev, NULL);
++	if (IS_ERR(clk))
++		return dev_err_probe(&pdev->dev, PTR_ERR(clk), "GPIO clock\n");
+ 
+ 	sprd_gpio = devm_kzalloc(&pdev->dev, sizeof(*sprd_gpio), GFP_KERNEL);
+ 	if (!sprd_gpio)
+@@ -275,7 +281,7 @@ static struct platform_driver sprd_gpio_driver = {
+ 	},
+ };
+ 
+-module_platform_driver_probe(sprd_gpio_driver, sprd_gpio_probe);
++module_platform_driver(sprd_gpio_driver);
+ 
+ MODULE_DESCRIPTION("Spreadtrum GPIO driver");
+ MODULE_LICENSE("GPL v2");

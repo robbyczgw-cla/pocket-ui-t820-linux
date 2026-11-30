@@ -2,3 +2,4 @@
 0002-clk-sprd-support-UMS9620-using-the-F50-clock-port.patch
 0003-mfd-regulator-import-F50-UMP9620-GPU-supply-support.patch
 0004-pmdomain-sprd-sequence-UMS9620-display-and-GPU-power.patch
+0005-gpio-sprd-enable-the-optional-AP-GPIO-clock.patch
