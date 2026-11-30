@@ -1,0 +1,533 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 22:09:02 +0100
+Subject: [PATCH 54/81] drm/panfrost: qualify RG556 GPU OPPs above 384 MHz
+
+Require the inherited GPU clock map, TOP voltage slots and clock readback to support each requested OPP. Preserve the inherited VDDGPU floor and follow the W202DS voltage/index ordering with rollback by reboot after ambiguous writes. Add load-time index and thermal limits so each stage and QoS throttling can be exercised independently.
+
+References: Yeamika/w202ds-linux 82cb17b1, Devices/gpu/source/panfrost/panfrost_ums9620.c and panfrost_ums9620_dvfs.h; RG556 stock rg556.dts, gpu@23140000.
+Origin: derived (Yeamika/w202ds-linux @ 82cb17b1 (panfrost_ums9620))
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+
+diff --git a/drivers/gpu/drm/panfrost/panfrost_devfreq.c b/drivers/gpu/drm/panfrost/panfrost_devfreq.c
+index 72c99a366..19f9631e1 100644
+--- a/drivers/gpu/drm/panfrost/panfrost_devfreq.c
++++ b/drivers/gpu/drm/panfrost/panfrost_devfreq.c
+@@ -21,7 +21,11 @@
+ 
+ static bool ums9620_dvfs;
+ module_param(ums9620_dvfs, bool, 0444);
+-MODULE_PARM_DESC(ums9620_dvfs, "Enable RG556 TGPLL devfreq (153.6/384 MHz)");
++MODULE_PARM_DESC(ums9620_dvfs, "Enable RG556 GPU devfreq");
++
++static unsigned int ums9620_max_index = 3;
++module_param(ums9620_max_index, uint, 0444);
++MODULE_PARM_DESC(ums9620_max_index, "Maximum qualified RG556 GPU index (2 to 6)");
+ 
+ static void panfrost_devfreq_update_utilization(struct panfrost_devfreq *pfdevfreq)
+ {
+@@ -112,6 +116,14 @@ static struct devfreq_dev_profile panfrost_devfreq_profile = {
+ #define UMS9620_GPU_COOL_MC	65000
+ #define UMS9620_GPU_POLL_MS	1000
+ 
++static int ums9620_hot_mc = UMS9620_GPU_HOT_MC;
++module_param(ums9620_hot_mc, int, 0444);
++MODULE_PARM_DESC(ums9620_hot_mc, "GPU throttle threshold in mC, at most 75000");
++
++static int ums9620_cool_mc = UMS9620_GPU_COOL_MC;
++module_param(ums9620_cool_mc, int, 0444);
++MODULE_PARM_DESC(ums9620_cool_mc, "GPU release threshold in mC, at most 65000");
++
+ struct panfrost_ums9620_thermal {
+ 	struct device *dev;
+ 	struct thermal_zone_device *zone;
+@@ -171,8 +183,8 @@ static void panfrost_ums9620_poll_sensor(struct work_struct *work)
+ 	int temp = 0, ret;
+ 
+ 	ret = thermal_zone_get_temp(thermal->zone, &temp);
+-	capped = ret || temp >= UMS9620_GPU_HOT_MC ||
+-		 (thermal->capped && temp > UMS9620_GPU_COOL_MC);
++	capped = ret || temp >= ums9620_hot_mc ||
++		 (thermal->capped && temp > ums9620_cool_mc);
+ 	if (capped != thermal->capped) {
+ 		if (ret)
+ 			dev_warn(thermal->dev, "GPU temperature read failed (%d)\n", ret);
+@@ -240,11 +252,22 @@ static int panfrost_ums9620_devfreq_init(struct panfrost_device *pfdev)
+ {
+ 	struct panfrost_devfreq *pfdevfreq = &pfdev->pfdevfreq;
+ 	struct device *dev = pfdev->dev;
++	struct ums9620_gpu_opp opps[UMS9620_GPU_LAST_INDEX + 1];
+ 	struct devfreq_dev_profile *profile;
+ 	struct devfreq *devfreq;
+-	int ret, uv;
++	unsigned int index;
++	int ret;
++
++	ret = ums9620_gpu_get_opps(dev, opps);
++	if (ret)
++		return ret;
++	if (ums9620_max_index < UMS9620_GPU_FIRST_INDEX ||
++	    ums9620_max_index > UMS9620_GPU_LAST_INDEX ||
++	    ums9620_cool_mc < 0 || ums9620_cool_mc > UMS9620_GPU_COOL_MC ||
++	    ums9620_hot_mc > UMS9620_GPU_HOT_MC || ums9620_hot_mc <= ums9620_cool_mc)
++		return dev_err_probe(dev, -EINVAL, "invalid GPU DVFS limits\n");
+ 
+-	ret = ums9620_gpu_set_rate(dev, UMS9620_GPU_LOW_HZ, &uv);
++	ret = ums9620_gpu_set_rate(dev, UMS9620_GPU_LOW_HZ, NULL);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -256,12 +279,16 @@ static int panfrost_ums9620_devfreq_init(struct panfrost_device *pfdev)
+ 	ret = devm_add_action_or_reset(dev, panfrost_ums9620_remove_opps, dev);
+ 	if (ret)
+ 		return ret;
+-	ret = dev_pm_opp_add(dev, UMS9620_GPU_LOW_HZ, uv);
+-	if (ret)
+-		return ret;
+-	ret = dev_pm_opp_add(dev, UMS9620_GPU_HIGH_HZ, uv);
+-	if (ret)
+-		return ret;
++	for (index = UMS9620_GPU_FIRST_INDEX; index <= ums9620_max_index; index++) {
++		if (!opps[index].rate)
++			break;
++		ret = dev_pm_opp_add(dev, opps[index].rate, opps[index].uv);
++		if (ret)
++			return ret;
++		pfdevfreq->fast_rate = opps[index].rate;
++	}
++	if (index <= ums9620_max_index)
++		dev_warn(dev, "GPU index %u unqualified; retaining lower OPPs\n", index);
+ 
+ 	ret = panfrost_ums9620_start_sensor(dev);
+ 	if (ret)
+@@ -269,7 +296,6 @@ static int panfrost_ums9620_devfreq_init(struct panfrost_device *pfdev)
+ 
+ 	profile->initial_freq = UMS9620_GPU_LOW_HZ;
+ 	pfdevfreq->current_frequency = UMS9620_GPU_LOW_HZ;
+-	pfdevfreq->fast_rate = UMS9620_GPU_HIGH_HZ;
+ 	pfdevfreq->ums9620_dvfs = true;
+ 	/* The domain already owns and holds VDDGPU. */
+ 	pfdevfreq->opp_of_table_added = true;
+@@ -284,7 +310,8 @@ static int panfrost_ums9620_devfreq_init(struct panfrost_device *pfdev)
+ 		return PTR_ERR(devfreq);
+ 
+ 	pfdevfreq->devfreq = devfreq;
+-	dev_info(dev, "RG556 GPU devfreq: 153.6/384 MHz, inherited VDDGPU %d uV\n", uv);
++	dev_info(dev, "RG556 GPU devfreq: max %lu Hz, thermal limits %d/%d mC\n",
++		 pfdevfreq->fast_rate, ums9620_hot_mc, ums9620_cool_mc);
+ 	return 0;
+ }
+ 
+diff --git a/drivers/pmdomain/sprd/ums9620-gfx.c b/drivers/pmdomain/sprd/ums9620-gfx.c
+index f05fa5971..aa56a2f9d 100644
+--- a/drivers/pmdomain/sprd/ums9620-gfx.c
++++ b/drivers/pmdomain/sprd/ums9620-gfx.c
+@@ -16,6 +16,7 @@
+ #include <linux/regmap.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/reset.h>
++#include <linux/string.h>
+ #include <linux/ums9620-gpu.h>
+ 
+ #define PMU_VPU_CFG		0x308
+@@ -52,9 +53,15 @@
+ #define GPU_VOLT_STEP_UV	3125
+ #define GPU_MIN_UV		650000 /* W202DS low-frequency profile */
+ #define GPU_MAX_UV		750000
+-#define GPU_START_INDEX		2
+-#define GPU_LAST_MAP_INDEX	6
+-#define GPU_HIGH_INDEX		3
++#define GPU_START_INDEX		UMS9620_GPU_FIRST_INDEX
++#define GPU_LAST_MAP_INDEX	UMS9620_GPU_LAST_INDEX
++#define GPU_TGPLL_384_INDEX	3
++#define GPU_TGPLL_512_INDEX	4
++#define GPU_GPLL_DIV_2P5_INDEX	5
++#define GPU_GPLL_DIV_2_INDEX	6
++#define GPU_GPLL_MIN_HZ		1638000000UL
++#define GPU_GPLL_MAX_HZ		1700000000UL
++#define GPU_LAST_STOCK_SLOT	4
+ #define GPU_NIC_BASE		0x23018000
+ #define GPU_NIC_SIZE		0x100
+ #define GPU_NIC_PORT_STRIDE	0x80
+@@ -98,7 +105,9 @@ struct ums9620_gfx_domain {
+ 	struct clk *source[ARRAY_SIZE(gpu_sources)];
+ 	void __iomem *nic;
+ 	bool needs_reboot;
+-	int gpu_uv;
++	bool dvfs_ready;
++	bool dvfs_fault;
++	struct ums9620_gpu_opp opps[GPU_LAST_MAP_INDEX + 1];
+ 	struct mutex dvfs_lock;
+ 	struct regulator *supply;
+ 	struct reset_control *reset;
+@@ -127,6 +136,72 @@ static int ums9620_vpu_on(struct generic_pm_domain *pd)
+ 	return regmap_set_bits(vpu->apb, 0, AON_VPU_EN);
+ }
+ 
++/*
++ * Qualify against the inherited mapping before v19n normalizes all map
++ * entries to slot 0. Preserve both the board's stock voltage and the
++ * inherited floor; a missing or unfamiliar slot leaves the OPP absent.
++ */
++static void ums9620_gpu_discover_opps(struct ums9620_gfx_domain *gpu, int uv)
++{
++	static const int stock_uv[] = { 650000, 700000, 750000 };
++	unsigned long gpll = clk_get_rate(gpu->source[GPU_GPLL_DIV_2P5_INDEX]);
++	unsigned long div2 = clk_get_rate(gpu->source[GPU_GPLL_DIV_2_INDEX]);
++	unsigned long rate;
++	unsigned int i, map, slot, value;
++	int ret, slot_uv, target_uv;
++
++	gpu->opps[GPU_START_INDEX] = (struct ums9620_gpu_opp){ UMS9620_GPU_LOW_HZ, uv };
++	if (clk_get_rate(gpu->source[GPU_TGPLL_384_INDEX]) != UMS9620_GPU_HIGH_HZ) {
++		dev_warn(gpu->dev, "GPU index 3 source rate does not match 384 MHz\n");
++		return;
++	}
++	gpu->opps[GPU_TGPLL_384_INDEX] = (struct ums9620_gpu_opp){ UMS9620_GPU_HIGH_HZ, uv };
++
++	dev_info(gpu->dev, "GPU inherited clocks: GPLL %lu Hz, GPLL/2 %lu Hz\n",
++		 gpll, div2);
++	for (i = GPU_TGPLL_512_INDEX; i <= GPU_LAST_MAP_INDEX; i++) {
++		if (i == GPU_TGPLL_512_INDEX) {
++			rate = clk_get_rate(gpu->source[i]);
++			if (rate != 512000000)
++				break;
++		} else {
++			if (gpll < GPU_GPLL_MIN_HZ || gpll > GPU_GPLL_MAX_HZ ||
++			    gpll % 10 || div2 != gpll / 2)
++				break;
++			rate = i == GPU_GPLL_DIV_2P5_INDEX ? gpll / 5 * 2 : div2;
++			/* PM QoS frequency limits are expressed in kHz. */
++			if (rate % 1000)
++				break;
++		}
++
++		ret = regmap_read(gpu->dvfs, GPU_DVFS_MAP(i), &map);
++		if (ret || (map & GPU_MAP_SELECTOR) != i)
++			break;
++		slot = (map & GPU_MAP_VOLT_SLOT) >> 6;
++		if (slot > GPU_LAST_STOCK_SLOT || (!slot && i >= GPU_GPLL_DIV_2P5_INDEX))
++			break;
++		ret = regmap_read(gpu->top_dvfs, TOP_GPU_VOLT_SLOT0 + 4 * (slot / 2),
++				  &value);
++		if (ret)
++			break;
++		slot_uv = ((value >> (16 * (slot % 2))) & TOP_GPU_VOLT_MASK) *
++			  GPU_VOLT_STEP_UV;
++		if (slot_uv < stock_uv[i - GPU_TGPLL_512_INDEX] || slot_uv > GPU_MAX_UV)
++			break;
++		target_uv = max(uv, slot_uv);
++		if (target_uv != uv &&
++		    regulator_is_supported_voltage(gpu->supply, target_uv, target_uv) <= 0)
++			break;
++
++		gpu->opps[i] = (struct ums9620_gpu_opp){ rate, target_uv };
++		dev_info(gpu->dev, "GPU index %u qualified: %lu Hz at %d uV (inherited slot %u)\n",
++			 i, rate, target_uv, slot);
++	}
++
++	if (i <= GPU_LAST_MAP_INDEX)
++		dev_info(gpu->dev, "GPU index %u failed inherited OPP qualification\n", i);
++}
++
+ static int ums9620_gpu_init_frequency(struct ums9620_gfx_domain *gpu, int uv)
+ {
+ 	unsigned int i, value;
+@@ -142,6 +217,8 @@ static int ums9620_gpu_init_frequency(struct ums9620_gfx_domain *gpu, int uv)
+ 					     i, value);
+ 	}
+ 
++	ums9620_gpu_discover_opps(gpu, uv);
++
+ 	ret = regmap_update_bits(gpu->top_dvfs, TOP_GPU_VOLT_SLOT0,
+ 				 TOP_GPU_VOLT_MASK, uv / GPU_VOLT_STEP_UV);
+ 	if (ret)
+@@ -360,7 +437,7 @@ static int ums9620_gpu_on(struct generic_pm_domain *pd)
+ 	if (ret)
+ 		goto needs_reboot;
+ 
+-	WRITE_ONCE(gpu->gpu_uv, uv);
++	smp_store_release(&gpu->dvfs_ready, true);
+ 	dev_info(gpu->dev, "GPU test: fixed 153.6 MHz, NIC400/LPC ready for Panfrost\n");
+ 	return 0;
+ 
+@@ -391,90 +468,199 @@ static int ums9620_gpu_on(struct generic_pm_domain *pd)
+ 	return dev_err_probe(gpu->dev, ret, "GPU test stopped; reboot before retry\n");
+ }
+ 
+-static int ums9620_gpu_change_index(struct ums9620_gfx_domain *gpu,
+-				    unsigned int index, unsigned long rate, int *uv)
++static int ums9620_gpu_check_voltage(struct ums9620_gfx_domain *gpu, int min_uv)
+ {
+ 	unsigned int value;
+-	int ret, inherited_uv;
++	int ret, uv, slot_uv;
+ 
+-	/* Derived from W202DS ums_core_set_rate(): qualify the selector,
+-	 * supply and shared TOP slot before switching the hardware index.
+-	 * GenPD keeps the GPU powered and owns the only voltage request.
+-	 */
+-	inherited_uv = READ_ONCE(gpu->gpu_uv);
+-	if (!inherited_uv || READ_ONCE(gpu->needs_reboot))
+-		return -EHOSTDOWN;
+-	if (clk_get_rate(gpu->source[index]) != rate ||
+-	    (uv && clk_get_rate(gpu->source[GPU_HIGH_INDEX]) != UMS9620_GPU_HIGH_HZ))
+-		return -EINVAL;
+-	if (regulator_get_voltage(gpu->supply) != inherited_uv)
+-		return -ERANGE;
+ 	ret = regmap_read(gpu->top_dvfs, TOP_GPU_VOLT_SLOT0, &value);
+ 	if (ret)
+ 		return ret;
+-	if ((value & TOP_GPU_VOLT_MASK) * GPU_VOLT_STEP_UV != inherited_uv)
++	slot_uv = (value & TOP_GPU_VOLT_MASK) * GPU_VOLT_STEP_UV;
++	uv = regulator_get_voltage(gpu->supply);
++	if (uv < 0)
++		return uv;
++	if (uv < min_uv || uv > GPU_MAX_UV ||
++	    slot_uv < min_uv || slot_uv > GPU_MAX_UV)
+ 		return -ERANGE;
+-	ret = regmap_read(gpu->dvfs, GPU_DVFS_MAP(index), &value);
++
++	return 0;
++}
++
++static int ums9620_gpu_set_voltage(struct ums9620_gfx_domain *gpu, int uv)
++{
++	unsigned int value;
++	int ret, selector = uv / GPU_VOLT_STEP_UV;
++
++	/* W202DS ums_voltage_set(): synchronize TOP slot 0 and the real rail. */
++	ret = regmap_update_bits(gpu->top_dvfs, TOP_GPU_VOLT_SLOT0,
++				 TOP_GPU_VOLT_MASK, selector);
+ 	if (ret)
+ 		return ret;
+-	if ((value & (GPU_MAP_SELECTOR | GPU_MAP_VOLT_SLOT)) != index)
++	ret = regmap_read(gpu->top_dvfs, TOP_GPU_VOLT_SLOT0, &value);
++	if (ret)
++		return ret;
++	if ((value & TOP_GPU_VOLT_MASK) != selector)
+ 		return -EIO;
+-
+-	ret = regmap_update_bits(gpu->dvfs, GPU_DVFS_INDEX, GPU_INDEX_MASK, index);
++	ret = regulator_set_voltage(gpu->supply, uv, uv);
+ 	if (ret)
+ 		return ret;
++	if (regulator_get_voltage(gpu->supply) != uv) {
++		ret = regulator_sync_voltage(gpu->supply);
++		if (ret)
++			return ret;
++	}
+ 	usleep_range(1000, 1500);
++	ret = regmap_read(gpu->top_dvfs, TOP_GPU_VOLT_SLOT0, &value);
++	if (ret)
++		return ret;
++	if ((value & TOP_GPU_VOLT_MASK) != selector ||
++	    regulator_get_voltage(gpu->supply) != uv)
++		return -EIO;
++	return 0;
++}
++
++static int ums9620_gpu_change_index(struct ums9620_gfx_domain *gpu,
++				    unsigned int index)
++{
++	const struct ums9620_gpu_opp *target = &gpu->opps[index];
++	unsigned int value, old_index;
++	unsigned long source_rate;
++	int ret, old_uv;
++
++	if (gpu->dvfs_fault)
++		return -EIO;
++	source_rate = clk_get_rate(gpu->source[index]);
++	if (index == GPU_GPLL_DIV_2P5_INDEX)
++		source_rate = source_rate / 5 * 2;
++	if (source_rate != target->rate)
++		return -EINVAL;
++
++	ret = regmap_read(gpu->dvfs, GPU_DVFS_MAP(index), &value);
++	if (ret)
++		return ret;
++	if ((value & (GPU_MAP_SELECTOR | GPU_MAP_VOLT_SLOT)) != index)
++		return -EIO;
++
+ 	ret = regmap_read(gpu->dvfs, GPU_DVFS_INDEX, &value);
+ 	if (ret)
+ 		return ret;
+-	if ((value & GPU_INDEX_MASK) != index ||
+-	    regulator_get_voltage(gpu->supply) != inherited_uv)
++	old_index = value & GPU_INDEX_MASK;
++	if (old_index > GPU_LAST_MAP_INDEX || !gpu->opps[old_index].rate)
+ 		return -EIO;
++	ret = ums9620_gpu_check_voltage(gpu, gpu->opps[old_index].uv);
++	if (ret)
++		return ret;
++	old_uv = regulator_get_voltage(gpu->supply);
++	if (old_uv < 0)
++		return old_uv;
+ 
+-	if (uv)
+-		*uv = inherited_uv;
++	if (target->uv > old_uv) {
++		ret = ums9620_gpu_set_voltage(gpu, target->uv);
++		if (ret)
++			goto fault;
++	}
++	ret = ums9620_gpu_check_voltage(gpu, target->uv);
++	if (ret)
++		goto fault;
++	if (index != old_index) {
++		ret = regmap_update_bits(gpu->dvfs, GPU_DVFS_INDEX, GPU_INDEX_MASK, index);
++		if (ret)
++			goto fault;
++		usleep_range(1000, 1500);
++		ret = regmap_read(gpu->dvfs, GPU_DVFS_INDEX, &value);
++		if (ret)
++			goto fault;
++		if ((value & GPU_INDEX_MASK) != index) {
++			ret = -EIO;
++			goto fault;
++		}
++	}
++	ret = ums9620_gpu_check_voltage(gpu, target->uv);
++	if (ret)
++		goto fault;
++
++	/* Reduce the voltage only after confirming the lower hardware index. */
++	if (target->uv < old_uv) {
++		ret = ums9620_gpu_set_voltage(gpu, target->uv);
++		if (ret) {
++			if (ums9620_gpu_check_voltage(gpu, target->uv))
++				goto fault;
++			dev_warn_ratelimited(gpu->dev,
++				"GPU index %u set, voltage reduction failed (%d)\n", index, ret);
++		}
++	}
+ 
+ 	return 0;
++
++fault:
++	/* A write may have reached hardware. Keep the rail as-is and reboot. */
++	gpu->dvfs_fault = true;
++	dev_err(gpu->dev, "GPU DVFS transition to index %u failed (%d); reboot required\n",
++		index, ret);
++	return ret;
+ }
+ 
+-int ums9620_gpu_set_rate(struct device *dev, unsigned long rate, int *uv)
++static struct ums9620_gfx_domain *
++ums9620_gpu_get_domain(struct device *dev, struct platform_device **provider)
+ {
+ 	struct ums9620_gfx_domain *gpu;
+-	struct platform_device *provider;
+ 	struct device_node *np;
+-	unsigned int index;
+-	int ret;
+ 
+ 	np = of_parse_phandle(dev->of_node, "power-domains", 0);
+ 	if (!of_device_is_compatible(np, "sprd,ums9620-gpu-pd")) {
+ 		of_node_put(np);
+-		return -ENODEV;
++		return ERR_PTR(-ENODEV);
+ 	}
+ 
+-	provider = of_find_device_by_node(np);
++	*provider = of_find_device_by_node(np);
+ 	of_node_put(np);
+-	if (!provider)
+-		return -EPROBE_DEFER;
+-	gpu = platform_get_drvdata(provider);
+-	if (!gpu) {
+-		ret = -EPROBE_DEFER;
+-		goto put;
++	if (!*provider)
++		return ERR_PTR(-EPROBE_DEFER);
++	gpu = platform_get_drvdata(*provider);
++	if (!gpu || !smp_load_acquire(&gpu->dvfs_ready) || READ_ONCE(gpu->needs_reboot)) {
++		put_device(&(*provider)->dev);
++		return ERR_PTR(gpu ? -EHOSTDOWN : -EPROBE_DEFER);
+ 	}
+ 
+-	if (rate == UMS9620_GPU_LOW_HZ)
+-		index = GPU_START_INDEX;
+-	else if (rate == UMS9620_GPU_HIGH_HZ)
+-		index = GPU_HIGH_INDEX;
+-	else {
+-		ret = -EINVAL;
+-		goto put;
+-	}
++	return gpu;
++}
++
++int ums9620_gpu_get_opps(struct device *dev, struct ums9620_gpu_opp *opps)
++{
++	struct platform_device *provider;
++	struct ums9620_gfx_domain *gpu;
++
++	gpu = ums9620_gpu_get_domain(dev, &provider);
++	if (IS_ERR(gpu))
++		return PTR_ERR(gpu);
++	memcpy(opps, gpu->opps, sizeof(gpu->opps));
++	put_device(&provider->dev);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(ums9620_gpu_get_opps);
++
++int ums9620_gpu_set_rate(struct device *dev, unsigned long rate, int *uv)
++{
++	struct platform_device *provider;
++	struct ums9620_gfx_domain *gpu;
++	unsigned int index;
++	int ret = -EINVAL;
++
++	gpu = ums9620_gpu_get_domain(dev, &provider);
++	if (IS_ERR(gpu))
++		return PTR_ERR(gpu);
+ 
+ 	mutex_lock(&gpu->dvfs_lock);
+-	ret = ums9620_gpu_change_index(gpu, index, rate, uv);
++	for (index = GPU_START_INDEX; index <= GPU_LAST_MAP_INDEX; index++) {
++		if (!gpu->opps[index].rate || rate != gpu->opps[index].rate)
++			continue;
++		ret = ums9620_gpu_change_index(gpu, index);
++		if (!ret && uv)
++			*uv = gpu->opps[index].uv;
++		break;
++	}
+ 	mutex_unlock(&gpu->dvfs_lock);
+-
+-put:
+ 	put_device(&provider->dev);
+ 	return ret;
+ }
+diff --git a/include/linux/ums9620-gpu.h b/include/linux/ums9620-gpu.h
+index b77167ec0..a358c7ac9 100644
+--- a/include/linux/ums9620-gpu.h
++++ b/include/linux/ums9620-gpu.h
+@@ -7,13 +7,27 @@
+ 
+ struct device;
+ 
+-/* The qualified TGPLL stages share the voltage inherited from LK. */
++/* v19n TGPLL rates remain the default Panfrost profile. */
+ #define UMS9620_GPU_LOW_HZ	153600000UL
+ #define UMS9620_GPU_HIGH_HZ	384000000UL
+ 
++#define UMS9620_GPU_FIRST_INDEX	2
++#define UMS9620_GPU_LAST_INDEX	6
++
++struct ums9620_gpu_opp {
++	unsigned long rate;
++	int uv;
++};
++
+ #if IS_REACHABLE(CONFIG_SPRD_UMS9620_GFX_PD)
++int ums9620_gpu_get_opps(struct device *dev, struct ums9620_gpu_opp *opps);
+ int ums9620_gpu_set_rate(struct device *dev, unsigned long rate, int *uv);
+ #else
++static inline int ums9620_gpu_get_opps(struct device *dev, struct ums9620_gpu_opp *opps)
++{
++	return -ENODEV;
++}
++
+ static inline int ums9620_gpu_set_rate(struct device *dev, unsigned long rate,
+ 				      int *uv)
+ {
