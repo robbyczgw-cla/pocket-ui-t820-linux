@@ -1,0 +1,330 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 13:44:50 +0100
+Subject: [PATCH 81/81] spi: sprd-adi: harden UMP9620 PMIC power-off sequence
+
+Complete the UMP9620 PMIC power-off sequence in
+sprd_adi_power_off_ums9620() (registered at SYS_OFF_MODE_POWER_OFF /
+SYS_OFF_PRIO_HIGH ahead of PSCI SYSTEM_OFF, using K1's sys_off_owner
+terminal ADI lock path):
+
+- Unlock REG_ANA_PWR_WR_PROT_VALUE (0x23d0, key 0x6e7f, poll BIT(15))
+  during preparation (with PMIC watchdog armed when rg556.loop is
+  active), matching RG556 stock LK power_down_devices()
+  (UBOOTLoader.img 0xb50785a8..0xb50785f0), vendor 5.4
+  sprd,ump9620-regs.h, and ump9620-regulator.c. Without an unlocked
+  PWR_WR_PROT register, writing REG_ANA_POWER_PD_HW (0x2020) is
+  ignored by hardware and power-off falls back to a NORMAL reset.
+- Clear pending UMP9620 RTC raw interrupts (0x238 = 0xff1f, bounded
+  poll on 0x234), matching RG556 LK rtc_clean_all_int()
+  (UBOOTLoader.img 0xb5078ebc) and rtc-sc27xx.c, so a latched RTC
+  alarm cannot immediately wake the PMIC.
+- Keep vendor sc27xx-poweroff.ko SLP_CTRL (0x2248) LDO_XTL_EN then
+  SLP_LDO_PD_EN clear + readback verification during preparation.
+- Disarm the UMP9620 PMIC watchdog unconditionally (even without
+  rg556.loop) and clear stale RST_STATUS[7:0] (0x23ac, preserving
+  upper bits such as sysdump_flag BIT(9)) right before asserting
+  PWR_PD_HW (0x2020 = BIT(0)), so LK sees a clean power-off (and
+  enters CMD_CHARGE_MODE when VBUS is present).
+- On any failure or 1000 ms timeout, log the exact failing step,
+  rearm the PMIC watchdog for 15 s (via rg556_wdg_rearm_emergency(),
+  arming WDT even if RST_STATUS 0x23ac persistently fails), attempt a
+  PMIC soft reset (also independent of RST_STATUS failure in the
+  power-off fallback path), and return NOTIFY_STOP so broken PSCI
+  SYSTEM_OFF is never entered. Also use rg556_wdg_rearm_emergency() in
+  the restart recovery path.
+- Log registration of the PMIC power-off handler at probe time.
+
+References:
+- RG556 stock LK UBOOTLoader.img: power_down_devices() (0xb5078580),
+  rtc_clean_all_int() (0xb5078ebc), check_reboot_mode() (0xb5077e6c)
+- RG556 stock sc27xx-poweroff.ko & Unisoc vendor 5.4 sc27xx-poweroff.c
+  + include/dt-bindings/mfd/sprd,ump9620-regs.h
+- Mainline Linux 6.18 ump9620-regulator.c & rtc-sc27xx.c
+- mu300-linux@833616a / rgslide-linux 0001-spi-sprd-adi-add-UMS9620
+- Builds on the ADI lock serialization and UMS9620 write_wait patch
+
+Origin: derived (weikaizhi4/android_kernel_ums9620 @ dfab7ff34 (sc27xx-poweroff, sprd,ump9620-regs.h) & dikeckaan/mu300-linux @ 833616a)
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+
+diff --git a/drivers/spi/spi-sprd-adi.c b/drivers/spi/spi-sprd-adi.c
+index 360a68938..ff5d0486a 100644
+--- a/drivers/spi/spi-sprd-adi.c
++++ b/drivers/spi/spi-sprd-adi.c
+@@ -122,9 +122,20 @@
+ #define UMP9620_SWRST_CTRL0		0x23f8
+ #define UMP9620_BIT_RST_EN		BIT(4)
+ #define UMP9620_BIT_SOFT_RST		BIT(0)
+-/* power-off, as the vendor's sc27xx-poweroff driver does it for the UMP9620 */
++/* power-off: vendor sc27xx-poweroff.ko + RG556 LK power_down_devices() (0xb5078580/0xb5078ebc) */
+ #define UMP9620_PWR_PD_HW		0x2020
+ #define UMP9620_SLP_CTRL		0x2248
++#define UMP9620_PWR_WR_PROT		0x23d0
++#define UMP9620_PWR_WR_PROT_MASK	GENMASK(14, 0)
++#define UMP9620_PWR_WR_UNLOCK_KEY	0x6e7f
++#define UMP9620_BIT_PWR_WR_PROT		BIT(15)
++#define UMP9620_PWR_UNLOCK_POLLS	200	/* up to 10 ms at 50 us steps */
++#define UMP9620_RTC_BASE		0x200
++#define UMP9620_RTC_INT_RAW_STS		(UMP9620_RTC_BASE + 0x34)
++#define UMP9620_RTC_INT_CLR		(UMP9620_RTC_BASE + 0x38)
++#define UMP9620_RTC_INT_CLR_MASK	0xff1f
++#define UMP9620_RTC_ALARM_INT		BIT(4)
++#define UMP9620_RTC_CLR_POLLS		40	/* up to 2 ms (>30.5 us 32 kHz edge) */
+ #define UMP9620_BIT_LDO_XTL_EN		BIT(2)
+ #define UMP9620_BIT_SLP_LDO_PD_EN	BIT(0)
+ #define UMP9620_BIT_PWR_OFF_EN		BIT(0)
+@@ -708,19 +719,47 @@ static int rg556_wdg_rearm(struct sprd_adi *sadi, unsigned int secs, u32 *ctrl_o
+ 	return rg556_wdg_set_ctrl(sadi, true, ctrl_out);
+ }
+ 
++/*
++ * Emergency recovery WDT rearm: try to set HWRST_STATUS_NORMAL, but still load
++ * and enable the PMIC watchdog even if RST_STATUS (0x23ac) persistently fails,
++ * so a failed power-off or restart can never leave the board without a reset.
++ */
++static int rg556_wdg_rearm_emergency(struct sprd_adi *sadi, unsigned int secs,
++				     u32 *ctrl_out)
++{
++	int mode_ret, wdg_ret;
++
++	mode_ret = rg556_set_rst_mode(sadi, HWRST_STATUS_NORMAL);
++	if (mode_ret)
++		dev_emerg(sadi->dev,
++			  "UMP9620 recovery: RST_STATUS NORMAL write failed (%d); arming WDT anyway\n",
++			  mode_ret);
++	wdg_ret = rg556_wdg_load(sadi, secs);
++	if (wdg_ret)
++		return wdg_ret;
++	return rg556_wdg_set_ctrl(sadi, true, ctrl_out);
++}
++
+ static int rg556_wdg_stop(struct sprd_adi *sadi, u32 *ctrl_out)
+ {
+ 	return rg556_wdg_set_ctrl(sadi, false, ctrl_out);
+ }
+ 
+-static int sprd_adi_do_soft_reset_ums9620(struct sprd_adi *sadi, u32 reboot_mode)
++static int sprd_adi_do_soft_reset_ums9620(struct sprd_adi *sadi,
++					  u32 reboot_mode,
++					  bool ignore_rst_mode_err)
+ {
+ 	u32 val, rb;
+ 	int ret;
+ 
+ 	ret = rg556_set_rst_mode(sadi, reboot_mode);
+-	if (ret)
+-		return ret;
++	if (ret) {
++		if (!ignore_rst_mode_err)
++			return ret;
++		dev_emerg(sadi->dev,
++			  "UMP9620 fallback reset: RST_STATUS (0x%x) failed (%d); asserting soft reset anyway\n",
++			  reboot_mode, ret);
++	}
+ 
+ 	ret = sprd_adi_read(sadi, UMP9620_SWRST_CTRL0, &val);
+ 	if (ret)
+@@ -762,11 +801,11 @@ static int sprd_adi_restart_ums9620(struct sys_off_data *data)
+ 	else if (data->cmd && !strncmp(data->cmd, "bootloader", 10))
+ 		reboot_mode = HWRST_STATUS_FASTBOOT;
+ 
+-	ret = sprd_adi_do_soft_reset_ums9620(sadi, reboot_mode);
++	ret = sprd_adi_do_soft_reset_ums9620(sadi, reboot_mode, false);
+ 	dev_emerg(sadi->dev, "Unable to restart UMP9620 system (mode 0x%x, err %d)\n",
+ 		  reboot_mode, ret);
+ 	if (sadi == rg556_sadi) {
+-		rearm_ret = rg556_wdg_rearm(sadi, 15, &ctrl);
++		rearm_ret = rg556_wdg_rearm_emergency(sadi, 15, &ctrl);
+ 		if (rearm_ret)
+ 			dev_emerg(sadi->dev, "UMP9620 restart recovery WDT rearm failed: %d\n",
+ 				  rearm_ret);
+@@ -780,25 +819,105 @@ static int sprd_adi_restart_ums9620(struct sys_off_data *data)
+ }
+ 
+ /*
+- * PSCI SYSTEM_OFF hangs on this firmware; the UMP9620 PMIC cuts power directly.
+- * Keep the PMIC watchdog armed until SLP_CTRL is prepared and verified, disarm
+- * it only immediately before writing PWR_PD_HW, and on any failure or timeout
+- * rearm WDT in NORMAL mode and fall back to a PMIC NORMAL reset without ever
+- * falling through to PSCI.
++ * Match RG556 LK power_down_devices() (UBOOTLoader.img 0xb50785a8) and
++ * ump9620-regulator.c: write 0x6e7f to REG_ANA_PWR_WR_PROT_VALUE (0x23d0)
++ * and poll BIT(15) until the hardware unlocks power registers including
++ * REG_ANA_POWER_PD_HW (0x2020). Atomic-safe (udelay).
++ */
++static int ump9620_pwr_wr_unlock(struct sprd_adi *sadi)
++{
++	u32 val;
++	int i, ret;
++
++	ret = sprd_adi_read(sadi, UMP9620_PWR_WR_PROT, &val);
++	if (ret)
++		return ret;
++	ret = sprd_adi_write_drain(sadi, UMP9620_PWR_WR_PROT,
++				   (val & ~UMP9620_PWR_WR_PROT_MASK) |
++				   UMP9620_PWR_WR_UNLOCK_KEY);
++	if (ret)
++		return ret;
++	for (i = 0; i < UMP9620_PWR_UNLOCK_POLLS; i++) {
++		ret = sprd_adi_read(sadi, UMP9620_PWR_WR_PROT, &val);
++		if (ret)
++			return ret;
++		if (val & UMP9620_BIT_PWR_WR_PROT)
++			return 0;
++		udelay(50);
++	}
++	return -EIO;
++}
++
++/*
++ * Match RG556 LK power_down_devices() -> rtc_clean_all_int() (0xb5078ebc)
++ * and rtc-sc27xx.c: clear pending RTC raw interrupts so a latched RTC alarm
++ * cannot immediately power the UMP9620 PMIC back on after PWR_PD_HW.
++ * Bounded atomic poll; retry once if a non-alarm tick re-latched mid-clear.
++ */
++static int ump9620_rtc_clear_ints(struct sprd_adi *sadi)
++{
++	u32 raw = 0;
++	int attempt, i, ret;
++
++	for (attempt = 0; attempt < 2; attempt++) {
++		ret = sprd_adi_write_drain(sadi, UMP9620_RTC_INT_CLR,
++					   UMP9620_RTC_INT_CLR_MASK);
++		if (ret)
++			return ret;
++		for (i = 0; i < UMP9620_RTC_CLR_POLLS; i++) {
++			ret = sprd_adi_read(sadi, UMP9620_RTC_INT_RAW_STS, &raw);
++			if (ret)
++				return ret;
++			if (!(raw & UMP9620_RTC_INT_CLR_MASK))
++				return 0;
++			udelay(50);
++		}
++	}
++	if (raw & UMP9620_RTC_ALARM_INT) {
++		dev_emerg(sadi->dev,
++			  "UMP9620 RTC alarm raw interrupt stuck (0x%x)\n", raw);
++		return -EBUSY;
++	}
++	dev_warn(sadi->dev,
++		 "UMP9620 RTC non-alarm raw status still set (0x%x), continuing power-off\n",
++		 raw);
++	return 0;
++}
++
++/*
++ * PSCI SYSTEM_OFF hangs/resets on this firmware; the UMP9620 PMIC cuts power
++ * directly via ADI using the terminal sys_off_owner K1 lock path.
++ * When rg556.loop is active (forced in this package's cmdline), the PMIC
++ * watchdog stays armed until PWR_WR_PROT (0x23d0) is unlocked, SLP_CTRL
++ * (0x2248) is prepared and verified, and pending RTC raw interrupts
++ * (0x238/0x234) are cleared; only then disarm WDT unconditionally, clear any
++ * stale low-byte RST_STATUS (0x23ac) so LK sees a clean power-off on next
++ * power-on (e.g. charger mode), and assert PWR_PD_HW (0x2020). On any failure
++ * or 1000 ms timeout, rearm WDT (15 s, independently of RST_STATUS errors) and
++ * attempt a PMIC soft reset (also independently of RST_STATUS errors) without
++ * ever falling through to PSCI.
+  */
+ static int sprd_adi_power_off_ums9620(struct sys_off_data *data)
+ {
+ 	struct sprd_adi *sadi = data->cb_data;
+ 	struct task_struct *prev_owner = READ_ONCE(sadi->sys_off_owner);
++	const char *fail_step = "unknown";
+ 	u32 val, ctrl = 0;
+ 	int ret, rearm_ret, rst_ret;
+ 
+ 	WRITE_ONCE(sadi->sys_off_owner, current);
+ 
++	/* Ensure PWR_WR_PROT (0x23d0) is unlocked while WDT is still armed. */
++	fail_step = "pwr_wr_unlock";
++	ret = ump9620_pwr_wr_unlock(sadi);
++	if (ret)
++		goto fail_recover;
++
+ 	/*
+ 	 * Match vendor sc27xx-poweroff.ko order while WDT is still armed:
+ 	 * clear LDO_XTL_EN (BIT(2)), then SLP_LDO_PD_EN (BIT(0)), then verify.
+ 	 */
++	fail_step = "slp_ctrl";
+ 	ret = sprd_adi_read(sadi, UMP9620_SLP_CTRL, &val);
+ 	if (ret)
+ 		goto fail_recover;
+@@ -821,34 +940,51 @@ static int sprd_adi_power_off_ums9620(struct sys_off_data *data)
+ 		goto fail_recover;
+ 	}
+ 
+-	/* Disarm the PMIC watchdog only immediately before the powercut. */
+-	if (sadi == rg556_sadi) {
+-		ret = rg556_wdg_stop(sadi, &ctrl);
+-		if (ret)
+-			goto fail_recover;
+-	}
++	/* Clear pending RTC wake interrupts while WDT is still armed. */
++	fail_step = "rtc_clear";
++	ret = ump9620_rtc_clear_ints(sadi);
++	if (ret)
++		goto fail_recover;
++
++	/* Disarm the PMIC watchdog unconditionally right before powercut. */
++	fail_step = "wdg_stop";
++	ret = rg556_wdg_stop(sadi, &ctrl);
++	if (ret)
++		goto fail_recover;
++
++	/*
++	 * Clear stale reboot mode in RST_STATUS[7:0] (preserving upper bits
++	 * such as sysdump_flag BIT(9)) right before PWR_PD_HW so LK does not
++	 * observe a leftover NORMAL/WATCHDOG marker on subsequent power-on.
++	 */
++	fail_step = "rst_status_clear";
++	ret = rg556_set_rst_mode(sadi, 0);
++	if (ret)
++		goto fail_recover;
+ 
++	dev_emerg(sadi->dev, "UMP9620 PMIC power-off: asserting PWR_PD_HW (0x%x)\n",
++		  UMP9620_PWR_PD_HW);
++	fail_step = "pwr_pd_hw";
+ 	ret = sprd_adi_write_drain(sadi, UMP9620_PWR_PD_HW, UMP9620_BIT_PWR_OFF_EN);
+ 	if (ret)
+ 		goto fail_recover;
+ 
+ 	mdelay(1000);
++	fail_step = "pwr_pd_hw_timeout";
+ 	ret = -ETIMEDOUT;
+ 
+ fail_recover:
+ 	dev_emerg(sadi->dev,
+-		  "UMP9620 power-off did not complete (err %d); rearming WDT and falling back to NORMAL restart\n",
+-		  ret);
+-	if (sadi == rg556_sadi) {
+-		rearm_ret = rg556_wdg_rearm(sadi, 15, &ctrl);
+-		if (rearm_ret)
+-			dev_emerg(sadi->dev, "UMP9620 power-off recovery WDT rearm failed: %d\n",
+-				  rearm_ret);
+-		else
+-			dev_emerg(sadi->dev, "UMP9620 power-off recovery WDT armed 15 s NORMAL (ctrl 0x%x)\n",
+-				  ctrl);
+-	}
+-	rst_ret = sprd_adi_do_soft_reset_ums9620(sadi, HWRST_STATUS_NORMAL);
++		  "UMP9620 power-off did not complete at %s (err %d); rearming WDT and falling back to NORMAL restart\n",
++		  fail_step, ret);
++	rearm_ret = rg556_wdg_rearm_emergency(sadi, 15, &ctrl);
++	if (rearm_ret)
++		dev_emerg(sadi->dev, "UMP9620 power-off recovery WDT rearm failed: %d\n",
++			  rearm_ret);
++	else
++		dev_emerg(sadi->dev, "UMP9620 power-off recovery WDT armed 15 s NORMAL (ctrl 0x%x)\n",
++			  ctrl);
++	rst_ret = sprd_adi_do_soft_reset_ums9620(sadi, HWRST_STATUS_NORMAL, true);
+ 	dev_emerg(sadi->dev,
+ 		  "UMP9620 fallback NORMAL restart failed (err %d); blocking PSCI SYSTEM_OFF\n",
+ 		  rst_ret);
+@@ -1181,6 +1317,8 @@ static int sprd_adi_probe(struct platform_device *pdev)
+ 						    sadi);
+ 		if (ret)
+ 			return dev_err_probe(&pdev->dev, ret, "can not register power-off handler\n");
++		dev_info(&pdev->dev, "registered PMIC power-off handler (prio %d)\n",
++			 SYS_OFF_PRIO_HIGH);
+ 	}
+ 
+ 	return 0;
