@@ -60,3 +60,4 @@
 0060-wifi-sc23xx-sdio-drop-queued-TCP-ACKs-that-a-newer-A.patch
 0061-drm-sprd-synchronize-RG556-LK-flips-and-validate-the.patch
 0062-spi-sprd-adi-hold-the-RG556-loop-s-PMIC-watchdog-acr.patch
+0063-pmdomain-sprd-test-the-RG556-858-MHz-OPP-at-stock-BI.patch

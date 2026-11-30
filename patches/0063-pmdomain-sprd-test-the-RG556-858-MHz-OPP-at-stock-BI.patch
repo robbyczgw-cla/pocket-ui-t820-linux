@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 12:07:08 +0100
+Subject: [PATCH 63/81] pmdomain: sprd: test the RG556 858 MHz OPP at stock
+ BIN2 voltage
+
+Select 800 mV for index 6 when the inherited clocks yield 858 MHz
+and the starting rail is 750 mV. Keep the inherited voltage ceiling
+separate and validate the runtime selector before programming it.
+All lower OPPs stay at 750 mV in this profile. Permit 800 mV readback
+only if that OPP qualified. Keep the current voltage and index write
+order for both directions.
+
+Based on: RG556 stock mali_kbase.ko (T820 BIN2 800 mV TOP slot).
+Origin: ours (pocket-ui RG556 858 MHz GPU OPP BIN2 voltage qualification)
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+
+diff --git a/drivers/pmdomain/sprd/ums9620-gfx.c b/drivers/pmdomain/sprd/ums9620-gfx.c
+index a47e7fbb7..343e4a818 100644
+--- a/drivers/pmdomain/sprd/ums9620-gfx.c
++++ b/drivers/pmdomain/sprd/ums9620-gfx.c
+@@ -52,7 +52,8 @@
+ #define TOP_GPU_VOLT_MASK	GENMASK(8, 0)
+ #define GPU_VOLT_STEP_UV	3125
+ #define GPU_MIN_UV		650000 /* W202DS low-frequency profile */
+-#define GPU_MAX_UV		750000
++#define GPU_INHERITED_MAX_UV	750000
++#define GPU_INDEX6_TEST_UV	800000
+ #define GPU_START_INDEX		UMS9620_GPU_FIRST_INDEX
+ #define GPU_LAST_MAP_INDEX	UMS9620_GPU_LAST_INDEX
+ #define GPU_TGPLL_384_INDEX	3
+@@ -186,9 +187,14 @@ static void ums9620_gpu_discover_opps(struct ums9620_gfx_domain *gpu, int uv)
+ 			break;
+ 		slot_uv = ((value >> (16 * (slot % 2))) & TOP_GPU_VOLT_MASK) *
+ 			  GPU_VOLT_STEP_UV;
+-		if (slot_uv < stock_uv[i - GPU_TGPLL_512_INDEX] || slot_uv > GPU_MAX_UV)
++		if (slot_uv < stock_uv[i - GPU_TGPLL_512_INDEX] ||
++		    slot_uv > GPU_INHERITED_MAX_UV)
+ 			break;
+ 		target_uv = max(uv, slot_uv);
++		/* RG556 BIN2 test: all lower OPPs must keep the 750 mV LK floor. */
++		if (i == GPU_GPLL_DIV_2_INDEX && rate == 858000000 &&
++		    uv == GPU_INHERITED_MAX_UV)
++			target_uv = GPU_INDEX6_TEST_UV;
+ 		if (target_uv != uv &&
+ 		    regulator_is_supported_voltage(gpu->supply, target_uv, target_uv) <= 0)
+ 			break;
+@@ -340,7 +346,7 @@ static int ums9620_gpu_on(struct generic_pm_domain *pd)
+ 	uv = regulator_get_voltage(gpu->supply);
+ 	if (uv < 0)
+ 		return uv;
+-	if (uv < GPU_MIN_UV || uv > GPU_MAX_UV || uv % GPU_VOLT_STEP_UV)
++	if (uv < GPU_MIN_UV || uv > GPU_INHERITED_MAX_UV || uv % GPU_VOLT_STEP_UV)
+ 		return dev_err_probe(gpu->dev, -ERANGE,
+ 				     "unexpected inherited VDDGPU %d uV\n", uv);
+ 	ret = regulator_enable(gpu->supply);
+@@ -470,6 +476,7 @@ static int ums9620_gpu_on(struct generic_pm_domain *pd)
+ 
+ static int ums9620_gpu_check_voltage(struct ums9620_gfx_domain *gpu, int min_uv)
+ {
++	int max_uv = max(GPU_INHERITED_MAX_UV, gpu->opps[GPU_GPLL_DIV_2_INDEX].uv);
+ 	unsigned int value;
+ 	int ret, uv, slot_uv;
+ 
+@@ -480,8 +487,7 @@ static int ums9620_gpu_check_voltage(struct ums9620_gfx_domain *gpu, int min_uv)
+ 	uv = regulator_get_voltage(gpu->supply);
+ 	if (uv < 0)
+ 		return uv;
+-	if (uv < min_uv || uv > GPU_MAX_UV ||
+-	    slot_uv < min_uv || slot_uv > GPU_MAX_UV)
++	if (uv < min_uv || uv > max_uv || slot_uv < min_uv || slot_uv > max_uv)
+ 		return -ERANGE;
+ 
+ 	return 0;
+@@ -492,6 +498,9 @@ static int ums9620_gpu_set_voltage(struct ums9620_gfx_domain *gpu, int uv)
+ 	unsigned int value;
+ 	int ret, selector = uv / GPU_VOLT_STEP_UV;
+ 
++	if (uv < GPU_MIN_UV || uv > GPU_INDEX6_TEST_UV || uv % GPU_VOLT_STEP_UV)
++		return -ERANGE;
++
+ 	/* W202DS ums_voltage_set(): synchronize TOP slot 0 and the real rail. */
+ 	ret = regmap_update_bits(gpu->top_dvfs, TOP_GPU_VOLT_SLOT0,
+ 				 TOP_GPU_VOLT_MASK, selector);
