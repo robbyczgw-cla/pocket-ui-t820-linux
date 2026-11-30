@@ -3,3 +3,4 @@
 0003-mfd-regulator-import-F50-UMP9620-GPU-supply-support.patch
 0004-pmdomain-sprd-sequence-UMS9620-display-and-GPU-power.patch
 0005-gpio-sprd-enable-the-optional-AP-GPIO-clock.patch
+0006-drm-sprd-add-UMS9620-DPU-r6p0-and-cold-DSI-bring-up.patch

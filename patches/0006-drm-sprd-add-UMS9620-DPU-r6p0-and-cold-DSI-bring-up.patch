@@ -1,0 +1,1292 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 22:08:59 +0100
+Subject: [PATCH 06/81] drm: sprd: add UMS9620 DPU r6p0 and cold DSI bring-up
+
+Sources: https://github.com/weikaizhi4/android_kernel_ums9620/tree/dfab7ff34200/drivers/gpu/drm/sprd (dpu/dpu_r6p0.c, qogirn6pro/global_dphy.c, dphy/pll/megacores_sharkl5.c). Cold-init order: https://github.com/beebono/rg-rotate-linux/blob/94d2d273c20a/docs/DISPLAY-BRINGUP.md.
+
+Origin: derived (weikaizhi4/android_kernel_ums9620 @ dfab7ff34 & beebono/rg-rotate-linux @ 94d2d273)
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+
+diff --git a/drivers/gpu/drm/sprd/Kconfig b/drivers/gpu/drm/sprd/Kconfig
+index e22b780fe..52da8db05 100644
+--- a/drivers/gpu/drm/sprd/Kconfig
++++ b/drivers/gpu/drm/sprd/Kconfig
+@@ -3,6 +3,9 @@ config DRM_SPRD
+ 	depends on ARCH_SPRD || COMPILE_TEST
+ 	depends on DRM && OF
+ 	select DRM_GEM_DMA_HELPER
++	select DRM_CLIENT_SELECTION
++	select MFD_SYSCON
++	select APERTURE_HELPERS
+ 	select DRM_KMS_HELPER
+ 	select DRM_MIPI_DSI
+ 	select VIDEOMODE_HELPERS
+diff --git a/drivers/gpu/drm/sprd/megacores_pll.c b/drivers/gpu/drm/sprd/megacores_pll.c
+index 3091dfdc1..70a621c70 100644
+--- a/drivers/gpu/drm/sprd/megacores_pll.c
++++ b/drivers/gpu/drm/sprd/megacores_pll.c
+@@ -27,20 +27,24 @@
+ #define VCO_BAND_HIGH	1500
+ #define PHY_REF_CLK	26000
+ 
+-static int dphy_calc_pll_param(struct dphy_pll *pll)
++static int dphy_calc_pll_param(struct dphy_pll *pll, bool sharkl5)
+ {
+ 	const u32 khz = 1000;
+ 	const u32 mhz = 1000000;
+ 	const unsigned long long factor = 100;
+ 	unsigned long long tmp;
++	u32 band_low = sharkl5 ? 1250 : VCO_BAND_LOW;
++	u32 band_mid = sharkl5 ? 1800 : VCO_BAND_MID;
++	u32 band_high = sharkl5 ? 2500 : VCO_BAND_HIGH;
+ 	int i;
+ 
++	pll->fvco = 0;
+ 	pll->potential_fvco = pll->freq / khz;
+ 	pll->ref_clk = PHY_REF_CLK / khz;
+ 
+ 	for (i = 0; i < 4; ++i) {
+-		if (pll->potential_fvco >= VCO_BAND_LOW &&
+-		    pll->potential_fvco <= VCO_BAND_HIGH) {
++		if (pll->potential_fvco >= band_low &&
++		    pll->potential_fvco <= band_high) {
+ 			pll->fvco = pll->potential_fvco;
+ 			pll->out_sel = BIT(i);
+ 			break;
+@@ -50,12 +54,12 @@ static int dphy_calc_pll_param(struct dphy_pll *pll)
+ 	if (pll->fvco == 0)
+ 		return -EINVAL;
+ 
+-	if (pll->fvco >= VCO_BAND_LOW && pll->fvco <= VCO_BAND_MID) {
++	if (pll->fvco >= band_low && pll->fvco <= band_mid) {
+ 		/* vco band control */
+ 		pll->vco_band = 0x0;
+ 		/* low pass filter control */
+-		pll->lpf_sel = 1;
+-	} else if (pll->fvco > VCO_BAND_MID && pll->fvco <= VCO_BAND_HIGH) {
++		pll->lpf_sel = !sharkl5;
++	} else if (pll->fvco > band_mid && pll->fvco <= band_high) {
+ 		pll->vco_band = 0x1;
+ 		pll->lpf_sel = 0;
+ 	} else {
+@@ -72,16 +76,16 @@ static int dphy_calc_pll_param(struct dphy_pll *pll)
+ 	pll->refin = 3; /* pre-divider bypass */
+ 	pll->sdm_en = true; /* use fraction N PLL */
+ 	pll->fdk_s = 0x1; /* fraction */
+-	pll->cp_s = 0x0;
++	pll->cp_s = sharkl5 ? 2 : 0;
+ 	pll->det_delay = 0x1;
+ 
+ 	return 0;
+ }
+ 
+-static void dphy_set_pll_reg(struct dphy_pll *pll, struct regmap *regmap)
++static int dphy_set_pll_reg(struct dphy_pll *pll, struct regmap *regmap, bool sharkl5)
+ {
+ 	u8 reg_val[9] = {0};
+-	int i;
++	int i, ret;
+ 
+ 	u8 reg_addr[] = {
+ 		0x03, 0x04, 0x06, 0x08, 0x09,
+@@ -94,14 +98,33 @@ static void dphy_set_pll_reg(struct dphy_pll *pll, struct regmap *regmap)
+ 	reg_val[3] = pll->vco_band | (pll->sdm_en << 1) | (pll->refin << 2);
+ 	reg_val[4] = pll->kint >> 12;
+ 	reg_val[5] = pll->kint >> 4;
+-	reg_val[6] = pll->out_sel | ((pll->kint << 4) & 0xf);
++	reg_val[6] = pll->out_sel | ((pll->kint & 0xf) << 4);
+ 	reg_val[7] = 1 << 4;
+ 	reg_val[8] = pll->det_delay;
+ 
+ 	for (i = 0; i < sizeof(reg_addr); ++i) {
+-		regmap_write(regmap, reg_addr[i], reg_val[i]);
++		if (sharkl5 && reg_addr[i] == 0x06)
++			continue;
++
++		ret = regmap_write(regmap, reg_addr[i], reg_val[i]);
++		if (ret)
++			return ret;
+ 		DRM_DEBUG("%02x: %02x\n", reg_addr[i], reg_val[i]);
+ 	}
++
++	if (sharkl5) {
++		static const struct reg_sequence no_spread_spectrum[] = {
++			{ 0x07, 0 }, { 0x0c, 0 }, { 0x0d, 0 },
++		};
++
++		for (i = 0; i < ARRAY_SIZE(no_spread_spectrum); i++) {
++			ret = regmap_write(regmap, no_spread_spectrum[i].reg, 0);
++			if (ret)
++				return ret;
++		}
++		return regmap_write(regmap, 0x06, pll->nint);
++	}
++	return 0;
+ }
+ 
+ int dphy_pll_config(struct dsi_context *ctx)
+@@ -111,17 +134,15 @@ int dphy_pll_config(struct dsi_context *ctx)
+ 	struct dphy_pll *pll = &ctx->pll;
+ 	int ret;
+ 
+-	pll->freq = dsi->slave->hs_rate;
++	pll->freq = sprd_dsi_hs_khz(dsi);
+ 
+ 	/* FREQ = 26M * (NINT + KINT / 2^20) / out_sel */
+-	ret = dphy_calc_pll_param(pll);
++	ret = dphy_calc_pll_param(pll, dsi->sharkl5);
+ 	if (ret) {
+ 		drm_err(dsi->drm, "failed to calculate dphy pll parameters\n");
+ 		return ret;
+ 	}
+-	dphy_set_pll_reg(pll, regmap);
+-
+-	return 0;
++	return dphy_set_pll_reg(pll, regmap, dsi->sharkl5);
+ }
+ 
+ static void dphy_set_timing_reg(struct regmap *regmap, int type, u8 val[])
+diff --git a/drivers/gpu/drm/sprd/sprd_dpu.c b/drivers/gpu/drm/sprd/sprd_dpu.c
+index a3447622a..c3b057264 100644
+--- a/drivers/gpu/drm/sprd/sprd_dpu.c
++++ b/drivers/gpu/drm/sprd/sprd_dpu.c
+@@ -3,6 +3,7 @@
+  * Copyright (C) 2020 Unisoc Inc.
+  */
+ 
++#include <linux/clk.h>
+ #include <linux/component.h>
+ #include <linux/delay.h>
+ #include <linux/dma-buf.h>
+@@ -10,6 +11,8 @@
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/of_graph.h>
++#include <linux/of_device.h>
++#include <linux/reset.h>
+ #include <linux/platform_device.h>
+ #include <linux/wait.h>
+ #include <linux/workqueue.h>
+@@ -25,36 +28,13 @@
+ #include "sprd_dpu.h"
+ #include "sprd_dsi.h"
+ 
+-/* Global control registers */
+-#define REG_DPU_CTRL	0x04
+-#define REG_DPU_CFG0	0x08
+-#define REG_PANEL_SIZE	0x20
+-#define REG_BLEND_SIZE	0x24
+-#define REG_BG_COLOR	0x2C
+-
+ /* Layer0 control registers */
+ #define REG_LAY_BASE_ADDR0	0x30
+ #define REG_LAY_BASE_ADDR1	0x34
+ #define REG_LAY_BASE_ADDR2	0x38
+ #define REG_LAY_CTRL		0x40
+-#define REG_LAY_SIZE		0x44
+-#define REG_LAY_PITCH		0x48
+-#define REG_LAY_POS		0x4C
+-#define REG_LAY_ALPHA		0x50
+-#define REG_LAY_CROP_START	0x5C
+-
+-/* Interrupt control registers */
+-#define REG_DPU_INT_EN		0x1E0
+-#define REG_DPU_INT_CLR		0x1E4
+-#define REG_DPU_INT_STS		0x1E8
+-
+-/* DPI control registers */
+-#define REG_DPI_CTRL		0x1F0
+-#define REG_DPI_H_TIMING	0x1F4
+-#define REG_DPI_V_TIMING	0x1F8
+ 
+ /* MMU control registers */
+-#define REG_MMU_EN			0x800
+ #define REG_MMU_VPN_RANGE		0x80C
+ #define REG_MMU_PPN1			0x83C
+ #define REG_MMU_RANGE1			0x840
+@@ -64,7 +44,6 @@
+ /* Global control bits */
+ #define BIT_DPU_RUN			BIT(0)
+ #define BIT_DPU_STOP			BIT(1)
+-#define BIT_DPU_REG_UPDATE		BIT(2)
+ #define BIT_DPU_IF_EDPI			BIT(0)
+ 
+ /* Layer control bits */
+@@ -95,14 +74,93 @@
+ #define BIT_DPU_INT_DONE		BIT(0)
+ #define BIT_DPU_INT_TE			BIT(1)
+ #define BIT_DPU_INT_ERR			BIT(2)
+-#define BIT_DPU_INT_UPDATE_DONE		BIT(4)
+-#define BIT_DPU_INT_VSYNC		BIT(5)
+ 
+ /* DPI control bits */
+ #define BIT_DPU_EDPI_TE_EN		BIT(8)
+ #define BIT_DPU_EDPI_FROM_EXTERNAL_PAD	BIT(10)
+ #define BIT_DPU_DPI_HALT_EN		BIT(16)
+ 
++#define R6P0_LAYER_ENABLE	0x2c
++#define R6P0_LAY_DST_SIZE	0x44
++#define R6P0_LAYER_UPDATE	BIT(4)
++
++struct sprd_dpu_layout {
++	bool r6p0;
++	u16 ctrl;
++	u16 cfg0;
++	u16 panel_size;
++	u16 blend_size;
++	u16 bg_color;
++	u16 lay_src_size;
++	u16 lay_pitch;
++	u16 lay_pos;
++	u16 lay_alpha;
++	u16 lay_crop;
++	u16 int_en;
++	u16 int_clr;
++	u16 int_sts;
++	u16 dpi_ctrl;
++	u16 dpi_h_timing;
++	u16 dpi_v_timing;
++	u16 mmu_en;
++	u32 update;
++	u32 update_done;
++	u32 vsync;
++};
++
++static const struct sprd_dpu_layout r2p0_layout = {
++	.ctrl = 0x04,
++	.cfg0 = 0x08,
++	.panel_size = 0x20,
++	.blend_size = 0x24,
++	.bg_color = 0x2C,
++	.lay_src_size = 0x44,
++	.lay_pitch = 0x48,
++	.lay_pos = 0x4C,
++	.lay_alpha = 0x50,
++	.lay_crop = 0x5C,
++	.int_en = 0x1E0,
++	.int_clr = 0x1E4,
++	.int_sts = 0x1E8,
++	.dpi_ctrl = 0x1F0,
++	.dpi_h_timing = 0x1F4,
++	.dpi_v_timing = 0x1F8,
++	.mmu_en = 0x800,
++	.update = BIT(2),
++	.update_done = BIT(4),
++	.vsync = BIT(5),
++};
++
++static const struct sprd_dpu_layout r6p0_layout = {
++	.r6p0 = true,
++	.ctrl = 0x08,
++	.cfg0 = 0x0c,
++	.panel_size = 0x18,
++	.blend_size = 0x1c,
++	.bg_color = 0x24,
++	.lay_src_size = 0x48,
++	.lay_pitch = 0x4c,
++	.lay_pos = 0x50,
++	.lay_alpha = 0x54,
++	.lay_crop = 0x60,
++	.int_en = 0x250,
++	.int_clr = 0x254,
++	.int_sts = 0x258,
++	.dpi_ctrl = 0x260,
++	.dpi_h_timing = 0x264,
++	.dpi_v_timing = 0x268,
++	.mmu_en = 0x1804,
++	.update = BIT(2),
++	.update_done = BIT(16),
++	.vsync = BIT(4),
++};
++
++/* Linear, unscaled primary scanout for the first r6p0 bring-up. */
++static const u32 r6p0_layer_fmts[] = {
++	DRM_FORMAT_XRGB8888,
++	DRM_FORMAT_RGB565,
++};
++
+ static const u32 layer_fmts[] = {
+ 	DRM_FORMAT_XRGB8888,
+ 	DRM_FORMAT_XBGR8888,
+@@ -133,9 +191,9 @@ static int dpu_wait_stop_done(struct sprd_dpu *dpu)
+ 	if (ctx->stopped)
+ 		return 0;
+ 
+-	rc = wait_event_interruptible_timeout(ctx->wait_queue, ctx->evt_stop,
++	rc = wait_event_timeout(ctx->wait_queue, READ_ONCE(ctx->evt_stop),
+ 					      msecs_to_jiffies(500));
+-	ctx->evt_stop = false;
++	WRITE_ONCE(ctx->evt_stop, false);
+ 
+ 	ctx->stopped = true;
+ 
+@@ -152,9 +210,7 @@ static int dpu_wait_update_done(struct sprd_dpu *dpu)
+ 	struct dpu_context *ctx = &dpu->ctx;
+ 	int rc;
+ 
+-	ctx->evt_update = false;
+-
+-	rc = wait_event_interruptible_timeout(ctx->wait_queue, ctx->evt_update,
++	rc = wait_event_timeout(ctx->wait_queue, READ_ONCE(ctx->evt_update),
+ 					      msecs_to_jiffies(500));
+ 
+ 	if (!rc) {
+@@ -329,7 +385,7 @@ static void sprd_dpu_layer(struct sprd_dpu *dpu, struct drm_plane_state *state)
+ 	u32 src_h = state->src_h >> 16;
+ 	u32 dst_x = state->crtc_x;
+ 	u32 dst_y = state->crtc_y;
+-	u32 alpha = state->alpha;
++	u32 alpha = ctx->layout->r6p0 ? state->alpha >> 8 : state->alpha;
+ 	u32 index = state->zpos;
+ 	int i;
+ 
+@@ -356,14 +412,22 @@ static void sprd_dpu_layer(struct sprd_dpu *dpu, struct drm_plane_state *state)
+ 		pitch = fb->pitches[0] / fb->format->cpp[0];
+ 	}
+ 
+-	layer_reg_wr(ctx, REG_LAY_POS, offset, index);
+-	layer_reg_wr(ctx, REG_LAY_SIZE, size, index);
+-	layer_reg_wr(ctx, REG_LAY_CROP_START,
++	layer_reg_wr(ctx, ctx->layout->lay_pos, offset, index);
++	layer_reg_wr(ctx, ctx->layout->lay_src_size, size, index);
++	layer_reg_wr(ctx, ctx->layout->lay_crop,
+ 		     src_y << 16 | src_x, index);
+-	layer_reg_wr(ctx, REG_LAY_ALPHA, alpha, index);
+-	layer_reg_wr(ctx, REG_LAY_PITCH, pitch, index);
++	layer_reg_wr(ctx, ctx->layout->lay_alpha, alpha, index);
++	layer_reg_wr(ctx, ctx->layout->lay_pitch, pitch, index);
+ 
+ 	format = drm_format_to_dpu(fb);
++	if (ctx->layout->r6p0) {
++		writel((state->crtc_h << 16) | state->crtc_w,
++		       ctx->base + R6P0_LAY_DST_SIZE);
++		writel(format | BIT_DPU_LAY_LAYER_ALPHA, ctx->base + REG_LAY_CTRL);
++		writel(BIT(0), ctx->base + R6P0_LAYER_ENABLE);
++		return;
++	}
++
+ 	blend = drm_blend_to_dpu(state);
+ 	rotation = drm_rotation_to_dpu(state);
+ 
+@@ -389,13 +453,14 @@ static void sprd_dpu_flip(struct sprd_dpu *dpu)
+ 	/* update trigger and wait */
+ 	if (ctx->if_type == SPRD_DPU_IF_DPI) {
+ 		if (!ctx->stopped) {
+-			dpu_reg_set(ctx, REG_DPU_CTRL, BIT_DPU_REG_UPDATE);
++			WRITE_ONCE(ctx->evt_update, false);
++			dpu_reg_set(ctx, ctx->layout->ctrl, ctx->layout->update);
+ 			dpu_wait_update_done(dpu);
+ 		}
+ 
+-		dpu_reg_set(ctx, REG_DPU_INT_EN, BIT_DPU_INT_ERR);
++		dpu_reg_set(ctx, ctx->layout->int_en, BIT_DPU_INT_ERR);
+ 	} else if (ctx->if_type == SPRD_DPU_IF_EDPI) {
+-		dpu_reg_set(ctx, REG_DPU_CTRL, BIT_DPU_RUN);
++		dpu_reg_set(ctx, ctx->layout->ctrl, BIT_DPU_RUN);
+ 
+ 		ctx->stopped = false;
+ 	}
+@@ -406,39 +471,45 @@ static void sprd_dpu_init(struct sprd_dpu *dpu)
+ 	struct dpu_context *ctx = &dpu->ctx;
+ 	u32 int_mask = 0;
+ 
+-	writel(0x00, ctx->base + REG_BG_COLOR);
+-	writel(0x00, ctx->base + REG_MMU_EN);
+-	writel(0x00, ctx->base + REG_MMU_PPN1);
+-	writel(0xffff, ctx->base + REG_MMU_RANGE1);
+-	writel(0x00, ctx->base + REG_MMU_PPN2);
+-	writel(0xffff, ctx->base + REG_MMU_RANGE2);
+-	writel(0x1ffff, ctx->base + REG_MMU_VPN_RANGE);
++	writel(0x00, ctx->base + ctx->layout->bg_color);
++	writel(0x00, ctx->base + ctx->layout->mmu_en);
++	if (ctx->layout->r6p0) {
++		writel(0, ctx->base + R6P0_LAYER_ENABLE);
++	} else {
++		writel(0x00, ctx->base + REG_MMU_PPN1);
++		writel(0xffff, ctx->base + REG_MMU_RANGE1);
++		writel(0x00, ctx->base + REG_MMU_PPN2);
++		writel(0xffff, ctx->base + REG_MMU_RANGE2);
++		writel(0x1ffff, ctx->base + REG_MMU_VPN_RANGE);
++	}
+ 
+ 	if (ctx->if_type == SPRD_DPU_IF_DPI) {
+ 		/* use dpi as interface */
+-		dpu_reg_clr(ctx, REG_DPU_CFG0, BIT_DPU_IF_EDPI);
++		dpu_reg_clr(ctx, ctx->layout->cfg0, BIT_DPU_IF_EDPI);
+ 		/* disable Halt function for SPRD DSI */
+-		dpu_reg_clr(ctx, REG_DPI_CTRL, BIT_DPU_DPI_HALT_EN);
+-		/* select te from external pad */
+-		dpu_reg_set(ctx, REG_DPI_CTRL, BIT_DPU_EDPI_FROM_EXTERNAL_PAD);
++		dpu_reg_clr(ctx, ctx->layout->dpi_ctrl, BIT_DPU_DPI_HALT_EN);
++		/* The r6p0 video path free-runs with the DPI control at zero. */
++		if (!ctx->layout->r6p0)
++			dpu_reg_set(ctx, ctx->layout->dpi_ctrl, BIT_DPU_EDPI_FROM_EXTERNAL_PAD);
+ 
+ 		/* enable dpu update done INT */
+-		int_mask |= BIT_DPU_INT_UPDATE_DONE;
++		int_mask |= ctx->layout->update_done;
+ 		/* enable dpu done INT */
+ 		int_mask |= BIT_DPU_INT_DONE;
+ 		/* enable dpu dpi vsync */
+-		int_mask |= BIT_DPU_INT_VSYNC;
++		if (!ctx->layout->r6p0)
++			int_mask |= ctx->layout->vsync;
+ 		/* enable dpu TE INT */
+ 		int_mask |= BIT_DPU_INT_TE;
+ 		/* enable underflow err INT */
+ 		int_mask |= BIT_DPU_INT_ERR;
+ 	} else if (ctx->if_type == SPRD_DPU_IF_EDPI) {
+ 		/* use edpi as interface */
+-		dpu_reg_set(ctx, REG_DPU_CFG0, BIT_DPU_IF_EDPI);
++		dpu_reg_set(ctx, ctx->layout->cfg0, BIT_DPU_IF_EDPI);
+ 		/* use external te */
+-		dpu_reg_set(ctx, REG_DPI_CTRL, BIT_DPU_EDPI_FROM_EXTERNAL_PAD);
++		dpu_reg_set(ctx, ctx->layout->dpi_ctrl, BIT_DPU_EDPI_FROM_EXTERNAL_PAD);
+ 		/* enable te */
+-		dpu_reg_set(ctx, REG_DPI_CTRL, BIT_DPU_EDPI_TE_EN);
++		dpu_reg_set(ctx, ctx->layout->dpi_ctrl, BIT_DPU_EDPI_TE_EN);
+ 
+ 		/* enable stop done INT */
+ 		int_mask |= BIT_DPU_INT_DONE;
+@@ -446,15 +517,15 @@ static void sprd_dpu_init(struct sprd_dpu *dpu)
+ 		int_mask |= BIT_DPU_INT_TE;
+ 	}
+ 
+-	writel(int_mask, ctx->base + REG_DPU_INT_EN);
++	writel(int_mask, ctx->base + ctx->layout->int_en);
+ }
+ 
+ static void sprd_dpu_fini(struct sprd_dpu *dpu)
+ {
+ 	struct dpu_context *ctx = &dpu->ctx;
+ 
+-	writel(0x00, ctx->base + REG_DPU_INT_EN);
+-	writel(0xff, ctx->base + REG_DPU_INT_CLR);
++	writel(0x00, ctx->base + ctx->layout->int_en);
++	writel(U32_MAX, ctx->base + ctx->layout->int_clr);
+ }
+ 
+ static void sprd_dpi_init(struct sprd_dpu *dpu)
+@@ -464,20 +535,20 @@ static void sprd_dpi_init(struct sprd_dpu *dpu)
+ 	u32 size;
+ 
+ 	size = (ctx->vm.vactive << 16) | ctx->vm.hactive;
+-	writel(size, ctx->base + REG_PANEL_SIZE);
+-	writel(size, ctx->base + REG_BLEND_SIZE);
++	writel(size, ctx->base + ctx->layout->panel_size);
++	writel(size, ctx->base + ctx->layout->blend_size);
+ 
+ 	if (ctx->if_type == SPRD_DPU_IF_DPI) {
+ 		/* set dpi timing */
+ 		reg_val = ctx->vm.hsync_len << 0 |
+ 			  ctx->vm.hback_porch << 8 |
+ 			  ctx->vm.hfront_porch << 20;
+-		writel(reg_val, ctx->base + REG_DPI_H_TIMING);
++		writel(reg_val, ctx->base + ctx->layout->dpi_h_timing);
+ 
+ 		reg_val = ctx->vm.vsync_len << 0 |
+ 			  ctx->vm.vback_porch << 8 |
+ 			  ctx->vm.vfront_porch << 20;
+-		writel(reg_val, ctx->base + REG_DPI_V_TIMING);
++		writel(reg_val, ctx->base + ctx->layout->dpi_v_timing);
+ 	}
+ }
+ 
+@@ -485,7 +556,9 @@ void sprd_dpu_run(struct sprd_dpu *dpu)
+ {
+ 	struct dpu_context *ctx = &dpu->ctx;
+ 
+-	dpu_reg_set(ctx, REG_DPU_CTRL, BIT_DPU_RUN);
++	dpu_reg_set(ctx, ctx->layout->ctrl, BIT_DPU_RUN);
++	if (ctx->layout->r6p0)
++		dpu_reg_set(ctx, ctx->layout->ctrl, R6P0_LAYER_UPDATE);
+ 
+ 	ctx->stopped = false;
+ }
+@@ -494,8 +567,8 @@ void sprd_dpu_stop(struct sprd_dpu *dpu)
+ {
+ 	struct dpu_context *ctx = &dpu->ctx;
+ 
+-	if (ctx->if_type == SPRD_DPU_IF_DPI)
+-		dpu_reg_set(ctx, REG_DPU_CTRL, BIT_DPU_STOP);
++	if (!ctx->stopped && ctx->if_type == SPRD_DPU_IF_DPI)
++		dpu_reg_set(ctx, ctx->layout->ctrl, BIT_DPU_STOP);
+ 
+ 	dpu_wait_stop_done(dpu);
+ }
+@@ -506,6 +579,7 @@ static int sprd_plane_atomic_check(struct drm_plane *plane,
+ 	struct drm_plane_state *plane_state = drm_atomic_get_new_plane_state(state,
+ 									     plane);
+ 	struct drm_crtc_state *crtc_state;
++	struct sprd_dpu *dpu;
+ 	u32 fmt;
+ 
+ 	if (!plane_state->fb || !plane_state->crtc)
+@@ -519,10 +593,21 @@ static int sprd_plane_atomic_check(struct drm_plane *plane,
+ 	if (IS_ERR(crtc_state))
+ 		return PTR_ERR(crtc_state);
+ 
++	dpu = to_sprd_crtc(plane_state->crtc);
++	if (dpu->ctx.layout->r6p0) {
++		struct drm_framebuffer *fb = plane_state->fb;
++		struct drm_gem_dma_object *obj = drm_fb_dma_get_gem_obj(fb, 0);
++
++		if (!IS_ALIGNED(obj->dma_addr + fb->offsets[0], 16) ||
++		    fb->pitches[0] % fb->format->cpp[0] ||
++		    fb->pitches[0] / fb->format->cpp[0] > GENMASK(14, 0))
++			return -EINVAL;
++	}
++
+ 	return drm_atomic_helper_check_plane_state(plane_state, crtc_state,
+ 						  DRM_PLANE_NO_SCALING,
+ 						  DRM_PLANE_NO_SCALING,
+-						  true, true);
++						  !dpu->ctx.layout->r6p0, true);
+ }
+ 
+ static void sprd_plane_atomic_update(struct drm_plane *drm_plane,
+@@ -543,7 +628,10 @@ static void sprd_plane_atomic_disable(struct drm_plane *drm_plane,
+ 									   drm_plane);
+ 	struct sprd_dpu *dpu = to_sprd_crtc(old_state->crtc);
+ 
+-	layer_reg_wr(&dpu->ctx, REG_LAY_CTRL, 0x00, old_state->zpos);
++	if (dpu->ctx.layout->r6p0)
++		writel(0, dpu->ctx.base + R6P0_LAYER_ENABLE);
++	else
++		layer_reg_wr(&dpu->ctx, REG_LAY_CTRL, 0x00, old_state->zpos);
+ }
+ 
+ static void sprd_plane_create_properties(struct sprd_plane *plane, int index)
+@@ -583,19 +671,21 @@ static const struct drm_plane_funcs sprd_plane_funcs = {
+ 	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
+ };
+ 
+-static struct sprd_plane *sprd_planes_init(struct drm_device *drm)
++static struct sprd_plane *sprd_planes_init(struct drm_device *drm, bool r6p0)
+ {
+-	struct sprd_plane *plane, *primary;
++	struct sprd_plane *plane, *primary = NULL;
++	const u32 *formats = r6p0 ? r6p0_layer_fmts : layer_fmts;
++	unsigned int format_count = r6p0 ? ARRAY_SIZE(r6p0_layer_fmts) : ARRAY_SIZE(layer_fmts);
+ 	enum drm_plane_type plane_type;
+ 	int i;
+ 
+-	for (i = 0; i < 6; i++) {
++	for (i = 0; i < (r6p0 ? 1 : 6); i++) {
+ 		plane_type = (i == 0) ? DRM_PLANE_TYPE_PRIMARY :
+ 					DRM_PLANE_TYPE_OVERLAY;
+ 
+ 		plane = drmm_universal_plane_alloc(drm, struct sprd_plane, base,
+ 						   1, &sprd_plane_funcs,
+-						   layer_fmts, ARRAY_SIZE(layer_fmts),
++						   formats, format_count,
+ 						   NULL, plane_type, NULL);
+ 		if (IS_ERR(plane)) {
+ 			drm_err(drm, "failed to init drm plane: %d\n", i);
+@@ -604,7 +694,8 @@ static struct sprd_plane *sprd_planes_init(struct drm_device *drm)
+ 
+ 		drm_plane_helper_add(&plane->base, &sprd_plane_helper_funcs);
+ 
+-		sprd_plane_create_properties(plane, i);
++		if (!r6p0)
++			sprd_plane_create_properties(plane, i);
+ 
+ 		if (i == 0)
+ 			primary = plane;
+@@ -670,11 +761,25 @@ static void sprd_crtc_atomic_flush(struct drm_crtc *crtc,
+ 	struct sprd_dpu *dpu = to_sprd_crtc(crtc);
+ 	struct drm_device *drm = dpu->base.dev;
+ 
+-	sprd_dpu_flip(dpu);
++	if (dpu->ctx.layout->r6p0 && dpu->ctx.stopped) {
++		struct drm_encoder *encoder;
++
++		drm_for_each_encoder_mask(encoder, drm, crtc->state->encoder_mask) {
++			struct sprd_dsi *dsi = encoder_to_dsi(encoder);
++
++			if (dsi->ctx.enabled)
++				sprd_dpu_run(dpu);
++		}
++	} else {
++		sprd_dpu_flip(dpu);
++	}
+ 
+ 	spin_lock_irq(&drm->event_lock);
+ 	if (crtc->state->event) {
+-		drm_crtc_send_vblank_event(crtc, crtc->state->event);
++		if (dpu->ctx.layout->r6p0 && !dpu->ctx.stopped && !drm_crtc_vblank_get(crtc))
++			drm_crtc_arm_vblank_event(crtc, crtc->state->event);
++		else
++			drm_crtc_send_vblank_event(crtc, crtc->state->event);
+ 		crtc->state->event = NULL;
+ 	}
+ 	spin_unlock_irq(&drm->event_lock);
+@@ -684,7 +789,9 @@ static int sprd_crtc_enable_vblank(struct drm_crtc *crtc)
+ {
+ 	struct sprd_dpu *dpu = to_sprd_crtc(crtc);
+ 
+-	dpu_reg_set(&dpu->ctx, REG_DPU_INT_EN, BIT_DPU_INT_VSYNC);
++	struct dpu_context *ctx = &dpu->ctx;
++
++	dpu_reg_set(ctx, ctx->layout->int_en, ctx->layout->vsync);
+ 
+ 	return 0;
+ }
+@@ -693,7 +800,9 @@ static void sprd_crtc_disable_vblank(struct drm_crtc *crtc)
+ {
+ 	struct sprd_dpu *dpu = to_sprd_crtc(crtc);
+ 
+-	dpu_reg_clr(&dpu->ctx, REG_DPU_INT_EN, BIT_DPU_INT_VSYNC);
++	struct dpu_context *ctx = &dpu->ctx;
++
++	dpu_reg_clr(ctx, ctx->layout->int_en, ctx->layout->vsync);
+ }
+ 
+ static const struct drm_crtc_helper_funcs sprd_crtc_helper_funcs = {
+@@ -750,7 +859,10 @@ static irqreturn_t sprd_dpu_isr(int irq, void *data)
+ 	struct dpu_context *ctx = &dpu->ctx;
+ 	u32 reg_val, int_mask = 0;
+ 
+-	reg_val = readl(ctx->base + REG_DPU_INT_STS);
++	reg_val = readl(ctx->base + ctx->layout->int_sts);
++	if (!reg_val)
++		return IRQ_NONE;
++	writel(reg_val, ctx->base + ctx->layout->int_clr);
+ 
+ 	/* disable err interrupt */
+ 	if (reg_val & BIT_DPU_INT_ERR) {
+@@ -759,22 +871,21 @@ static irqreturn_t sprd_dpu_isr(int irq, void *data)
+ 	}
+ 
+ 	/* dpu update done isr */
+-	if (reg_val & BIT_DPU_INT_UPDATE_DONE) {
+-		ctx->evt_update = true;
+-		wake_up_interruptible_all(&ctx->wait_queue);
++	if (reg_val & ctx->layout->update_done) {
++		WRITE_ONCE(ctx->evt_update, true);
++		wake_up_all(&ctx->wait_queue);
+ 	}
+ 
+ 	/* dpu stop done isr */
+ 	if (reg_val & BIT_DPU_INT_DONE) {
+-		ctx->evt_stop = true;
+-		wake_up_interruptible_all(&ctx->wait_queue);
++		WRITE_ONCE(ctx->evt_stop, true);
++		wake_up_all(&ctx->wait_queue);
+ 	}
+ 
+-	if (reg_val & BIT_DPU_INT_VSYNC)
++	if (reg_val & ctx->layout->vsync)
+ 		drm_crtc_handle_vblank(&dpu->base);
+ 
+-	writel(reg_val, ctx->base + REG_DPU_INT_CLR);
+-	dpu_reg_clr(ctx, REG_DPU_INT_EN, int_mask);
++	dpu_reg_clr(ctx, ctx->layout->int_en, int_mask);
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -796,9 +907,29 @@ static int sprd_dpu_context_init(struct sprd_dpu *dpu,
+ 	if (ctx->irq < 0)
+ 		return ctx->irq;
+ 
++	if (ctx->layout->r6p0) {
++		struct clk_bulk_data *clocks;
++		struct reset_control *reset;
++
++		ret = devm_clk_bulk_get_all_enabled(dev, &clocks);
++		if (ret < 0)
++			return dev_err_probe(dev, ret, "DPU clocks\n");
++
++		reset = devm_reset_control_array_get_exclusive(dev);
++		if (IS_ERR(reset))
++			return dev_err_probe(dev, PTR_ERR(reset), "DPU resets\n");
++
++		ret = reset_control_reset(reset);
++		if (ret)
++			return dev_err_probe(dev, ret, "DPU reset failed\n");
++		ctx->stopped = true;
++	}
++
++	init_waitqueue_head(&ctx->wait_queue);
++
+ 	/* disable and clear interrupts before register dpu IRQ. */
+-	writel(0x00, ctx->base + REG_DPU_INT_EN);
+-	writel(0xff, ctx->base + REG_DPU_INT_CLR);
++	writel(0x00, ctx->base + ctx->layout->int_en);
++	writel(U32_MAX, ctx->base + ctx->layout->int_clr);
+ 
+ 	ret = devm_request_irq(dev, ctx->irq, sprd_dpu_isr,
+ 			       IRQF_TRIGGER_NONE, "DPU", dpu);
+@@ -807,19 +938,18 @@ static int sprd_dpu_context_init(struct sprd_dpu *dpu,
+ 		return ret;
+ 	}
+ 
+-	init_waitqueue_head(&ctx->wait_queue);
+-
+ 	return 0;
+ }
+ 
+ static int sprd_dpu_bind(struct device *dev, struct device *master, void *data)
+ {
+ 	struct drm_device *drm = data;
++	const struct sprd_dpu_layout *layout = of_device_get_match_data(dev);
+ 	struct sprd_dpu *dpu;
+ 	struct sprd_plane *plane;
+ 	int ret;
+ 
+-	plane = sprd_planes_init(drm);
++	plane = sprd_planes_init(drm, layout->r6p0);
+ 	if (IS_ERR(plane))
+ 		return PTR_ERR(plane);
+ 
+@@ -828,6 +958,7 @@ static int sprd_dpu_bind(struct device *dev, struct device *master, void *data)
+ 		return PTR_ERR(dpu);
+ 
+ 	dpu->drm = drm;
++	dpu->ctx.layout = layout;
+ 	dev_set_drvdata(dev, dpu);
+ 
+ 	ret = sprd_dpu_context_init(dpu, dev);
+@@ -842,7 +973,8 @@ static const struct component_ops dpu_component_ops = {
+ };
+ 
+ static const struct of_device_id dpu_match_table[] = {
+-	{ .compatible = "sprd,sharkl3-dpu" },
++	{ .compatible = "sprd,sharkl3-dpu", .data = &r2p0_layout },
++	{ .compatible = "sprd,ums9620-dpu", .data = &r6p0_layout },
+ 	{ /* sentinel */ },
+ };
+ MODULE_DEVICE_TABLE(of, dpu_match_table);
+diff --git a/drivers/gpu/drm/sprd/sprd_dpu.h b/drivers/gpu/drm/sprd/sprd_dpu.h
+index 157a78f24..cb53040e8 100644
+--- a/drivers/gpu/drm/sprd/sprd_dpu.h
++++ b/drivers/gpu/drm/sprd/sprd_dpu.h
+@@ -29,9 +29,12 @@ enum {
+ 	SPRD_DPU_IF_LIMIT
+ };
+ 
++struct sprd_dpu_layout;
++
+ /**
+  * Sprd DPU context structure
+  *
++ * @layout: Register layout and control bits for this DPU generation
+  * @base: DPU controller base address
+  * @irq: IRQ number to install the handler for
+  * @if_type: The type of DPI interface, default is DPI mode.
+@@ -43,6 +46,7 @@ enum {
+  * @evt_stop: wait queue condition for DPU stop register
+  */
+ struct dpu_context {
++	const struct sprd_dpu_layout *layout;
+ 	void __iomem *base;
+ 	int irq;
+ 	u8 if_type;
+diff --git a/drivers/gpu/drm/sprd/sprd_drm.c b/drivers/gpu/drm/sprd/sprd_drm.c
+index ceacdcb7c..940cf65e2 100644
+--- a/drivers/gpu/drm/sprd/sprd_drm.c
++++ b/drivers/gpu/drm/sprd/sprd_drm.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include <linux/component.h>
++#include <linux/aperture.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/module.h>
+@@ -11,8 +12,10 @@
+ #include <linux/of_graph.h>
+ #include <linux/platform_device.h>
+ 
++#include <drm/clients/drm_client_setup.h>
+ #include <drm/drm_atomic_helper.h>
+ #include <drm/drm_drv.h>
++#include <drm/drm_fourcc.h>
+ #include <drm/drm_gem_dma_helper.h>
+ #include <drm/drm_gem_framebuffer_helper.h>
+ #include <drm/drm_of.h>
+@@ -82,6 +85,16 @@ static int sprd_drm_bind(struct device *dev)
+ 
+ 	sprd_drm_mode_config_init(drm);
+ 
++	if (of_device_is_compatible(dev->of_node, "sprd,ums9620-display-subsystem")) {
++		ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++		if (ret)
++			return ret;
++
++		ret = aperture_remove_all_conflicting_devices(DRIVER_NAME);
++		if (ret)
++			return ret;
++	}
++
+ 	/* bind and init sub drivers */
+ 	ret = component_bind_all(drm->dev, drm);
+ 	if (ret) {
+@@ -106,6 +119,9 @@ static int sprd_drm_bind(struct device *dev)
+ 	if (ret < 0)
+ 		goto err_kms_helper_poll_fini;
+ 
++	if (of_device_is_compatible(dev->of_node, "sprd,ums9620-display-subsystem"))
++		drm_client_setup_with_fourcc(drm, DRM_FORMAT_XRGB8888);
++
+ 	return 0;
+ 
+ err_kms_helper_poll_fini:
+@@ -155,6 +171,7 @@ static void sprd_drm_shutdown(struct platform_device *pdev)
+ 
+ static const struct of_device_id drm_match_table[] = {
+ 	{ .compatible = "sprd,display-subsystem", },
++	{ .compatible = "sprd,ums9620-display-subsystem" },
+ 	{ /* sentinel */ },
+ };
+ MODULE_DEVICE_TABLE(of, drm_match_table);
+diff --git a/drivers/gpu/drm/sprd/sprd_dsi.c b/drivers/gpu/drm/sprd/sprd_dsi.c
+index 23b0e1dc5..782d88124 100644
+--- a/drivers/gpu/drm/sprd/sprd_dsi.c
++++ b/drivers/gpu/drm/sprd/sprd_dsi.c
+@@ -3,13 +3,17 @@
+  * Copyright (C) 2020 Unisoc Inc.
+  */
+ 
++#include <linux/clk.h>
+ #include <linux/component.h>
++#include <linux/mfd/syscon.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/reset.h>
+ #include <video/mipi_display.h>
+ 
+ #include <drm/drm_atomic_helper.h>
++#include <drm/drm_atomic_state_helper.h>
+ #include <drm/drm_bridge.h>
+ #include <drm/drm_of.h>
+ #include <drm/drm_probe_helper.h>
+@@ -66,6 +70,7 @@
+ 
+ #define CMD_MODE_CFG 0x68
+ #define TEAR_FX_EN BIT(0)
++#define CMD_LP_TX_MASK (GENMASK(14, 8) | GENMASK(19, 16) | BIT(24))
+ 
+ #define GEN_HDR 0x6C
+ #define GEN_DT GENMASK(5, 0)
+@@ -389,7 +394,7 @@ static u32 fmt_to_coding(u32 fmt)
+ static void sprd_dsi_init(struct dsi_context *ctx)
+ {
+ 	struct sprd_dsi *dsi = container_of(ctx, struct sprd_dsi, ctx);
+-	u32 byte_clk = dsi->slave->hs_rate / 8;
++	u32 byte_clk = sprd_dsi_hs_khz(dsi) / 8;
+ 	u16 data_hs2lp, data_lp2hs, clk_hs2lp, clk_lp2hs;
+ 	u16 max_rd_time;
+ 	int div;
+@@ -406,7 +411,8 @@ static void sprd_dsi_init(struct dsi_context *ctx)
+ 	dsi_reg_up(ctx, VIRTUAL_CHANNEL_ID, VIDEO_PKT_VCID, 0);
+ 	dsi_reg_up(ctx, VIRTUAL_CHANNEL_ID, GEN_RX_VCID, 0);
+ 
+-	div = DIV_ROUND_UP(byte_clk, dsi->slave->lp_rate);
++	div = DIV_ROUND_UP(byte_clk, dsi->sharkl5 ? dsi->slave->lp_rate / 1000 :
++			   dsi->slave->lp_rate);
+ 	writel(div, ctx->base + TX_ESC_CLK_CONFIG);
+ 
+ 	max_rd_time = ns_to_cycle(ctx->max_rd_time, byte_clk);
+@@ -448,7 +454,7 @@ static int sprd_dsi_dpi_video(struct dsi_context *ctx)
+ {
+ 	struct sprd_dsi *dsi = container_of(ctx, struct sprd_dsi, ctx);
+ 	struct videomode *vm = &ctx->vm;
+-	u32 byte_clk = dsi->slave->hs_rate / 8;
++	u32 byte_clk = sprd_dsi_hs_khz(dsi) / 8;
+ 	u16 bpp_x100;
+ 	u16 video_size;
+ 	u32 ratio_x1000;
+@@ -634,11 +640,11 @@ static int sprd_dsi_wr_pkt(struct dsi_context *ctx, u8 vc, u8 type,
+ 		return ret;
+ 	}
+ 
+-	if (len > 2) {
++	if (mipi_dsi_packet_format_is_long(type)) {
+ 		for (i = 0, j = 0; i < len; i += j) {
+ 			payload = 0;
+ 			for (j = 0; (j < 4) && ((j + i) < (len)); j++)
+-				payload |= param[i + j] << (j * 8);
++				payload |= (u32)param[i + j] << (j * 8);
+ 
+ 			writel(payload, ctx->base + GEN_PLD_DATA);
+ 		}
+@@ -659,7 +665,7 @@ static int sprd_dsi_wr_pkt(struct dsi_context *ctx, u8 vc, u8 type,
+ 	writel(type | (vc << 6) | (wc_lsbyte << 8) | (wc_msbyte << 16),
+ 	       ctx->base + GEN_HDR);
+ 
+-	return 0;
++	return dsi_wait_tx_cmd_fifo_empty(ctx);
+ }
+ 
+ /*
+@@ -753,7 +759,9 @@ static int sprd_dphy_init(struct dsi_context *ctx)
+ 	dsi_reg_up(ctx, PHY_TST_CTRL0, PHY_TESTCLR, PHY_TESTCLR);
+ 	dsi_reg_up(ctx, PHY_TST_CTRL0, PHY_TESTCLR, 0);
+ 
+-	dphy_pll_config(ctx);
++	ret = dphy_pll_config(ctx);
++	if (ret)
++		return ret;
+ 	dphy_timing_config(ctx);
+ 
+ 	dsi_reg_up(ctx, PHY_INTERFACE_CTRL, RF_PHY_SHUTDOWN, RF_PHY_SHUTDOWN);
+@@ -842,6 +850,144 @@ static void sprd_dsi_encoder_disable(struct drm_encoder *encoder)
+ 	ctx->enabled = false;
+ }
+ 
++/* DSI r1p0 bridge ordering follows the cold init on RG Rotate. */
++static int sprd_dsi_phy_power(struct sprd_dsi *dsi, bool on)
++{
++	int ret;
++
++	if (!on) {
++		regmap_clear_bits(dsi->phy_enable, dsi->phy_enable_reg, dsi->phy_enable_mask);
++		return regmap_set_bits(dsi->phy_power, dsi->phy_power_reg, dsi->phy_power_mask);
++	}
++
++	ret = regmap_clear_bits(dsi->phy_power, dsi->phy_power_reg, dsi->phy_power_mask);
++	if (ret)
++		return ret;
++	udelay(100);
++
++	return regmap_set_bits(dsi->phy_enable, dsi->phy_enable_reg, dsi->phy_enable_mask);
++}
++
++static void sprd_dsi_bridge_pre_enable(struct drm_bridge *bridge,
++				      struct drm_atomic_state *state)
++{
++	struct sprd_dsi *dsi = container_of(bridge, struct sprd_dsi, bridge);
++	struct dsi_context *ctx = &dsi->ctx;
++	u32 clock;
++	int ret;
++
++	ret = reset_control_reset(dsi->reset);
++	if (ret)
++		goto fail;
++
++	ret = sprd_dsi_phy_power(dsi, true);
++	if (ret)
++		goto power_off;
++
++	sprd_dsi_init(ctx);
++	ret = sprd_dsi_dpi_video(ctx);
++	if (ret)
++		goto fini;
++	ret = sprd_dphy_init(ctx);
++	if (ret)
++		goto fini;
++
++	clock = dsi->slave->mode_flags & MIPI_DSI_CLOCK_NON_CONTINUOUS ?
++		AUTO_CLKLANE_CTRL_EN : PHY_CLKLANE_TX_REQ_HS;
++	dsi_reg_up(ctx, PHY_CLK_LANE_LP_CTRL,
++		   AUTO_CLKLANE_CTRL_EN | PHY_CLKLANE_TX_REQ_HS, clock);
++	dsi_reg_up(ctx, CMD_MODE_CFG, CMD_LP_TX_MASK, CMD_LP_TX_MASK);
++	sprd_dsi_set_work_mode(ctx, DSI_MODE_CMD);
++	mutex_lock(&dsi->transfer_lock);
++	dsi->command_ready = true;
++	mutex_unlock(&dsi->transfer_lock);
++	drm_info(dsi->drm, "DSI r1p0 ready, sharkl5 PLL locked at %lu Hz/lane\n",
++		 dsi->slave->hs_rate);
++	return;
++
++fini:
++	sprd_dphy_fini(ctx);
++	sprd_dsi_fini(ctx);
++power_off:
++	sprd_dsi_phy_power(dsi, false);
++fail:
++	drm_err(dsi->drm, "DSI cold start failed: %d\n", ret);
++}
++
++static void sprd_dsi_bridge_enable(struct drm_bridge *bridge,
++				  struct drm_atomic_state *state)
++{
++	struct sprd_dsi *dsi = container_of(bridge, struct sprd_dsi, bridge);
++
++	mutex_lock(&dsi->transfer_lock);
++	if (dsi->command_ready) {
++		sprd_dsi_set_work_mode(&dsi->ctx, DSI_MODE_VIDEO);
++		dsi->ctx.enabled = true;
++	}
++	mutex_unlock(&dsi->transfer_lock);
++}
++
++static void sprd_dsi_bridge_disable(struct drm_bridge *bridge,
++				   struct drm_atomic_state *state)
++{
++	struct sprd_dsi *dsi = container_of(bridge, struct sprd_dsi, bridge);
++	struct drm_connector *connector;
++	struct drm_connector_state *conn_state;
++
++	if (!dsi->ctx.enabled)
++		return;
++
++	connector = drm_atomic_get_old_connector_for_encoder(state, &dsi->encoder);
++	if (connector) {
++		conn_state = drm_atomic_get_old_connector_state(state, connector);
++		if (conn_state && conn_state->crtc)
++			sprd_dpu_stop(to_sprd_crtc(conn_state->crtc));
++	}
++
++	mutex_lock(&dsi->transfer_lock);
++	sprd_dsi_set_work_mode(&dsi->ctx, DSI_MODE_CMD);
++	dsi->ctx.enabled = false;
++	mutex_unlock(&dsi->transfer_lock);
++}
++
++static void sprd_dsi_bridge_post_disable(struct drm_bridge *bridge,
++					struct drm_atomic_state *state)
++{
++	struct sprd_dsi *dsi = container_of(bridge, struct sprd_dsi, bridge);
++
++	mutex_lock(&dsi->transfer_lock);
++	if (dsi->command_ready) {
++		dsi->command_ready = false;
++		sprd_dphy_fini(&dsi->ctx);
++		sprd_dsi_fini(&dsi->ctx);
++		sprd_dsi_phy_power(dsi, false);
++	}
++	mutex_unlock(&dsi->transfer_lock);
++}
++
++static int sprd_dsi_bridge_attach(struct drm_bridge *bridge, struct drm_encoder *encoder,
++				  enum drm_bridge_attach_flags flags)
++{
++	struct sprd_dsi *dsi = container_of(bridge, struct sprd_dsi, bridge);
++
++	return drm_bridge_attach(encoder, dsi->panel_bridge, bridge, flags);
++}
++
++static const struct drm_bridge_funcs sprd_dsi_bridge_funcs = {
++	.attach = sprd_dsi_bridge_attach,
++	.atomic_pre_enable = sprd_dsi_bridge_pre_enable,
++	.atomic_enable = sprd_dsi_bridge_enable,
++	.atomic_disable = sprd_dsi_bridge_disable,
++	.atomic_post_disable = sprd_dsi_bridge_post_disable,
++	.atomic_reset = drm_atomic_helper_bridge_reset,
++	.atomic_duplicate_state = drm_atomic_helper_bridge_duplicate_state,
++	.atomic_destroy_state = drm_atomic_helper_bridge_destroy_state,
++};
++
++static const struct drm_encoder_helper_funcs ums9620_encoder_helper_funcs = {
++	.mode_set = sprd_dsi_encoder_mode_set,
++};
++
+ static const struct drm_encoder_helper_funcs sprd_encoder_helper_funcs = {
+ 	.mode_set	= sprd_dsi_encoder_mode_set,
+ 	.enable		= sprd_dsi_encoder_enable,
+@@ -875,7 +1021,8 @@ static int sprd_dsi_encoder_init(struct sprd_dsi *dsi,
+ 		return ret;
+ 	}
+ 
+-	drm_encoder_helper_add(encoder, &sprd_encoder_helper_funcs);
++	drm_encoder_helper_add(encoder, dsi->sharkl5 ? &ums9620_encoder_helper_funcs :
++						      &sprd_encoder_helper_funcs);
+ 
+ 	return 0;
+ }
+@@ -889,7 +1036,8 @@ static int sprd_dsi_bridge_init(struct sprd_dsi *dsi,
+ 	if (IS_ERR(dsi->panel_bridge))
+ 		return PTR_ERR(dsi->panel_bridge);
+ 
+-	ret = drm_bridge_attach(&dsi->encoder, dsi->panel_bridge, NULL, 0);
++	ret = drm_bridge_attach(&dsi->encoder, dsi->sharkl5 ? &dsi->bridge :
++				dsi->panel_bridge, NULL, 0);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -921,7 +1069,7 @@ static int sprd_dsi_context_init(struct sprd_dsi *dsi,
+ 	ctx->max_rd_time = 6000;
+ 	ctx->int0_mask = 0xffffffff;
+ 	ctx->int1_mask = 0xffffffff;
+-	ctx->enabled = true;
++	ctx->enabled = !dsi->sharkl5;
+ 
+ 	return 0;
+ }
+@@ -938,15 +1086,12 @@ static int sprd_dsi_bind(struct device *dev, struct device *master, void *data)
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = sprd_dsi_bridge_init(dsi, dev);
+-	if (ret)
+-		return ret;
+-
+ 	ret = sprd_dsi_context_init(dsi, dev);
++	if (!ret)
++		ret = sprd_dsi_bridge_init(dsi, dev);
+ 	if (ret)
+-		return ret;
+-
+-	return 0;
++		drm_encoder_cleanup(&dsi->encoder);
++	return ret;
+ }
+ 
+ static void sprd_dsi_unbind(struct device *dev,
+@@ -954,8 +1099,6 @@ static void sprd_dsi_unbind(struct device *dev,
+ {
+ 	struct sprd_dsi *dsi = dev_get_drvdata(dev);
+ 
+-	drm_of_panel_bridge_remove(dev->of_node, 1, 0);
+-
+ 	drm_encoder_cleanup(&dsi->encoder);
+ }
+ 
+@@ -970,6 +1113,12 @@ static int sprd_dsi_host_attach(struct mipi_dsi_host *host,
+ 	struct sprd_dsi *dsi = host_to_dsi(host);
+ 	struct dsi_context *ctx = &dsi->ctx;
+ 
++	if (!slave->lanes || slave->lanes > 4)
++		return -EINVAL;
++	if (dsi->sharkl5 && (!(slave->mode_flags & MIPI_DSI_MODE_VIDEO_BURST) ||
++			     slave->hs_rate < 100000000 || slave->lp_rate < 1000000))
++		return -EINVAL;
++
+ 	dsi->slave = slave;
+ 
+ 	if (slave->mode_flags & MIPI_DSI_MODE_VIDEO)
+@@ -1001,19 +1150,37 @@ static ssize_t sprd_dsi_host_transfer(struct mipi_dsi_host *host,
+ 	struct sprd_dsi *dsi = host_to_dsi(host);
+ 	const u8 *tx_buf = msg->tx_buf;
+ 
+-	if (msg->rx_buf && msg->rx_len) {
+-		u8 lsb = (msg->tx_len > 0) ? tx_buf[0] : 0;
+-		u8 msb = (msg->tx_len > 1) ? tx_buf[1] : 0;
++	ssize_t ret;
+ 
+-		return sprd_dsi_rd_pkt(&dsi->ctx, msg->channel, msg->type,
+-				msb, lsb, msg->rx_buf, msg->rx_len);
++	if (msg->tx_len > U16_MAX || msg->rx_len > U16_MAX)
++		return -EMSGSIZE;
++
++	mutex_lock(&dsi->transfer_lock);
++	if (dsi->sharkl5 && !dsi->command_ready) {
++		ret = -EIO;
++		goto unlock;
+ 	}
+ 
+-	if (msg->tx_buf && msg->tx_len)
+-		return sprd_dsi_wr_pkt(&dsi->ctx, msg->channel, msg->type,
+-					tx_buf, msg->tx_len);
++	if (dsi->sharkl5)
++		dsi_reg_up(&dsi->ctx, CMD_MODE_CFG, CMD_LP_TX_MASK,
++			   msg->flags & MIPI_DSI_MSG_USE_LPM ? CMD_LP_TX_MASK : 0);
+ 
+-	return 0;
++	if (msg->rx_buf && msg->rx_len) {
++		u8 lsb = msg->tx_len > 0 ? tx_buf[0] : 0;
++		u8 msb = msg->tx_len > 1 ? tx_buf[1] : 0;
++
++		ret = sprd_dsi_rd_pkt(&dsi->ctx, msg->channel, msg->type,
++				      msb, lsb, msg->rx_buf, msg->rx_len);
++	} else {
++		ret = sprd_dsi_wr_pkt(&dsi->ctx, msg->channel, msg->type,
++				      tx_buf, msg->tx_len);
++		if (!ret)
++			ret = msg->tx_len;
++	}
++
++unlock:
++	mutex_unlock(&dsi->transfer_lock);
++	return ret;
+ }
+ 
+ static const struct mipi_dsi_host_ops sprd_dsi_host_ops = {
+@@ -1024,6 +1191,7 @@ static const struct mipi_dsi_host_ops sprd_dsi_host_ops = {
+ 
+ static const struct of_device_id dsi_match_table[] = {
+ 	{ .compatible = "sprd,sharkl3-dsi-host" },
++	{ .compatible = "sprd,ums9620-dsi-host" },
+ 	{ /* sentinel */ },
+ };
+ 
+@@ -1031,10 +1199,39 @@ static int sprd_dsi_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+ 	struct sprd_dsi *dsi;
++	struct clk_bulk_data *clocks;
++	unsigned int args[2];
++	int ret;
+ 
+-	dsi = devm_kzalloc(dev, sizeof(*dsi), GFP_KERNEL);
+-	if (!dsi)
+-		return -ENOMEM;
++	dsi = devm_drm_bridge_alloc(dev, struct sprd_dsi, bridge, &sprd_dsi_bridge_funcs);
++	if (IS_ERR(dsi))
++		return PTR_ERR(dsi);
++
++	mutex_init(&dsi->transfer_lock);
++	dsi->sharkl5 = of_device_is_compatible(dev->of_node, "sprd,ums9620-dsi-host");
++	if (dsi->sharkl5) {
++		ret = devm_clk_bulk_get_all_enabled(dev, &clocks);
++		if (ret < 0)
++			return dev_err_probe(dev, ret, "DSI clocks\n");
++
++		dsi->reset = devm_reset_control_get_exclusive(dev, NULL);
++		if (IS_ERR(dsi->reset))
++			return dev_err_probe(dev, PTR_ERR(dsi->reset), "DSI reset\n");
++
++		dsi->phy_enable = syscon_regmap_lookup_by_phandle_args(dev->of_node,
++								"sprd,phy-enable", 2, args);
++		if (IS_ERR(dsi->phy_enable))
++			return PTR_ERR(dsi->phy_enable);
++		dsi->phy_enable_reg = args[0];
++		dsi->phy_enable_mask = args[1];
++
++		dsi->phy_power = syscon_regmap_lookup_by_phandle_args(dev->of_node,
++							       "sprd,phy-power", 2, args);
++		if (IS_ERR(dsi->phy_power))
++			return PTR_ERR(dsi->phy_power);
++		dsi->phy_power_reg = args[0];
++		dsi->phy_power_mask = args[1];
++	}
+ 
+ 	dev_set_drvdata(dev, dsi);
+ 
+diff --git a/drivers/gpu/drm/sprd/sprd_dsi.h b/drivers/gpu/drm/sprd/sprd_dsi.h
+index d858ebb11..f31727c1a 100644
+--- a/drivers/gpu/drm/sprd/sprd_dsi.h
++++ b/drivers/gpu/drm/sprd/sprd_dsi.h
+@@ -6,6 +6,7 @@
+ #ifndef __SPRD_DSI_H__
+ #define __SPRD_DSI_H__
+ 
++#include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/device.h>
+ #include <linux/regmap.h>
+@@ -112,6 +113,17 @@ struct dsi_context {
+ };
+ 
+ struct sprd_dsi {
++	struct drm_bridge bridge;
++	struct mutex transfer_lock;
++	struct reset_control *reset;
++	struct regmap *phy_enable;
++	struct regmap *phy_power;
++	u32 phy_enable_reg;
++	u32 phy_enable_mask;
++	u32 phy_power_reg;
++	u32 phy_power_mask;
++	bool sharkl5;
++	bool command_ready;
+ 	struct drm_device *drm;
+ 	struct mipi_dsi_host host;
+ 	struct mipi_dsi_device *slave;
+@@ -120,6 +132,12 @@ struct sprd_dsi {
+ 	struct dsi_context ctx;
+ };
+ 
++static inline unsigned long sprd_dsi_hs_khz(const struct sprd_dsi *dsi)
++{
++	/* Keep the legacy sharkl3 panel convention for its existing users. */
++	return dsi->sharkl5 ? dsi->slave->hs_rate / 1000 : dsi->slave->hs_rate;
++}
++
+ int dphy_pll_config(struct dsi_context *ctx);
+ void dphy_timing_config(struct dsi_context *ctx);
+ 
