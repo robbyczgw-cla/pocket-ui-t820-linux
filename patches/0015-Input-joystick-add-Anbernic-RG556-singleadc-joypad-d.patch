@@ -1,0 +1,799 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 11:53:30 +0100
+Subject: [PATCH 15/81] Input: joystick - add Anbernic RG556 singleadc-joypad
+ driver
+
+Add clean mainline platform driver for the stock "singleadc-joypad"
+DT node ("anbernic,rg556-singleadc-joypad", "singleadc-joypad"),
+modeled on ROCKNIX's rocknix-singleadc-joypad:
+- Enables analog stick power rails (vdd-supply + adc-power-ctl1..5,
+  supporting both mainline *-gpios and stock bare properties)
+- Polls all 18 GPIO buttons including D-pad HAT0X/HAT0Y
+- Optionally polls 6 analog axes via the PMIC ADC mux (channels 2 & 3,
+  amux-a/b/en GPIOs) when enabled via DT "anbernic,use-adc-mux" or
+  module parameter use_adc_mux=1, with DT + runtime sysfs calibration
+  (disabled by default on RG556 because the SPI MCU supplies the 6 axes)
+
+Status: Implementation exists but untested on RG556 hardware.
+
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Origin: derived (ROCKNIX rocknix-singleadc-joypad design model)
+
+diff --git a/drivers/input/joystick/Kconfig b/drivers/input/joystick/Kconfig
+index 2eb1ee0a1..9dec1a11a 100644
+--- a/drivers/input/joystick/Kconfig
++++ b/drivers/input/joystick/Kconfig
+@@ -433,5 +433,15 @@ config JOYSTICK_RG556_MCU
+ 	  To compile this driver as a module, choose M here: the module will be
+ 	  called rg556-mcu-joypad.
+ 
++config JOYSTICK_RG556_SINGLEADC
++	tristate "Anbernic RG556 singleadc-joypad (GPIO buttons, stick rails, optional ADC mux)"
++	depends on IIO && GPIOLIB && OF
++	help
++	  Say Y here to support the stock singleadc-joypad DT node on the
++	  Anbernic RG556 (power rails for the analog sticks, 18 GPIO buttons
++	  including D-pad HAT axes, and optional PMIC-ADC analog mux polling).
++
++	  To compile this driver as a module, choose M here: the module will be
++	  called rg556-singleadc-joypad.
+ 
+ endif
+diff --git a/drivers/input/joystick/Makefile b/drivers/input/joystick/Makefile
+index 7d4f560d3..d6ed0778e 100644
+--- a/drivers/input/joystick/Makefile
++++ b/drivers/input/joystick/Makefile
+@@ -29,6 +29,7 @@ obj-$(CONFIG_JOYSTICK_PSXPAD_SPI)	+= psxpad-spi.o
+ obj-$(CONFIG_JOYSTICK_PXRC)		+= pxrc.o
+ obj-$(CONFIG_JOYSTICK_QWIIC)		+= qwiic-joystick.o
+ obj-$(CONFIG_JOYSTICK_RG556_MCU)	+= rg556-mcu-joypad.o
++obj-$(CONFIG_JOYSTICK_RG556_SINGLEADC)	+= rg556-singleadc-joypad.o
+ obj-$(CONFIG_JOYSTICK_SEESAW)		+= adafruit-seesaw.o
+ obj-$(CONFIG_JOYSTICK_SENSEHAT)	+= sensehat-joystick.o
+ obj-$(CONFIG_JOYSTICK_SIDEWINDER)	+= sidewinder.o
+diff --git a/drivers/input/joystick/rg556-singleadc-joypad.c b/drivers/input/joystick/rg556-singleadc-joypad.c
+new file mode 100644
+index 000000000..91beff3d4
+--- /dev/null
++++ b/drivers/input/joystick/rg556-singleadc-joypad.c
+@@ -0,0 +1,739 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Anbernic RG556 / UMS9620 singleadc-joypad mainline driver
++ *
++ * Clean mainline reimplementation modeled on ROCKNIX's rocknix-singleadc-joypad
++ * for the stock RG556 DT node ("singleadc-joypad"):
++ *  - Powers the stick/analog rails (vdd-supply + adc-power-ctl1..5)
++ *  - Polls the 18 GPIO buttons (EV_KEY and D-pad EV_ABS HAT0X/HAT0Y)
++ *  - Optionally reads 6 analog axes through the 6-way analog mux on PMIC ADC
++ *    channels 2 (joypad_adc) and 3 (trigger_adc) when "anbernic,use-adc-mux"
++ *    or module parameter use_adc_mux=1 is enabled (disabled by default on
++ *    RG556 because the SPI MCU on spi@60000 provides the 6 analog axes).
++ *  - Supports DT + runtime sysfs calibration (center, min/max, radial deadzone)
++ *    for aftermarket Hall / GuliKit TMR sticks.
++ */
++
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/iio/consumer.h>
++#include <linux/input.h>
++#include <linux/math.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/of_gpio.h>
++#include <linux/platform_device.h>
++#include <linux/pm.h>
++#include <linux/property.h>
++#include <linux/regulator/consumer.h>
++
++#define SINGLEADC_MAX_AXES		6
++#define SINGLEADC_NUM_PWR_CTLS		5
++#define SINGLEADC_AXIS_MIN		(-32767)
++#define SINGLEADC_AXIS_MAX		32767
++#define SINGLEADC_TRIG_MIN		0
++#define SINGLEADC_TRIG_MAX		32767
++#define SINGLEADC_DEFAULT_POLL_MS	4
++#define SINGLEADC_DEFAULT_DZ		2000
++#define SINGLEADC_CAL_SAMPLES		16
++#define SINGLEADC_RAW_SEED_SPAN		450
++#define SINGLEADC_MIN_SPAN		32
++
++static bool use_adc_mux;
++module_param(use_adc_mux, bool, 0444);
++MODULE_PARM_DESC(use_adc_mux,
++		 "Read sticks/triggers from PMIC ADC mux instead of SPI MCU (default: false)");
++
++struct singleadc_axis {
++	unsigned int code;
++	int mux_ch;
++	bool is_trigger;
++	bool invert;
++	s32 min;
++	s32 max;
++	s32 center;
++	bool has_dt_range;
++	bool has_dt_center;
++	int last_raw;
++};
++
++struct singleadc_button {
++	const char *label;
++	struct gpio_desc *desc;
++	u32 type;
++	u32 code;
++	u32 abs_value; /* 0 = key, 1 = +1 (DOWN/RIGHT), 2 = -1 (UP/LEFT) */
++	bool pressed;
++};
++
++struct rg556_singleadc {
++	struct device *dev;
++	struct input_dev *input;
++	struct mutex lock;
++
++	struct regulator *vdd;
++	u32 vdd_uv;
++
++	struct gpio_desc *pwr_ctl_gpios[SINGLEADC_NUM_PWR_CTLS];
++	struct gpio_desc *amux_a;
++	struct gpio_desc *amux_b;
++	struct gpio_desc *amux_en;
++
++	struct iio_channel *joypad_adc;
++	struct iio_channel *trigger_adc;
++	bool adc_mux_active;
++
++	u32 poll_interval_ms;
++	u32 amux_count;
++	u32 deadzone_left;
++	u32 deadzone_right;
++	u32 deadzone_triggers;
++	bool auto_range;
++
++	struct singleadc_axis axes[SINGLEADC_MAX_AXES];
++	int num_buttons;
++	struct singleadc_button *buttons;
++};
++
++static const unsigned int singleadc_default_codes[SINGLEADC_MAX_AXES] = {
++	ABS_RY, ABS_RX, ABS_Y, ABS_X, ABS_Z, ABS_RZ,
++};
++
++static int singleadc_mux_read_locked(struct rg556_singleadc *jp,
++				     const struct singleadc_axis *ax, int *val)
++{
++	struct iio_channel *ch = ax->is_trigger ? jp->trigger_adc : jp->joypad_adc;
++	int sel_a, sel_b, ret;
++
++	if (!ch)
++		return -ENODEV;
++
++	/*
++	 * 4-way analog mux on joypad_adc (ch 0..3) and 2-way on trigger_adc
++	 * (ch 4..5 reuse A/B bits 0..1). Active-low enable on stock RG556 DT
++	 * is abstracted by gpiod logical active state.
++	 */
++	if (jp->amux_en)
++		gpiod_set_value_cansleep(jp->amux_en, 1);
++
++	switch (ax->mux_ch) {
++	case 0:
++		sel_a = 1; sel_b = 1; break;
++	case 1:
++		sel_a = 1; sel_b = 0; break;
++	case 2:
++		sel_a = 0; sel_b = 1; break;
++	case 3:
++		sel_a = 0; sel_b = 0; break;
++	case 4:
++		sel_a = 0; sel_b = 0; break;
++	case 5:
++		sel_a = 1; sel_b = 0; break;
++	default:
++		return -EINVAL;
++	}
++
++	if (jp->amux_a)
++		gpiod_set_value_cansleep(jp->amux_a, sel_a);
++	if (jp->amux_b)
++		gpiod_set_value_cansleep(jp->amux_b, sel_b);
++
++	usleep_range(15, 30);
++
++	ret = iio_read_channel_processed(ch, val);
++	if (ret < 0)
++		ret = iio_read_channel_raw(ch, val);
++
++	return ret < 0 ? ret : 0;
++}
++
++static s32 singleadc_scale_stick(const struct singleadc_axis *ax, s32 raw)
++{
++	s32 val = 0;
++
++	if (raw > ax->center) {
++		s32 span = ax->max - ax->center;
++
++		if (span >= SINGLEADC_MIN_SPAN)
++			val = (s32)div_s64((s64)(raw - ax->center) * SINGLEADC_AXIS_MAX,
++					   span);
++	} else if (raw < ax->center) {
++		s32 span = ax->center - ax->min;
++
++		if (span >= SINGLEADC_MIN_SPAN)
++			val = -(s32)div_s64((s64)(ax->center - raw) * (-SINGLEADC_AXIS_MIN),
++					    span);
++	}
++
++	val = clamp_t(s32, val, SINGLEADC_AXIS_MIN, SINGLEADC_AXIS_MAX);
++	return ax->invert ? -val : val;
++}
++
++static s32 singleadc_scale_trigger(const struct singleadc_axis *ax, s32 raw)
++{
++	s32 delta = abs(raw - ax->center);
++	s32 span = (raw >= ax->center) ? (ax->max - ax->center) :
++					 (ax->center - ax->min);
++
++	if (span < SINGLEADC_MIN_SPAN)
++		return 0;
++
++	return clamp_t(s32,
++		       (s32)div_s64((s64)delta * SINGLEADC_TRIG_MAX, span),
++		       SINGLEADC_TRIG_MIN, SINGLEADC_TRIG_MAX);
++}
++
++static void singleadc_radial_deadzone(s32 *px, s32 *py, u32 dz)
++{
++	s32 x = *px, y = *py;
++	u64 mag_sq = (u64)((s64)x * x + (s64)y * y);
++	u32 mag;
++	s64 scaled;
++
++	if (!dz || dz >= SINGLEADC_AXIS_MAX)
++		return;
++
++	if (mag_sq <= (u64)dz * dz) {
++		*px = 0;
++		*py = 0;
++		return;
++	}
++
++	mag = int_sqrt64(mag_sq);
++	if (!mag)
++		return;
++
++	scaled = div_s64((s64)(mag - dz) * SINGLEADC_AXIS_MAX,
++			 SINGLEADC_AXIS_MAX - (s32)dz);
++	if (scaled > SINGLEADC_AXIS_MAX)
++		scaled = SINGLEADC_AXIS_MAX;
++
++	*px = clamp_t(s32, (s32)div_s64((s64)x * scaled, mag),
++		      SINGLEADC_AXIS_MIN, SINGLEADC_AXIS_MAX);
++	*py = clamp_t(s32, (s32)div_s64((s64)y * scaled, mag),
++		      SINGLEADC_AXIS_MIN, SINGLEADC_AXIS_MAX);
++}
++
++static s32 singleadc_linear_deadzone(s32 val, u32 dz)
++{
++	if (!dz || dz >= SINGLEADC_TRIG_MAX)
++		return val;
++	if (val <= (s32)dz)
++		return 0;
++
++	return clamp_t(s32,
++		       (s32)div_s64((s64)(val - dz) * SINGLEADC_TRIG_MAX,
++				    SINGLEADC_TRIG_MAX - (s32)dz),
++		       SINGLEADC_TRIG_MIN, SINGLEADC_TRIG_MAX);
++}
++
++static int singleadc_calibrate_locked(struct rg556_singleadc *jp,
++				      bool force_center, bool reset_ranges)
++{
++	s64 sum[SINGLEADC_MAX_AXES] = { };
++	int good[SINGLEADC_MAX_AXES] = { };
++	int s, a, val;
++
++	if (!jp->adc_mux_active)
++		return 0;
++
++	for (s = 0; s < SINGLEADC_CAL_SAMPLES; s++) {
++		for (a = 0; a < jp->amux_count; a++) {
++			if (!singleadc_mux_read_locked(jp, &jp->axes[a], &val)) {
++				sum[a] += val;
++				good[a]++;
++			}
++		}
++		usleep_range(500, 1000);
++	}
++
++	for (a = 0; a < jp->amux_count; a++) {
++		struct singleadc_axis *ax = &jp->axes[a];
++
++		if (!good[a])
++			continue;
++		if (force_center || !ax->has_dt_center)
++			ax->center = (s32)div_s64(sum[a], good[a]);
++		if (reset_ranges || !ax->has_dt_range) {
++			ax->min = max_t(s32, 0, ax->center - SINGLEADC_RAW_SEED_SPAN);
++			ax->max = ax->center + SINGLEADC_RAW_SEED_SPAN;
++		}
++	}
++
++	return 0;
++}
++
++static void singleadc_poll_buttons(struct rg556_singleadc *jp)
++{
++	int hat_x = 0, hat_y = 0;
++	bool has_hat_x = false, has_hat_y = false;
++	int i;
++
++	for (i = 0; i < jp->num_buttons; i++) {
++		struct singleadc_button *btn = &jp->buttons[i];
++		int val = gpiod_get_value_cansleep(btn->desc);
++
++		if (val < 0)
++			continue;
++
++		btn->pressed = !!val;
++
++		if (btn->type == EV_ABS) {
++			int dir = (btn->abs_value == 2) ? -1 : 1;
++
++			if (btn->code == ABS_HAT0X) {
++				has_hat_x = true;
++				if (btn->pressed)
++					hat_x += dir;
++			} else if (btn->code == ABS_HAT0Y) {
++				has_hat_y = true;
++				if (btn->pressed)
++					hat_y += dir;
++			}
++		} else {
++			input_event(jp->input, btn->type, btn->code, btn->pressed);
++		}
++	}
++
++	if (has_hat_x)
++		input_report_abs(jp->input, ABS_HAT0X, clamp(hat_x, -1, 1));
++	if (has_hat_y)
++		input_report_abs(jp->input, ABS_HAT0Y, clamp(hat_y, -1, 1));
++}
++
++static void singleadc_poll_adc(struct rg556_singleadc *jp)
++{
++	s32 scaled[SINGLEADC_MAX_AXES] = { };
++	int a, val;
++
++	mutex_lock(&jp->lock);
++	for (a = 0; a < jp->amux_count; a++) {
++		struct singleadc_axis *ax = &jp->axes[a];
++
++		if (singleadc_mux_read_locked(jp, ax, &val))
++			continue;
++		ax->last_raw = val;
++		if (jp->auto_range) {
++			if (val < ax->min)
++				ax->min = val;
++			if (val > ax->max)
++				ax->max = val;
++		}
++		scaled[a] = ax->is_trigger ?
++			    singleadc_scale_trigger(ax, val) :
++			    singleadc_scale_stick(ax, val);
++	}
++
++	if (jp->amux_count >= 2)
++		singleadc_radial_deadzone(&scaled[1], &scaled[0], jp->deadzone_right);
++	if (jp->amux_count >= 4)
++		singleadc_radial_deadzone(&scaled[3], &scaled[2], jp->deadzone_left);
++	if (jp->amux_count >= 5)
++		scaled[4] = singleadc_linear_deadzone(scaled[4], jp->deadzone_triggers);
++	if (jp->amux_count >= 6)
++		scaled[5] = singleadc_linear_deadzone(scaled[5], jp->deadzone_triggers);
++
++	for (a = 0; a < jp->amux_count; a++)
++		input_report_abs(jp->input, jp->axes[a].code, scaled[a]);
++	mutex_unlock(&jp->lock);
++}
++
++static void singleadc_poll(struct input_dev *input)
++{
++	struct rg556_singleadc *jp = input_get_drvdata(input);
++
++	singleadc_poll_buttons(jp);
++	if (jp->adc_mux_active)
++		singleadc_poll_adc(jp);
++	input_sync(input);
++}
++
++/* ---- Runtime calibration sysfs (ADC mux mode) --------------------------- */
++
++static ssize_t raw_axes_show(struct device *dev,
++			     struct device_attribute *attr, char *buf)
++{
++	struct rg556_singleadc *jp = dev_get_drvdata(dev);
++	int len;
++
++	mutex_lock(&jp->lock);
++	len = sysfs_emit(buf, "%d %d %d %d %d %d\n",
++			 jp->axes[3].last_raw, jp->axes[2].last_raw,
++			 jp->axes[1].last_raw, jp->axes[0].last_raw,
++			 jp->axes[4].last_raw, jp->axes[5].last_raw);
++	mutex_unlock(&jp->lock);
++
++	return len;
++}
++static DEVICE_ATTR_RO(raw_axes);
++
++static ssize_t calibrate_store(struct device *dev,
++			       struct device_attribute *attr,
++			       const char *buf, size_t count)
++{
++	struct rg556_singleadc *jp = dev_get_drvdata(dev);
++	unsigned int mode;
++
++	if (kstrtouint(buf, 0, &mode) || mode < 1 || mode > 2)
++		return -EINVAL;
++
++	mutex_lock(&jp->lock);
++	singleadc_calibrate_locked(jp, true, mode == 2);
++	mutex_unlock(&jp->lock);
++
++	return count;
++}
++static DEVICE_ATTR_WO(calibrate);
++
++static struct attribute *singleadc_attrs[] = {
++	&dev_attr_raw_axes.attr,
++	&dev_attr_calibrate.attr,
++	NULL,
++};
++
++static const struct attribute_group singleadc_attr_group = {
++	.attrs = singleadc_attrs,
++};
++
++static int singleadc_power_set(struct rg556_singleadc *jp, bool on)
++{
++	int i, ret;
++
++	if (on) {
++		if (jp->vdd) {
++			if (jp->vdd_uv) {
++				ret = regulator_set_voltage(jp->vdd,
++							    jp->vdd_uv,
++							    jp->vdd_uv);
++				if (ret)
++					return ret;
++			}
++			ret = regulator_enable(jp->vdd);
++			if (ret)
++				return ret;
++		}
++		for (i = 0; i < SINGLEADC_NUM_PWR_CTLS; i++) {
++			if (jp->pwr_ctl_gpios[i])
++				gpiod_set_raw_value_cansleep(jp->pwr_ctl_gpios[i], 1);
++		}
++	} else {
++		if (jp->amux_en)
++			gpiod_set_value_cansleep(jp->amux_en, 0);
++		for (i = 0; i < SINGLEADC_NUM_PWR_CTLS; i++) {
++			if (jp->pwr_ctl_gpios[i])
++				gpiod_set_raw_value_cansleep(jp->pwr_ctl_gpios[i], 0);
++		}
++		if (jp->vdd)
++			regulator_disable(jp->vdd);
++	}
++
++	return 0;
++}
++
++static void singleadc_power_off_action(void *data)
++{
++	struct rg556_singleadc *jp = data;
++
++	singleadc_power_set(jp, false);
++}
++
++static int singleadc_parse_buttons(struct device *dev, struct rg556_singleadc *jp)
++{
++	struct fwnode_handle *child;
++	int i = 0;
++
++	jp->num_buttons = device_get_child_node_count(dev);
++	if (!jp->num_buttons)
++		return 0;
++
++	jp->buttons = devm_kcalloc(dev, jp->num_buttons, sizeof(*jp->buttons),
++				   GFP_KERNEL);
++	if (!jp->buttons)
++		return -ENOMEM;
++
++	device_for_each_child_node(dev, child) {
++		struct singleadc_button *btn = &jp->buttons[i];
++
++		fwnode_property_read_string(child, "label", &btn->label);
++
++		btn->desc = devm_fwnode_gpiod_get(dev, child, NULL, GPIOD_IN,
++						  btn->label);
++		if (IS_ERR(btn->desc)) {
++			int err = PTR_ERR(btn->desc);
++
++			fwnode_handle_put(child);
++			return dev_err_probe(dev, err,
++					     "failed to get button GPIO %s\n",
++					     btn->label ?: "<unnamed>");
++		}
++
++		if (fwnode_property_read_u32(child, "linux,code", &btn->code)) {
++			fwnode_handle_put(child);
++			return -EINVAL;
++		}
++
++		if (fwnode_property_read_u32(child, "linux,input-type", &btn->type))
++			btn->type = EV_KEY;
++
++		fwnode_property_read_u32(child, "linux,abs-value", &btn->abs_value);
++		i++;
++	}
++
++	return 0;
++}
++
++static int singleadc_setup_adc_mux(struct device *dev, struct rg556_singleadc *jp)
++{
++	int a;
++
++	jp->joypad_adc = devm_iio_channel_get(dev, "joypad_adc");
++	if (IS_ERR(jp->joypad_adc))
++		return dev_err_probe(dev, PTR_ERR(jp->joypad_adc),
++				     "failed to get joypad_adc IIO channel\n");
++
++	if (jp->amux_count > 4) {
++		jp->trigger_adc = devm_iio_channel_get(dev, "trigger_adc");
++		if (IS_ERR(jp->trigger_adc))
++			return dev_err_probe(dev, PTR_ERR(jp->trigger_adc),
++					     "failed to get trigger_adc IIO channel\n");
++	}
++
++	for (a = 0; a < jp->amux_count; a++) {
++		struct singleadc_axis *ax = &jp->axes[a];
++
++		ax->code = singleadc_default_codes[a];
++		ax->mux_ch = a;
++		ax->is_trigger = (a >= 4);
++		ax->invert = (a == 0 || a == 2);
++		ax->center = 900;
++		ax->min = 450;
++		ax->max = 1350;
++	}
++
++	jp->adc_mux_active = true;
++	jp->auto_range = true;
++
++	mutex_lock(&jp->lock);
++	singleadc_calibrate_locked(jp, false, false);
++	mutex_unlock(&jp->lock);
++
++	return 0;
++}
++
++static struct gpio_desc *singleadc_get_pwr_ctl(struct device *dev,
++					       const char *name)
++{
++	struct gpio_desc *desc;
++	int gpio, ret;
++
++	desc = devm_gpiod_get_optional(dev, name, GPIOD_OUT_HIGH);
++	if (desc || IS_ERR(desc))
++		return desc;
++
++	/*
++	 * Stock RG556 DTB uses bare "adc-power-ctl1".."adc-power-ctl5"
++	 * properties without the standard "-gpios" suffix (and with active-low
++	 * flags that vendor singleadcjoy.ko overrides with raw output HIGH).
++	 */
++	if (!dev->of_node)
++		return NULL;
++
++	gpio = of_get_named_gpio(dev->of_node, name, 0);
++	if (gpio == -ENOENT)
++		return NULL;
++	if (gpio < 0)
++		return ERR_PTR(gpio);
++
++	ret = devm_gpio_request_one(dev, gpio, GPIOF_OUT_INIT_HIGH, name);
++	if (ret)
++		return ERR_PTR(ret);
++
++	return gpio_to_desc(gpio);
++}
++
++static int rg556_singleadc_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct rg556_singleadc *jp;
++	struct input_dev *input;
++	char prop[24];
++	u32 val;
++	int i, ret;
++
++	jp = devm_kzalloc(dev, sizeof(*jp), GFP_KERNEL);
++	if (!jp)
++		return -ENOMEM;
++
++	jp->dev = dev;
++	mutex_init(&jp->lock);
++	platform_set_drvdata(pdev, jp);
++
++	jp->poll_interval_ms = SINGLEADC_DEFAULT_POLL_MS;
++	if (!device_property_read_u32(dev, "poll-interval", &val) && val)
++		jp->poll_interval_ms = clamp_t(u32, val, 1, 100);
++
++	jp->amux_count = 0;
++	device_property_read_u32(dev, "amux-count", &jp->amux_count);
++	if (jp->amux_count > SINGLEADC_MAX_AXES)
++		jp->amux_count = SINGLEADC_MAX_AXES;
++
++	jp->deadzone_left = SINGLEADC_DEFAULT_DZ;
++	jp->deadzone_right = SINGLEADC_DEFAULT_DZ;
++	jp->deadzone_triggers = SINGLEADC_DEFAULT_DZ;
++	device_property_read_u32(dev, "vdd-voltage", &jp->vdd_uv);
++
++	jp->vdd = devm_regulator_get_optional(dev, "vdd");
++	if (IS_ERR(jp->vdd)) {
++		if (PTR_ERR(jp->vdd) != -ENODEV)
++			return dev_err_probe(dev, PTR_ERR(jp->vdd),
++					     "failed to get vdd supply\n");
++		jp->vdd = NULL;
++	}
++
++	for (i = 0; i < SINGLEADC_NUM_PWR_CTLS; i++) {
++		snprintf(prop, sizeof(prop), "adc-power-ctl%d", i + 1);
++		jp->pwr_ctl_gpios[i] = singleadc_get_pwr_ctl(dev, prop);
++		if (IS_ERR(jp->pwr_ctl_gpios[i]))
++			return dev_err_probe(dev, PTR_ERR(jp->pwr_ctl_gpios[i]),
++					     "failed to get %s\n", prop);
++	}
++
++	jp->amux_a = devm_gpiod_get_optional(dev, "amux-a", GPIOD_OUT_LOW);
++	if (IS_ERR(jp->amux_a))
++		return dev_err_probe(dev, PTR_ERR(jp->amux_a),
++				     "failed to get amux-a GPIO\n");
++
++	jp->amux_b = devm_gpiod_get_optional(dev, "amux-b", GPIOD_OUT_LOW);
++	if (IS_ERR(jp->amux_b))
++		return dev_err_probe(dev, PTR_ERR(jp->amux_b),
++				     "failed to get amux-b GPIO\n");
++
++	jp->amux_en = devm_gpiod_get_optional(dev, "amux-en", GPIOD_OUT_LOW);
++	if (IS_ERR(jp->amux_en))
++		return dev_err_probe(dev, PTR_ERR(jp->amux_en),
++				     "failed to get amux-en GPIO\n");
++
++	ret = singleadc_power_set(jp, true);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to power on stick rails\n");
++
++	ret = devm_add_action_or_reset(dev, singleadc_power_off_action, jp);
++	if (ret)
++		return ret;
++
++	ret = singleadc_parse_buttons(dev, jp);
++	if (ret)
++		return ret;
++
++	if ((use_adc_mux || device_property_read_bool(dev, "anbernic,use-adc-mux")) &&
++	    jp->amux_count > 0) {
++		ret = singleadc_setup_adc_mux(dev, jp);
++		if (ret)
++			return ret;
++	}
++
++	input = devm_input_allocate_device(dev);
++	if (!input)
++		return -ENOMEM;
++
++	jp->input = input;
++	input_set_drvdata(input, jp);
++
++	input->name = "retrogame_joypad";
++	device_property_read_string(dev, "joypad-name", &input->name);
++	input->phys = "singleadc-joypad/input0";
++	input->id.bustype = BUS_HOST;
++	input->id.vendor = 0x484b;
++	if (!device_property_read_u32(dev, "joypad-product", &val))
++		input->id.product = (u16)val;
++	if (!device_property_read_u32(dev, "joypad-revision", &val))
++		input->id.version = (u16)val;
++
++	for (i = 0; i < jp->num_buttons; i++) {
++		struct singleadc_button *btn = &jp->buttons[i];
++
++		input_set_capability(input, btn->type, btn->code);
++		if (btn->type == EV_ABS &&
++		    (btn->code == ABS_HAT0X || btn->code == ABS_HAT0Y))
++			input_set_abs_params(input, btn->code, -1, 1, 0, 0);
++	}
++
++	if (jp->adc_mux_active) {
++		for (i = 0; i < jp->amux_count; i++) {
++			struct singleadc_axis *ax = &jp->axes[i];
++
++			if (ax->is_trigger)
++				input_set_abs_params(input, ax->code,
++						     SINGLEADC_TRIG_MIN,
++						     SINGLEADC_TRIG_MAX, 0, 0);
++			else
++				input_set_abs_params(input, ax->code,
++						     SINGLEADC_AXIS_MIN,
++						     SINGLEADC_AXIS_MAX, 0, 0);
++		}
++	}
++
++	ret = input_setup_polling(input, singleadc_poll);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to setup polling\n");
++
++	input_set_poll_interval(input, jp->poll_interval_ms);
++
++	ret = input_register_device(input);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to register input device\n");
++
++	if (jp->adc_mux_active) {
++		ret = devm_device_add_group(dev, &singleadc_attr_group);
++		if (ret)
++			dev_warn(dev, "failed to add sysfs group: %d\n", ret);
++	}
++
++	dev_info(dev, "RG556 singleadc joypad ready (%d buttons, adc_mux=%u, poll %u ms)\n",
++		 jp->num_buttons, jp->adc_mux_active, jp->poll_interval_ms);
++
++	return 0;
++}
++
++static int rg556_singleadc_suspend(struct device *dev)
++{
++	struct rg556_singleadc *jp = dev_get_drvdata(dev);
++
++	singleadc_power_set(jp, false);
++	return 0;
++}
++
++static int rg556_singleadc_resume(struct device *dev)
++{
++	struct rg556_singleadc *jp = dev_get_drvdata(dev);
++
++	return singleadc_power_set(jp, true);
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(rg556_singleadc_pm_ops,
++				rg556_singleadc_suspend,
++				rg556_singleadc_resume);
++
++static const struct of_device_id rg556_singleadc_of_match[] = {
++	{ .compatible = "anbernic,rg556-singleadc-joypad" },
++	{ .compatible = "singleadc-joypad" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, rg556_singleadc_of_match);
++
++static struct platform_driver rg556_singleadc_driver = {
++	.probe = rg556_singleadc_probe,
++	.driver = {
++		.name = "rg556-singleadc-joypad",
++		.of_match_table = rg556_singleadc_of_match,
++		.pm = pm_sleep_ptr(&rg556_singleadc_pm_ops),
++	},
++};
++module_platform_driver(rg556_singleadc_driver);
++
++MODULE_AUTHOR("Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>");
++MODULE_DESCRIPTION("Anbernic RG556 GPIO buttons, stick power rails, and optional ADC-mux joypad driver");
++MODULE_LICENSE("GPL");
++MODULE_IMPORT_NS("IIO_CONSUMER");
