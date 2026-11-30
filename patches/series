@@ -9,3 +9,4 @@
 0009-gpio-pmic-eic-sprd-Add-sprd-ump96xx-eic-and-sprd-sc2.patch
 0010-pwm-sprd-Add-UMS9620-qogirn6pro-PWM-support.patch
 0011-hwmon-pwm-fan-Support-optional-enable-gpios.patch
+0012-Input-sc27xx-vibra-add-UMP9620-vibrator-support.patch
