@@ -1,0 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 11:45:09 +0100
+Subject: [PATCH 29/81] power: supply: sc27xx_fuel_gauge: the status from the
+ U30 Air's charger
+
+Source: https://github.com/TianWen6654/F50-sistation/blob/aff105fa3ed9f4b6add2e8d91ef1cf2d63cee92b/upstream/patches/0010-power-sc27xx-fuel-gauge-status-from-bq256xx.patch
+Origin: ported (TianWen6654/F50-sistation @ aff105fa (0010-power-sc27xx-fuel-gauge-status-from-bq256xx.patch))
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+
+diff --git a/drivers/power/supply/sc27xx_fuel_gauge.c b/drivers/power/supply/sc27xx_fuel_gauge.c
+index f3fa8cd3b..4635bf799 100644
+--- a/drivers/power/supply/sc27xx_fuel_gauge.c
++++ b/drivers/power/supply/sc27xx_fuel_gauge.c
+@@ -166,6 +166,7 @@ static const char * const sc27xx_charger_supply_name[] = {
+ 	"sc2720_charger",
+ 	"sc2721_charger",
+ 	"sc2723_charger",
++	"bq256xx-charger",	/* MU300: the U30 Air's SGM41511 (patch 0009) */
+ };
+ 
+ static int sc27xx_fgu_adc_to_current(struct sc27xx_fgu_data *data, s64 adc)
