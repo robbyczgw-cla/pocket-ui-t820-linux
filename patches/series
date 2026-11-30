@@ -77,3 +77,4 @@
 0077-arm64-configs-rg556-enable-external-gamepad-HID-FF-d.patch
 0078-Input-rg556-singleadc-bridge-native-FF_RUMBLE-to-UMP.patch
 0079-drm-panfrost-advertise-DRIVER_SYNCOBJ_TIMELINE.patch
+0080-usb-dwc3-power-aw32257-enable-userspace-USB-C-OTG-ho.patch

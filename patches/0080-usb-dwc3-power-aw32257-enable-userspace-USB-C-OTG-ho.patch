@@ -1,0 +1,1027 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 22:58:50 +0100
+Subject: [PATCH 80/81] usb: dwc3, power: aw32257: enable userspace USB-C OTG
+ host switch on UMS9620
+
+Enable USB-C OTG host mode (xHCI + USB mass storage + wired USB HID
+devices) on the RG556 while keeping USB peripheral (device/gadget) as
+the strict boot default and leaving the stock vendor_boot DTB untouched:
+
+- include/linux/power/aw32257_otg.h + drivers/usb/dwc3/{core,drd}.c:
+  when CONFIG_USB_DWC3_DUAL_ROLE and CONFIG_USB_ROLE_SWITCH are enabled
+  on snps,sprd-dwc3, promote the stock DT's dr_mode="peripheral" to
+  dual-role with allow_userspace_control=true and boot default
+  USB_DR_MODE_PERIPHERAL. Make userspace role switches synchronous
+  (flush_work(&dwc->drd_work)) and verify that host (bound xHCI) or
+  device (gadget) actually initialized (using the same bound-xHCI check
+  in both setter and getter). Coordinate directly with AW32257 via
+  rg556_aw32257_set_usb_host_ready() under sw->lock (strict lock order
+  sw->lock -> aw32257_otg_reg_lock -> chip->lock): before leaving host
+  role, atomically drop host_ready and confirm 5 V boost off (refusing
+  to switch to device if boost off is unconfirmed); mark host_ready=true
+  only after xHCI is bound. Unregister the PM_SUSPEND_PREPARE notifier
+  synchronously at the start of dwc3_drd_exit() before role_sw teardown,
+  null dwc->role_sw and dwc->gadget on exit, and keep a fail-closed
+  guard in dwc3_pm_suspend().
+- drivers/power/supply/aw32257.c: add a mutex-protected, three-state
+  (0/1/error) otg_boost sysfs control coordinated with DWC3:
+  - Refuse enabling 5 V boost unless usb_host_ready is true, pm_suspending
+    and suspended are false, extcon VBUS reads strictly 0, immediate REG00
+    status shows no boost/charge active, and no prior disable is unconfirmed.
+  - Roll back with confirmed readback if enable write/readback, post-ramp
+    REG00/REG09 check, or concurrent role/PM state check fails.
+  - Never clear otg_state to OFF before REG01 (CEN|HZ), REG02 (OTG_EN=0),
+    and REG00 (BOOST=0, polling up to ~10 ms for capacitive discharge)
+    are all confirmed; report "error" in sysfs and keep retrying disable
+    in the 1 Hz monitor on any unconfirmed turn-off.
+  - Register a priority-10 PM_SUSPEND_PREPARE notifier that latches
+    pm_suspending=true (blocking concurrent sysfs boost enables until
+    PM_POST_SUSPEND) and confirms 5 V boost off strictly before DWC3's
+    priority-0 PM notifier. Initialize monitor delayed_work before
+    exposing sysfs attributes; include REG09 in registers_show().
+- arch/arm64/configs/rg556_usb_otg.config: Kconfig fragment for DWC3
+  dual-role, USB role switch, xHCI, and USB mass storage.
+
+Based on: dikeckaan/mu300-linux upstream/patches/6.18/0007-usb-dwc3-userspace-role-on-UMS9620.patch @ 833616a (GPL-2.0)
+Based on: crisazas/rgslide-linux mainline/config/rgslide-m0.config @ 8886160 (MIT)
+Based on: crisazas/rgslide-linux mainline/systemd/rgslide-mainline-usb @ 87855b3 (MIT)
+Link: https://github.com/dikeckaan/mu300-linux/blob/833616a6c03a7c0245300c5946d98ec98b09bb94/upstream/patches/6.18/0007-usb-dwc3-userspace-role-on-UMS9620.patch
+Link: https://github.com/crisazas/rgslide-linux/blob/87855b3/mainline/systemd/rgslide-mainline-usb
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Origin: derived (dikeckaan/mu300-linux @ 833616a (0007-usb-dwc3) & crisazas/rgslide-linux @ 8886160 / 87855b3 (MIT config/script reference))
+
+diff --git a/arch/arm64/configs/rg556_usb_otg.config b/arch/arm64/configs/rg556_usb_otg.config
+new file mode 100644
+index 000000000..f76b61011
+--- /dev/null
++++ b/arch/arm64/configs/rg556_usb_otg.config
+@@ -0,0 +1,11 @@
++# SPDX-License-Identifier: GPL-2.0-only
++# RG556 USB-C Dual-Role OTG Host (xHCI + USB Mass Storage), boot default remains device.
++# Based on: crisazas/rgslide-linux mainline/config/rgslide-m0.config @ 8886160 (MIT)
++# Based on: dikeckaan/mu300-linux upstream/mu300-mainline.config @ 833616a (GPL-2.0)
++
++# CONFIG_USB_DWC3_GADGET is not set
++CONFIG_USB_DWC3_DUAL_ROLE=y
++CONFIG_USB_ROLE_SWITCH=y
++CONFIG_USB_XHCI_HCD=y
++CONFIG_USB_XHCI_PLATFORM=y
++CONFIG_USB_STORAGE=m
+diff --git a/drivers/power/supply/aw32257.c b/drivers/power/supply/aw32257.c
+index 50d029f6d..08eb9e3ee 100644
+--- a/drivers/power/supply/aw32257.c
++++ b/drivers/power/supply/aw32257.c
+@@ -1,12 +1,17 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /* Copyright (C) 2021 Spreadtrum Communications Inc. (register access adapted from aw32257_charger.c). */
+ #include <linux/bitfield.h>
++#include <linux/delay.h>
+ #include <linux/extcon.h>
+ #include <linux/i2c.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
+ #include <linux/pm.h>
++#include <linux/power/aw32257_otg.h>
+ #include <linux/power_supply.h>
+ #include <linux/property.h>
++#include <linux/suspend.h>
+ #include <linux/workqueue.h>
+ 
+ #define AW32257_STATUS			0x00
+@@ -37,6 +42,8 @@
+ #define AW32257_SAFETY			0x06
+ #define AW32257_SAFE_CURRENT		GENMASK(7, 4)
+ #define AW32257_SAFE_VOLTAGE		GENMASK(3, 0)
++#define AW32257_BOOST_FAULT		0x09
++#define AW32257_BST_FAULT_MASK		GENMASK(2, 0)
+ 
+ /*
+  * RG556 PAC 1.11 battery SDP JEITA table. This first implementation
+@@ -95,13 +102,26 @@ static u8 aw32257_ichg_code(void)
+ 	return code;
+ }
+ 
++enum aw32257_otg_state {
++	AW32257_OTG_OFF = 0,
++	AW32257_OTG_ON,
++	AW32257_OTG_ERROR,
++};
++
+ struct aw32257 {
+ 	struct i2c_client *client;
+ 	struct extcon_dev *extcon;
+ 	struct power_supply *psy;
+ 	struct delayed_work monitor;
++	struct notifier_block pm_nb;
++	struct mutex lock;
+ 	int band;		/* enum rg556_band, RG556_BAND_UNKNOWN until classified */
+ 	bool fault_latched;
++	enum aw32257_otg_state otg_state;
++	bool usb_host_ready;
++	bool pm_suspending;
++	bool suspended;
++	bool stopped;
+ 	bool online;
+ 	int status;
+ 	u8 last_reg00, last_reg05;	/* for the change log */
+@@ -319,7 +339,7 @@ static void aw32257_log_state(struct aw32257 *chip, int reg00)
+ 		 reg05 & AW32257_CD_STATUS ? "HIGH (charging blocked)" : "low");
+ }
+ 
+-/* /sys/bus/i2c/devices/6-006a/registers: REG00..REG06, read only */
++/* /sys/bus/i2c/devices/6-006a/registers: REG00..REG06 + REG09, read only */
+ static ssize_t registers_show(struct device *dev, struct device_attribute *attr, char *buf)
+ {
+ 	struct i2c_client *client = to_i2c_client(dev);
+@@ -332,10 +352,250 @@ static ssize_t registers_show(struct device *dev, struct device_attribute *attr,
+ 		else
+ 			len += sysfs_emit_at(buf, len, "REG%02X=0x%02x\n", reg, val);
+ 	}
++	val = i2c_smbus_read_byte_data(client, AW32257_BOOST_FAULT);
++	if (val < 0)
++		len += sysfs_emit_at(buf, len, "REG%02X=err%d\n", AW32257_BOOST_FAULT, val);
++	else
++		len += sysfs_emit_at(buf, len, "REG%02X=0x%02x\n", AW32257_BOOST_FAULT, val);
+ 	return len;
+ }
+ static DEVICE_ATTR_RO(registers);
+ 
++static DEFINE_MUTEX(aw32257_otg_reg_lock);
++static struct aw32257 *aw32257_otg_chip;
++static bool aw32257_usb_host_ready_cached;
++
++static int aw32257_confirm_otg_off_locked(struct aw32257 *chip)
++{
++	int ret_ctrl, ret_otg, reg00 = -EIO, ret_stat, ret, attempt;
++
++	/*
++	 * Always attempt both REG01 (clear OPA_MODE, set CEN|HZ) and REG02
++	 * (clear OTG_EN pin override), then confirm REG00 BOOST == 0 (allowing
++	 * up to ~10 ms for capacitive VBUS discharge). Never report
++	 * AW32257_OTG_OFF unless all writes and readbacks succeed.
++	 */
++	ret_ctrl = aw32257_disable(chip, true);
++	ret_otg = aw32257_write_checked(chip, AW32257_VOLTAGE, AW32257_OTG_ENABLE, 0);
++	for (attempt = 0; attempt < 10; attempt++) {
++		reg00 = i2c_smbus_read_byte_data(chip->client, AW32257_STATUS);
++		if (reg00 < 0 || !(reg00 & AW32257_BOOST))
++			break;
++		if (attempt + 1 < 10)
++			usleep_range(1000, 1500);
++	}
++	if (reg00 < 0)
++		ret_stat = reg00;
++	else if (reg00 & AW32257_BOOST)
++		ret_stat = -EIO;
++	else
++		ret_stat = 0;
++
++	ret = ret_ctrl ?: (ret_otg ?: ret_stat);
++	if (ret) {
++		chip->otg_state = AW32257_OTG_ERROR;
++		chip->fault_latched = true;
++		dev_err_ratelimited(&chip->client->dev,
++				    "5 V OTG boost disable unconfirmed (ctrl=%d otg_en=%d reg00=%d)\n",
++				    ret_ctrl, ret_otg, reg00);
++		return ret;
++	}
++
++	if (chip->otg_state != AW32257_OTG_OFF)
++		dev_info(&chip->client->dev, "5 V OTG boost disabled (confirmed)\n");
++	chip->otg_state = AW32257_OTG_OFF;
++	return 0;
++}
++
++/*
++ * Called by UMS9620 DWC3 under its usb_role_switch lock (lock order is strictly
++ * sw->lock -> aw32257_otg_reg_lock -> chip->lock; aw32257 never takes sw->lock):
++ * - host_ready=false: blocks any concurrent otg_boost=1 immediately and confirms
++ *   5 V boost is off BEFORE DWC3 switches back to device role.
++ * - host_ready=true: called only after DWC3 confirmed xHCI host is bound.
++ */
++int rg556_aw32257_set_usb_host_ready(bool host_ready)
++{
++	struct aw32257 *chip;
++	int ret = 0;
++
++	mutex_lock(&aw32257_otg_reg_lock);
++	aw32257_usb_host_ready_cached = host_ready;
++	chip = aw32257_otg_chip;
++	if (chip) {
++		mutex_lock(&chip->lock);
++		chip->usb_host_ready = host_ready;
++		if (!host_ready && !chip->stopped &&
++		    chip->otg_state != AW32257_OTG_OFF) {
++			ret = aw32257_confirm_otg_off_locked(chip);
++			if (ret) {
++				WRITE_ONCE(chip->online, false);
++				WRITE_ONCE(chip->status, POWER_SUPPLY_STATUS_UNKNOWN);
++				mod_delayed_work(system_wq, &chip->monitor, HZ);
++			}
++		}
++		mutex_unlock(&chip->lock);
++	}
++	mutex_unlock(&aw32257_otg_reg_lock);
++	return ret;
++}
++
++static int aw32257_set_otg_boost_locked(struct aw32257 *chip, bool enable)
++{
++	int vbus, reg00, reg09, ret;
++
++	if (enable) {
++		if (chip->otg_state == AW32257_OTG_ON)
++			return 0;
++		if (chip->otg_state == AW32257_OTG_ERROR) {
++			dev_warn_ratelimited(&chip->client->dev,
++					     "refusing 5 V OTG boost while prior disable is unconfirmed\n");
++			return -EIO;
++		}
++		if (!chip->usb_host_ready) {
++			dev_warn_ratelimited(&chip->client->dev,
++					     "refusing 5 V OTG boost outside confirmed USB host role\n");
++			return -EINVAL;
++		}
++		vbus = extcon_get_state(chip->extcon, EXTCON_USB);
++		if (vbus < 0) {
++			dev_warn_ratelimited(&chip->client->dev,
++					     "refusing 5 V OTG boost: VBUS extcon unreadable (%d)\n",
++					     vbus);
++			return vbus;
++		}
++		if (vbus > 0) {
++			dev_warn_ratelimited(&chip->client->dev,
++					     "refusing 5 V OTG boost: external VBUS present\n");
++			return -EBUSY;
++		}
++		/* Immediate HW status check in addition to debounced extcon. */
++		reg00 = i2c_smbus_read_byte_data(chip->client, AW32257_STATUS);
++		if (reg00 < 0)
++			return reg00;
++		if ((reg00 & AW32257_BOOST) ||
++		    FIELD_GET(AW32257_CHARGE_STATE, reg00) == 1 ||
++		    FIELD_GET(AW32257_CHARGE_STATE, reg00) == 2) {
++			dev_warn_ratelimited(&chip->client->dev,
++					     "refusing 5 V OTG boost: unexpected REG00=%#04x\n",
++					     reg00);
++			return -EBUSY;
++		}
++
++		ret = aw32257_write_checked(chip, AW32257_VOLTAGE,
++					    AW32257_OTG_ENABLE, 0);
++		if (ret)
++			return ret;
++
++		ret = aw32257_write_checked(chip, AW32257_CONTROL,
++					    AW32257_CONTROL_MASK,
++					    AW32257_CHARGE_DISABLE | AW32257_BOOST_MODE);
++		if (ret) {
++			/*
++			 * The I2C write may have latched OPA_MODE=1 before
++			 * readback failed: force a confirmed rollback so the
++			 * driver never claims boost is safely off if it is not.
++			 */
++			aw32257_confirm_otg_off_locked(chip);
++			return ret;
++		}
++
++		usleep_range(5000, 10000);
++		reg00 = i2c_smbus_read_byte_data(chip->client, AW32257_STATUS);
++		reg09 = i2c_smbus_read_byte_data(chip->client, AW32257_BOOST_FAULT);
++		if (reg00 < 0 || !(reg00 & AW32257_BOOST) ||
++		    FIELD_GET(AW32257_FAULT, reg00) ||
++		    reg09 < 0 || (reg09 & AW32257_BST_FAULT_MASK)) {
++			dev_warn(&chip->client->dev,
++				 "5 V OTG boost did not confirm active (REG00=%d REG09=%d), rolling back\n",
++				 reg00, reg09);
++			aw32257_confirm_otg_off_locked(chip);
++			return reg00 < 0 ? reg00 : (reg09 < 0 ? reg09 : -EIO);
++		}
++		if (!chip->usb_host_ready || chip->pm_suspending || chip->suspended) {
++			dev_warn(&chip->client->dev,
++				 "USB role or PM state changed during boost bring-up, rolling back\n");
++			aw32257_confirm_otg_off_locked(chip);
++			return -ECANCELED;
++		}
++
++		chip->otg_state = AW32257_OTG_ON;
++		chip->band = RG556_BAND_UNKNOWN;
++		dev_info(&chip->client->dev, "5 V OTG boost enabled (confirmed)\n");
++		return 0;
++	}
++
++	return aw32257_confirm_otg_off_locked(chip);
++}
++
++/* /sys/bus/i2c/devices/6-006a/otg_boost: 0/1/error, explicit 5 V OTG host boost */
++static ssize_t otg_boost_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct aw32257 *chip = i2c_get_clientdata(to_i2c_client(dev));
++	enum aw32257_otg_state state;
++
++	mutex_lock(&chip->lock);
++	state = chip->otg_state;
++	mutex_unlock(&chip->lock);
++
++	switch (state) {
++	case AW32257_OTG_OFF:
++		return sysfs_emit(buf, "0\n");
++	case AW32257_OTG_ON:
++		return sysfs_emit(buf, "1\n");
++	default:
++		return sysfs_emit(buf, "error\n");
++	}
++}
++
++static ssize_t otg_boost_store(struct device *dev, struct device_attribute *attr,
++			       const char *buf, size_t count)
++{
++	struct aw32257 *chip = i2c_get_clientdata(to_i2c_client(dev));
++	bool enable, changed = false;
++	int ret;
++
++	ret = kstrtobool(buf, &enable);
++	if (ret)
++		return ret;
++
++	mutex_lock(&chip->lock);
++	if (chip->stopped) {
++		mutex_unlock(&chip->lock);
++		return -ENODEV;
++	}
++	if (chip->suspended || (enable && chip->pm_suspending)) {
++		mutex_unlock(&chip->lock);
++		return -EBUSY;
++	}
++
++	ret = aw32257_set_otg_boost_locked(chip, enable);
++	if (!ret) {
++		if (enable) {
++			if (chip->online || chip->status != POWER_SUPPLY_STATUS_DISCHARGING) {
++				WRITE_ONCE(chip->online, false);
++				WRITE_ONCE(chip->status, POWER_SUPPLY_STATUS_DISCHARGING);
++				changed = true;
++			}
++		}
++		mod_delayed_work(system_wq, &chip->monitor, enable ? HZ : 0);
++	} else if (chip->otg_state == AW32257_OTG_ERROR) {
++		if (chip->online || chip->status != POWER_SUPPLY_STATUS_UNKNOWN) {
++			WRITE_ONCE(chip->online, false);
++			WRITE_ONCE(chip->status, POWER_SUPPLY_STATUS_UNKNOWN);
++			changed = true;
++		}
++		mod_delayed_work(system_wq, &chip->monitor, HZ);
++	}
++	mutex_unlock(&chip->lock);
++
++	if (changed)
++		power_supply_changed(chip->psy);
++
++	return ret ?: count;
++}
++static DEVICE_ATTR_RW(otg_boost);
++
+ static int aw32257_read_status(struct aw32257 *chip)
+ {
+ 	int ret = i2c_smbus_read_byte_data(chip->client, AW32257_STATUS);
+@@ -362,11 +622,67 @@ static int aw32257_read_status(struct aw32257 *chip)
+ static void aw32257_monitor(struct work_struct *work)
+ {
+ 	struct aw32257 *chip = container_of(to_delayed_work(work), struct aw32257, monitor);
+-	int vbus = extcon_get_state(chip->extcon, EXTCON_USB);
+-	bool online = vbus > 0;
+ 	struct aw32257_target tgt;
+-	int status, ret;
++	bool online, changed = false, requeue;
++	int vbus, status, ret;
++
++	mutex_lock(&chip->lock);
++	if (chip->stopped || chip->suspended) {
++		mutex_unlock(&chip->lock);
++		return;
++	}
++
++	if (chip->otg_state == AW32257_OTG_ERROR) {
++		aw32257_confirm_otg_off_locked(chip);
++		online = false;
++		status = POWER_SUPPLY_STATUS_UNKNOWN;
++		goto publish;
++	}
++
++	if (chip->otg_state == AW32257_OTG_ON) {
++		int reg00, reg09;
++
++		if (!chip->usb_host_ready) {
++			dev_info(&chip->client->dev,
++				 "USB role left host, disabling 5 V OTG boost\n");
++			ret = aw32257_confirm_otg_off_locked(chip);
++			online = false;
++			status = ret ? POWER_SUPPLY_STATUS_UNKNOWN :
++				       POWER_SUPPLY_STATUS_DISCHARGING;
++			goto publish;
++		}
++
++		/*
++		 * Note: on RG556, extcon-usb-gpio samples the PMIC VBUS_DET EIC
++		 * on the same physical USB-C VBUS rail driven by AW32257 boost,
++		 * so it cannot distinguish self-sourced vs external 5 V while
++		 * boost is active. Watch REG00 (BOOST + FAULT/VBUS-OVP) and
++		 * REG09 (BST_FAULT), failing closed on any I2C read error.
++		 */
++		reg00 = i2c_smbus_read_byte_data(chip->client, AW32257_STATUS);
++		reg09 = i2c_smbus_read_byte_data(chip->client, AW32257_BOOST_FAULT);
++
++		if (reg00 >= 0)
++			aw32257_log_state(chip, reg00);
++		if (reg00 < 0 || !(reg00 & AW32257_BOOST) ||
++		    FIELD_GET(AW32257_FAULT, reg00) ||
++		    reg09 < 0 || (reg09 & AW32257_BST_FAULT_MASK)) {
++			dev_warn(&chip->client->dev,
++				 "5 V OTG boost fault, dropout, or I2C error (REG00=%d REG09=%d), disabling boost\n",
++				 reg00, reg09);
++			ret = aw32257_confirm_otg_off_locked(chip);
++			online = false;
++			status = ret ? POWER_SUPPLY_STATUS_UNKNOWN :
++				       POWER_SUPPLY_STATUS_DISCHARGING;
++			goto publish;
++		}
++		online = false;
++		status = POWER_SUPPLY_STATUS_DISCHARGING;
++		goto publish;
++	}
+ 
++	vbus = extcon_get_state(chip->extcon, EXTCON_USB);
++	online = vbus > 0;
+ 	status = online ? POWER_SUPPLY_STATUS_NOT_CHARGING : POWER_SUPPLY_STATUS_DISCHARGING;
+ 	if (vbus < 0)
+ 		status = POWER_SUPPLY_STATUS_UNKNOWN;
+@@ -405,9 +721,15 @@ static void aw32257_monitor(struct work_struct *work)
+ 	if (online != chip->online || status != chip->status) {
+ 		WRITE_ONCE(chip->online, online);
+ 		WRITE_ONCE(chip->status, status);
+-		power_supply_changed(chip->psy);
++		changed = true;
+ 	}
+-	schedule_delayed_work(&chip->monitor, HZ);
++	requeue = !chip->stopped && !chip->suspended;
++	mutex_unlock(&chip->lock);
++
++	if (changed)
++		power_supply_changed(chip->psy);
++	if (requeue)
++		schedule_delayed_work(&chip->monitor, HZ);
+ }
+ 
+ static enum power_supply_property aw32257_properties[] = {
+@@ -442,12 +764,63 @@ static const struct power_supply_desc aw32257_desc = {
+ 
+ static struct attribute *aw32257_dbg_attrs[] = {
+ 	&dev_attr_registers.attr,
++	&dev_attr_otg_boost.attr,
+ 	NULL
+ };
+ static const struct attribute_group aw32257_dbg_group = {
+ 	.attrs = aw32257_dbg_attrs,
+ };
+ 
++static int aw32257_pm_notifier(struct notifier_block *nb, unsigned long action, void *data)
++{
++	struct aw32257 *chip = container_of(nb, struct aw32257, pm_nb);
++	int ret = 0;
++
++	if (action == PM_POST_SUSPEND || action == PM_POST_HIBERNATION) {
++		mutex_lock(&chip->lock);
++		chip->pm_suspending = false;
++		mutex_unlock(&chip->lock);
++		return NOTIFY_DONE;
++	}
++
++	if (action != PM_SUSPEND_PREPARE && action != PM_HIBERNATION_PREPARE)
++		return NOTIFY_DONE;
++
++	/*
++	 * Runs at priority 10 (strictly before DWC3's priority-0 PM notifier
++	 * and before freeze_kernel_threads()). Latch pm_suspending=true under
++	 * chip->lock so no concurrent sysfs writer can re-enable 5 V boost
++	 * between this notifier and DWC3's role switch to device.
++	 */
++	mutex_lock(&chip->lock);
++	chip->pm_suspending = true;
++	if (!chip->stopped && chip->otg_state != AW32257_OTG_OFF)
++		ret = aw32257_confirm_otg_off_locked(chip);
++	mutex_unlock(&chip->lock);
++
++	if (ret) {
++		dev_err(&chip->client->dev,
++			"aborting suspend: cannot confirm 5 V OTG boost off: %d\n", ret);
++		return notifier_from_errno(ret);
++	}
++	return NOTIFY_DONE;
++}
++
++static void aw32257_pm_unregister(void *data)
++{
++	unregister_pm_notifier(data);
++}
++
++static void aw32257_otg_chip_unregister(void *data)
++{
++	struct aw32257 *chip = data;
++
++	mutex_lock(&aw32257_otg_reg_lock);
++	if (aw32257_otg_chip == chip)
++		aw32257_otg_chip = NULL;
++	mutex_unlock(&aw32257_otg_reg_lock);
++}
++
+ static int aw32257_probe(struct i2c_client *client)
+ {
+ 	struct device *dev = &client->dev;
+@@ -476,6 +849,7 @@ static int aw32257_probe(struct i2c_client *client)
+ 		return -ENOMEM;
+ 
+ 	chip->client = client;
++	mutex_init(&chip->lock);
+ 	chip->status = POWER_SUPPLY_STATUS_UNKNOWN;
+ 	chip->band = RG556_BAND_UNKNOWN;
+ 	ret = aw32257_disable(chip, false);
+@@ -499,10 +873,29 @@ static int aw32257_probe(struct i2c_client *client)
+ 	chip->last_reg00 = 0xff;
+ 	chip->last_reg05 = 0xff;
+ 	chip->last_reg06 = -1;
++	INIT_DELAYED_WORK(&chip->monitor, aw32257_monitor);
++
++	mutex_lock(&aw32257_otg_reg_lock);
++	chip->usb_host_ready = aw32257_usb_host_ready_cached;
++	aw32257_otg_chip = chip;
++	mutex_unlock(&aw32257_otg_reg_lock);
++	ret = devm_add_action_or_reset(dev, aw32257_otg_chip_unregister, chip);
++	if (ret)
++		return ret;
++
++	chip->pm_nb.notifier_call = aw32257_pm_notifier;
++	chip->pm_nb.priority = 10;
++	ret = register_pm_notifier(&chip->pm_nb);
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot register PM notifier\n");
++	ret = devm_add_action_or_reset(dev, aw32257_pm_unregister, &chip->pm_nb);
++	if (ret)
++		return ret;
++
+ 	ret = devm_device_add_group(dev, &aw32257_dbg_group);
+ 	if (ret)
+ 		dev_warn(dev, "no registers attribute: %d\n", ret);
+-	INIT_DELAYED_WORK(&chip->monitor, aw32257_monitor);
++
+ 	schedule_delayed_work(&chip->monitor, 0);
+ 
+ 	dev_info(dev, "charging %s, %u mA, 4.34 V, termination 124 mA\n",
+@@ -516,13 +909,23 @@ static int aw32257_suspend(struct device *dev)
+ 	struct aw32257 *chip = i2c_get_clientdata(to_i2c_client(dev));
+ 	int ret;
+ 
++	mutex_lock(&chip->lock);
++	chip->suspended = true;
++	mutex_unlock(&chip->lock);
++
+ 	cancel_delayed_work_sync(&chip->monitor);
+-	ret = aw32257_disable(chip, true);
++
++	mutex_lock(&chip->lock);
++	ret = aw32257_confirm_otg_off_locked(chip);
+ 	chip->band = RG556_BAND_UNKNOWN;
+ 	if (ret) {
+ 		chip->fault_latched = true;
+-		schedule_delayed_work(&chip->monitor, 0);
++		chip->suspended = false;
+ 	}
++	mutex_unlock(&chip->lock);
++
++	if (ret)
++		schedule_delayed_work(&chip->monitor, 0);
+ 	return ret;
+ }
+ 
+@@ -530,6 +933,10 @@ static int aw32257_resume(struct device *dev)
+ {
+ 	struct aw32257 *chip = i2c_get_clientdata(to_i2c_client(dev));
+ 
++	mutex_lock(&chip->lock);
++	chip->suspended = false;
++	mutex_unlock(&chip->lock);
++
+ 	schedule_delayed_work(&chip->monitor, 0);
+ 	return 0;
+ }
+@@ -538,8 +945,15 @@ static void aw32257_stop(struct i2c_client *client)
+ {
+ 	struct aw32257 *chip = i2c_get_clientdata(client);
+ 
++	mutex_lock(&chip->lock);
++	chip->stopped = true;
++	mutex_unlock(&chip->lock);
++
+ 	cancel_delayed_work_sync(&chip->monitor);
+-	aw32257_disable(chip, true);
++
++	mutex_lock(&chip->lock);
++	aw32257_confirm_otg_off_locked(chip);
++	mutex_unlock(&chip->lock);
+ }
+ 
+ static void aw32257_shutdown(struct i2c_client *client)
+@@ -549,8 +963,10 @@ static void aw32257_shutdown(struct i2c_client *client)
+ 
+ 	aw32257_stop(client);
+ 
+-	/* Clear the OTG pin override before the PMIC cuts system power. */
+-	ret = aw32257_write_checked(chip, AW32257_VOLTAGE, AW32257_OTG_ENABLE, 0);
++	/* Ensure both boost and OTG pin override are confirmed off before PMIC cuts power. */
++	mutex_lock(&chip->lock);
++	ret = chip->otg_state == AW32257_OTG_OFF ? 0 : aw32257_confirm_otg_off_locked(chip);
++	mutex_unlock(&chip->lock);
+ 	if (ret)
+ 		dev_err(&client->dev, "cannot confirm OTG disabled at shutdown: %d\n", ret);
+ }
+diff --git a/drivers/usb/dwc3/core.c b/drivers/usb/dwc3/core.c
+index 41a91ecd7..2a44f7c72 100644
+--- a/drivers/usb/dwc3/core.c
++++ b/drivers/usb/dwc3/core.c
+@@ -84,6 +84,10 @@ static int dwc3_get_dr_mode(struct dwc3 *dwc)
+ 			mode = USB_DR_MODE_HOST;
+ 		else if (IS_ENABLED(CONFIG_USB_DWC3_GADGET))
+ 			mode = USB_DR_MODE_PERIPHERAL;
++		else if (IS_ENABLED(CONFIG_USB_DWC3_DUAL_ROLE) &&
++			 IS_ENABLED(CONFIG_USB_ROLE_SWITCH) &&
++			 of_device_is_compatible(dev->of_node, "snps,sprd-dwc3"))
++			mode = USB_DR_MODE_OTG;
+ 
+ 		/*
+ 		 * DWC_usb31 and DWC_usb3 v3.30a and higher do not support OTG
+@@ -92,15 +96,20 @@ static int dwc3_get_dr_mode(struct dwc3 *dwc)
+ 		 */
+ 		if (mode == USB_DR_MODE_OTG && !dwc->edev &&
+ 		    (!IS_ENABLED(CONFIG_USB_ROLE_SWITCH) ||
+-		     !device_property_read_bool(dwc->dev, "usb-role-switch")) &&
++		     (!device_property_read_bool(dwc->dev, "usb-role-switch") &&
++		      !of_device_is_compatible(dev->of_node, "snps,sprd-dwc3"))) &&
+ 		    !DWC3_VER_IS_PRIOR(DWC3, 330A))
+ 			mode = USB_DR_MODE_PERIPHERAL;
+ 	}
+ 
+ 	if (mode != dwc->dr_mode) {
+-		dev_warn(dev,
+-			 "Configuration mismatch. dr_mode forced to %s\n",
+-			 mode == USB_DR_MODE_HOST ? "host" : "gadget");
++		if (mode == USB_DR_MODE_OTG &&
++		    of_device_is_compatible(dev->of_node, "snps,sprd-dwc3"))
++			dev_info(dev, "UMS9620 DWC3: enabling userspace dual-role switch (boot default: device)\n");
++		else
++			dev_warn(dev,
++				 "Configuration mismatch. dr_mode forced to %s\n",
++				 mode == USB_DR_MODE_HOST ? "host" : "gadget");
+ 
+ 		dwc->dr_mode = mode;
+ 	}
+@@ -194,6 +203,7 @@ static void __dwc3_set_mode(struct work_struct *work)
+ 		break;
+ 	case DWC3_GCTL_PRTCAP_DEVICE:
+ 		dwc3_gadget_exit(dwc);
++		dwc->gadget = NULL;
+ 		dwc3_event_buffers_cleanup(dwc);
+ 		break;
+ 	case DWC3_GCTL_PRTCAP_OTG:
+@@ -242,6 +252,12 @@ static void __dwc3_set_mode(struct work_struct *work)
+ 		ret = dwc3_host_init(dwc);
+ 		if (ret) {
+ 			dev_err(dwc->dev, "failed to initialize host\n");
++			if (of_device_is_compatible(dwc->dev->of_node, "snps,sprd-dwc3")) {
++				spin_lock_irqsave(&dwc->lock, flags);
++				dwc->xhci = NULL;
++				dwc->current_dr_role = 0;
++				spin_unlock_irqrestore(&dwc->lock, flags);
++			}
+ 		} else {
+ 			if (dwc->usb2_phy)
+ 				otg_set_vbus(dwc->usb2_phy->otg, true);
+@@ -269,8 +285,14 @@ static void __dwc3_set_mode(struct work_struct *work)
+ 		phy_set_mode(dwc->usb3_generic_phy[0], PHY_MODE_USB_DEVICE);
+ 
+ 		ret = dwc3_gadget_init(dwc);
+-		if (ret)
++		if (ret) {
+ 			dev_err(dwc->dev, "failed to initialize peripheral\n");
++			if (of_device_is_compatible(dwc->dev->of_node, "snps,sprd-dwc3")) {
++				spin_lock_irqsave(&dwc->lock, flags);
++				dwc->current_dr_role = 0;
++				spin_unlock_irqrestore(&dwc->lock, flags);
++			}
++		}
+ 		break;
+ 	case DWC3_GCTL_PRTCAP_OTG:
+ 		dwc3_otg_init(dwc);
+@@ -2713,6 +2735,14 @@ int dwc3_pm_suspend(struct dwc3 *dwc)
+ 	struct device *dev = dwc->dev;
+ 	int		ret;
+ 
++	if (of_device_is_compatible(dev->of_node, "snps,sprd-dwc3") &&
++	    dwc->dr_mode == USB_DR_MODE_OTG &&
++	    dwc->current_dr_role != DWC3_GCTL_PRTCAP_DEVICE) {
++		dev_err(dev, "UMS9620 DWC3: refusing suspend outside device role (%u)\n",
++			dwc->current_dr_role);
++		return -EBUSY;
++	}
++
+ 	ret = dwc3_suspend_common(dwc, PMSG_SUSPEND);
+ 	if (ret)
+ 		return ret;
+diff --git a/drivers/usb/dwc3/drd.c b/drivers/usb/dwc3/drd.c
+index b229fb1fd..8195a4486 100644
+--- a/drivers/usb/dwc3/drd.c
++++ b/drivers/usb/dwc3/drd.c
+@@ -8,9 +8,12 @@
+  */
+ 
+ #include <linux/extcon.h>
++#include <linux/of.h>
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
++#include <linux/power/aw32257_otg.h>
+ #include <linux/property.h>
++#include <linux/suspend.h>
+ 
+ #include "debug.h"
+ #include "core.h"
+@@ -464,6 +467,45 @@ static int dwc3_usb_role_switch_set(struct usb_role_switch *sw,
+ 		break;
+ 	}
+ 
++	if (of_device_is_compatible(dwc->dev->of_node, "snps,sprd-dwc3")) {
++		bool ok;
++		int ret;
++
++		/*
++		 * Before leaving host role, atomically drop usb_host_ready and
++		 * confirm AW32257 5 V OTG boost is off. If boost cannot be
++		 * confirmed off, refuse switching back to device mode.
++		 */
++		if (mode != DWC3_GCTL_PRTCAP_HOST) {
++			ret = rg556_aw32257_set_usb_host_ready(false);
++			if (ret) {
++				dev_err(dwc->dev,
++					"UMS9620 DWC3: refusing role switch while 5 V OTG boost off is unconfirmed (%d)\n",
++					ret);
++				return ret;
++			}
++		}
++
++		dwc3_pre_set_role(dwc, role);
++		dwc3_set_mode(dwc, mode);
++		flush_work(&dwc->drd_work);
++
++		mutex_lock(&dwc->mutex);
++		ok = (dwc->current_dr_role == mode);
++		if (ok && mode == DWC3_GCTL_PRTCAP_HOST)
++			ok = dwc->xhci && device_is_bound(&dwc->xhci->dev);
++		else if (ok && mode == DWC3_GCTL_PRTCAP_DEVICE)
++			ok = dwc->gadget != NULL;
++		mutex_unlock(&dwc->mutex);
++
++		if (mode == DWC3_GCTL_PRTCAP_HOST)
++			rg556_aw32257_set_usb_host_ready(ok);
++
++		if (!ok)
++			return -EIO;
++		return 0;
++	}
++
+ 	dwc3_pre_set_role(dwc, role);
+ 	dwc3_set_mode(dwc, mode);
+ 	return 0;
+@@ -478,16 +520,21 @@ static enum usb_role dwc3_usb_role_switch_get(struct usb_role_switch *sw)
+ 	spin_lock_irqsave(&dwc->lock, flags);
+ 	switch (dwc->current_dr_role) {
+ 	case DWC3_GCTL_PRTCAP_HOST:
+-		role = USB_ROLE_HOST;
++		role = (!of_device_is_compatible(dwc->dev->of_node, "snps,sprd-dwc3") ||
++			(dwc->xhci && device_is_bound(&dwc->xhci->dev))) ?
++			USB_ROLE_HOST : USB_ROLE_NONE;
+ 		break;
+ 	case DWC3_GCTL_PRTCAP_DEVICE:
+-		role = USB_ROLE_DEVICE;
++		role = (!of_device_is_compatible(dwc->dev->of_node, "snps,sprd-dwc3") ||
++			dwc->gadget) ? USB_ROLE_DEVICE : USB_ROLE_NONE;
+ 		break;
+ 	case DWC3_GCTL_PRTCAP_OTG:
+ 		role = dwc->current_otg_role;
+ 		break;
+ 	default:
+-		if (dwc->role_switch_default_mode == USB_DR_MODE_HOST)
++		if (of_device_is_compatible(dwc->dev->of_node, "snps,sprd-dwc3"))
++			role = USB_ROLE_NONE;
++		else if (dwc->role_switch_default_mode == USB_DR_MODE_HOST)
+ 			role = USB_ROLE_HOST;
+ 		else
+ 			role = USB_ROLE_DEVICE;
+@@ -497,6 +544,76 @@ static enum usb_role dwc3_usb_role_switch_get(struct usb_role_switch *sw)
+ 	return role;
+ }
+ 
++struct dwc3_sprd_pm {
++	struct dwc3 *dwc;
++	struct notifier_block nb;
++};
++
++static DEFINE_MUTEX(dwc3_sprd_pm_lock);
++static struct dwc3_sprd_pm *dwc3_sprd_pm_active;
++
++static int dwc3_sprd_pm_notifier(struct notifier_block *nb,
++				 unsigned long action, void *data)
++{
++	struct dwc3_sprd_pm *spm = container_of(nb, struct dwc3_sprd_pm, nb);
++	struct dwc3 *dwc = spm->dwc;
++	int ret;
++
++	if (action != PM_SUSPEND_PREPARE && action != PM_HIBERNATION_PREPARE)
++		return NOTIFY_DONE;
++
++	if (dwc->dr_mode != USB_DR_MODE_OTG ||
++	    dwc->current_dr_role == DWC3_GCTL_PRTCAP_DEVICE)
++		return NOTIFY_DONE;
++
++	/*
++	 * Runs before freeze_kernel_threads() and dpm_prepare(), and at lower
++	 * priority (0) than aw32257's PM notifier (10). usb_role_switch_set_role
++	 * also re-verifies AW32257 boost off under sw->lock before switching.
++	 */
++	if (dwc->role_sw) {
++		ret = usb_role_switch_set_role(dwc->role_sw, USB_ROLE_DEVICE);
++	} else {
++		ret = rg556_aw32257_set_usb_host_ready(false);
++		if (!ret) {
++			dwc3_set_mode(dwc, DWC3_GCTL_PRTCAP_DEVICE);
++			flush_work(&dwc->drd_work);
++			ret = (dwc->current_dr_role == DWC3_GCTL_PRTCAP_DEVICE &&
++			       dwc->gadget) ? 0 : -EIO;
++		}
++	}
++	if (ret) {
++		dev_err(dwc->dev,
++			"UMS9620 DWC3: failed to switch to device role before suspend: %d\n",
++			ret);
++		return notifier_from_errno(ret);
++	}
++
++	return NOTIFY_DONE;
++}
++
++static void dwc3_sprd_pm_exit(struct dwc3 *dwc)
++{
++	struct dwc3_sprd_pm *spm = NULL;
++
++	mutex_lock(&dwc3_sprd_pm_lock);
++	if (dwc3_sprd_pm_active && dwc3_sprd_pm_active->dwc == dwc) {
++		spm = dwc3_sprd_pm_active;
++		dwc3_sprd_pm_active = NULL;
++	}
++	mutex_unlock(&dwc3_sprd_pm_lock);
++
++	if (spm) {
++		unregister_pm_notifier(&spm->nb);
++		rg556_aw32257_set_usb_host_ready(false);
++	}
++}
++
++static void dwc3_sprd_pm_unregister(void *data)
++{
++	dwc3_sprd_pm_exit(data);
++}
++
+ static int dwc3_setup_role_switch(struct dwc3 *dwc)
+ {
+ 	struct usb_role_switch_desc dwc3_role_switch = {NULL};
+@@ -515,15 +632,59 @@ static int dwc3_setup_role_switch(struct dwc3 *dwc)
+ 	dwc3_role_switch.set = dwc3_usb_role_switch_set;
+ 	dwc3_role_switch.get = dwc3_usb_role_switch_get;
+ 	dwc3_role_switch.driver_data = dwc;
++	/*
++	 * UMS9620: no mainline Type-C port controller tells DWC3 what is
++	 * attached, so expose /sys/class/usb_role/<dev>-role-switch/role to
++	 * userspace while keeping peripheral (device) as the boot default.
++	 */
++	if (of_device_is_compatible(dwc->dev->of_node, "snps,sprd-dwc3"))
++		dwc3_role_switch.allow_userspace_control = true;
+ 	dwc->role_sw = usb_role_switch_register(dwc->dev, &dwc3_role_switch);
+ 	if (IS_ERR(dwc->role_sw))
+ 		return PTR_ERR(dwc->role_sw);
+ 
++	if (of_device_is_compatible(dwc->dev->of_node, "snps,sprd-dwc3")) {
++		struct dwc3_sprd_pm *spm;
++		int ret;
++
++		spm = devm_kzalloc(dwc->dev, sizeof(*spm), GFP_KERNEL);
++		if (!spm) {
++			usb_role_switch_unregister(dwc->role_sw);
++			dwc->role_sw = NULL;
++			return -ENOMEM;
++		}
++		spm->dwc = dwc;
++		spm->nb.notifier_call = dwc3_sprd_pm_notifier;
++		spm->nb.priority = 0;
++		mutex_lock(&dwc3_sprd_pm_lock);
++		dwc3_sprd_pm_active = spm;
++		mutex_unlock(&dwc3_sprd_pm_lock);
++		ret = register_pm_notifier(&spm->nb);
++		if (ret) {
++			mutex_lock(&dwc3_sprd_pm_lock);
++			if (dwc3_sprd_pm_active == spm)
++				dwc3_sprd_pm_active = NULL;
++			mutex_unlock(&dwc3_sprd_pm_lock);
++			usb_role_switch_unregister(dwc->role_sw);
++			dwc->role_sw = NULL;
++			return ret;
++		}
++		ret = devm_add_action_or_reset(dwc->dev, dwc3_sprd_pm_unregister,
++					       dwc);
++		if (ret) {
++			usb_role_switch_unregister(dwc->role_sw);
++			dwc->role_sw = NULL;
++			return ret;
++		}
++		rg556_aw32257_set_usb_host_ready(false);
++	}
++
+ 	if (dwc->dev->of_node) {
+ 		/* populate connector entry */
+ 		int ret = devm_of_platform_populate(dwc->dev);
+ 
+ 		if (ret) {
++			dwc3_sprd_pm_exit(dwc);
+ 			usb_role_switch_unregister(dwc->role_sw);
+ 			dwc->role_sw = NULL;
+ 			dev_err(dwc->dev, "DWC3 platform devices creation failed: %i\n", ret);
+@@ -536,6 +697,7 @@ static int dwc3_setup_role_switch(struct dwc3 *dwc)
+ #else
+ #define ROLE_SWITCH 0
+ #define dwc3_setup_role_switch(x) 0
++static inline void dwc3_sprd_pm_exit(struct dwc3 *dwc) { }
+ #endif
+ 
+ int dwc3_drd_init(struct dwc3 *dwc)
+@@ -543,7 +705,8 @@ int dwc3_drd_init(struct dwc3 *dwc)
+ 	int ret, irq;
+ 
+ 	if (ROLE_SWITCH &&
+-	    device_property_read_bool(dwc->dev, "usb-role-switch"))
++	    (device_property_read_bool(dwc->dev, "usb-role-switch") ||
++	     of_device_is_compatible(dwc->dev->of_node, "snps,sprd-dwc3")))
+ 		return dwc3_setup_role_switch(dwc);
+ 
+ 	if (dwc->edev) {
+@@ -592,8 +755,13 @@ void dwc3_drd_exit(struct dwc3 *dwc)
+ {
+ 	unsigned long flags;
+ 
+-	if (dwc->role_sw)
++	/* Unregister PM notifier synchronously BEFORE role_sw and drd_work teardown. */
++	dwc3_sprd_pm_exit(dwc);
++
++	if (dwc->role_sw) {
+ 		usb_role_switch_unregister(dwc->role_sw);
++		dwc->role_sw = NULL;
++	}
+ 
+ 	if (dwc->edev)
+ 		extcon_unregister_notifier(dwc->edev, EXTCON_USB_HOST,
+@@ -608,6 +776,7 @@ void dwc3_drd_exit(struct dwc3 *dwc)
+ 		break;
+ 	case DWC3_GCTL_PRTCAP_DEVICE:
+ 		dwc3_gadget_exit(dwc);
++		dwc->gadget = NULL;
+ 		dwc3_event_buffers_cleanup(dwc);
+ 		break;
+ 	case DWC3_GCTL_PRTCAP_OTG:
+diff --git a/include/linux/power/aw32257_otg.h b/include/linux/power/aw32257_otg.h
+new file mode 100644
+index 000000000..b047173a1
+--- /dev/null
++++ b/include/linux/power/aw32257_otg.h
+@@ -0,0 +1,16 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_POWER_AW32257_OTG_H
++#define _LINUX_POWER_AW32257_OTG_H
++
++#include <linux/types.h>
++
++#if IS_ENABLED(CONFIG_CHARGER_AW32257)
++int rg556_aw32257_set_usb_host_ready(bool host_ready);
++#else
++static inline int rg556_aw32257_set_usb_host_ready(bool host_ready)
++{
++	return 0;
++}
++#endif
++
++#endif /* _LINUX_POWER_AW32257_OTG_H */
