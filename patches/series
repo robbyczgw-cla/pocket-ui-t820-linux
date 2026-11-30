@@ -64,3 +64,4 @@
 0064-ASoC-sprd-vendor-vbc-keep-AUDCP-on-across-system-sle.patch
 0065-ASoC-sprd-vendor-UMS9620-PMU-offsets-for-the-AGDSP-s.patch
 0066-wifi-sc23xx-sdiohal-keep-the-SDIO-bus-untouched-acro.patch
+0067-wifi-sdiohal-park-RX-while-the-SDIO-bus-is-suspended.patch
