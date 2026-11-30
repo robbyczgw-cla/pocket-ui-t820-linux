@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rgslide-linux <dev@rgslide-linux>
+Date: Sun, 29 Nov 2026 22:56:40 +0100
+Subject: [PATCH 79/81] drm/panfrost: advertise DRIVER_SYNCOBJ_TIMELINE
+
+DRM core implements drm_syncobj timeline ioctls generically for drivers
+advertising DRIVER_SYNCOBJ. Advertise DRIVER_SYNCOBJ_TIMELINE on
+Panfrost so explicit Wayland syncobj timelines
+(wp_linux_drm_syncobj_manager_v1) and Vulkan/PanVK timeline semaphore
+paths do not fail with -EOPNOTSUPP.
+
+Based on: crisazas/rgslide-linux mainline/patches/common/0011-drm-panfrost-enable-syncobj-timeline.patch @ c062085 (MIT upstream patch; modifies GPL-2.0 Linux Panfrost driver)
+Link: https://github.com/crisazas/rgslide-linux/blob/c062085/mainline/patches/common/0011-drm-panfrost-enable-syncobj-timeline.patch
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Origin: ported (crisazas/rgslide-linux @ c062085 (0011-drm-panfrost-enable-syncobj-timeline.patch, MIT upstream patch))
+
+diff --git a/drivers/gpu/drm/panfrost/panfrost_drv.c b/drivers/gpu/drm/panfrost/panfrost_drv.c
+index a31c5395d..4a4b07204 100644
+--- a/drivers/gpu/drm/panfrost/panfrost_drv.c
++++ b/drivers/gpu/drm/panfrost/panfrost_drv.c
+@@ -703,7 +703,8 @@ static void panfrost_debugfs_init(struct drm_minor *minor)
+  * - 1.4 - adds SET_LABEL_BO
+  */
+ static const struct drm_driver panfrost_drm_driver = {
+-	.driver_features	= DRIVER_RENDER | DRIVER_GEM | DRIVER_SYNCOBJ,
++	.driver_features	= DRIVER_RENDER | DRIVER_GEM | DRIVER_SYNCOBJ |
++				  DRIVER_SYNCOBJ_TIMELINE,
+ 	.open			= panfrost_open,
+ 	.postclose		= panfrost_postclose,
+ 	.show_fdinfo		= panfrost_show_fdinfo,
