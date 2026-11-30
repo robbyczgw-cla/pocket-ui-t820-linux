@@ -1,0 +1,470 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 22:56:25 +0100
+Subject: [PATCH 78/81] Input: rg556-singleadc - bridge native FF_RUMBLE to
+ UMP9620 PMIC vibrator
+
+Expose EV_FF / FF_RUMBLE via input_ff_create_memless() directly on the
+retrogame_joypad input device by looking up the stock UMP9620/SC2730
+vibrator DT node (vibrator@2390) and toggling its LDO power-down bits
+(BIT(13) | BIT(14)) through the parent SPI PMIC regmap.
+
+Hardening over the reference implementation:
+- Rumble is strictly optional and never blocks or defers the built-in
+  gamepad probe: missing vibrator platform device, missing PMIC regmap,
+  probe-time regmap failure, or input_ff_create_memless() failure degrade
+  cleanly without registering EV_FF/FF_RUMBLE while base joypad input
+  continues. If probe-time initial stop cannot be confirmed, keep
+  vibra_regmap and devres cleanup active with vibra_on=true so delayed-work
+  retries, suspend, and shutdown keep trying to confirm motor off.
+- Verify regmap_update_bits() with an explicit regmap_read() readback of
+  BIT(13) | BIT(14); keep vibra_on conservatively true on any transport or
+  readback mismatch and retry via delayed_work (bounded retries).
+- Refuse to claim vibrator@2390 if CONFIG_INPUT_SC27XX_VIBRA is enabled
+  or another driver is already bound (companion Kconfig fragment
+  disables CONFIG_INPUT_SC27XX_VIBRA for exclusive ownership).
+- Register devm cleanup before input_register_device() so devres LIFO
+  unregisters the input device (flushing FF effects) before cancelling
+  delayed work, forcing the motor off with retries, and dropping the
+  PMIC parent ref.
+- Stop the motor with confirmed readback retries on suspend (failing
+  suspend if motor off cannot be confirmed) and in platform .shutdown().
+- Log the stock LDO_VDDVIB voltage selector (reg & 0xff) once at probe
+  and provide read-only boot parameter rg556_singleadc_joypad.rumble=0.
+
+Based on: crisazas/rgslide-linux mainline/modules/rgslide_joypad/rgslide_joypad.c @ 87855b3 (GPL-2.0)
+Based on: Linux 6.18.55 drivers/input/misc/sc27xx-vibra.c @ 66c0f3b1b + UMP9620 bits @ 047932f35 (GPL-2.0)
+Link: https://github.com/crisazas/rgslide-linux/blob/87855b3/mainline/modules/rgslide_joypad/rgslide_joypad.c
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Origin: derived (crisazas/rgslide-linux @ 87855b3 (rgslide_joypad.c) & Linux 6.18.55 sc27xx-vibra.c)
+
+diff --git a/arch/arm64/configs/rg556_joypad_rumble.config b/arch/arm64/configs/rg556_joypad_rumble.config
+new file mode 100644
+index 000000000..a7af5cdd6
+--- /dev/null
++++ b/arch/arm64/configs/rg556_joypad_rumble.config
+@@ -0,0 +1,7 @@
++# SPDX-License-Identifier: GPL-2.0-only
++# Disable standalone sc27xx-vibra so rg556-singleadc-joypad has exclusive
++# ownership of UMP9620 vibrator@2390 for native FF_RUMBLE on retrogame_joypad.
++# Based on: crisazas/rgslide-linux mainline/modules/rgslide_joypad/rgslide_joypad.c @ 87855b3 (GPL-2.0)
++
++# CONFIG_INPUT_SC27XX_VIBRA is not set
++CONFIG_INPUT_FF_MEMLESS=y
+diff --git a/drivers/input/joystick/Kconfig b/drivers/input/joystick/Kconfig
+index 9dec1a11a..fc1167609 100644
+--- a/drivers/input/joystick/Kconfig
++++ b/drivers/input/joystick/Kconfig
+@@ -436,6 +436,7 @@ config JOYSTICK_RG556_MCU
+ config JOYSTICK_RG556_SINGLEADC
+ 	tristate "Anbernic RG556 singleadc-joypad (GPIO buttons, stick rails, optional ADC mux)"
+ 	depends on IIO && GPIOLIB && OF
++	select INPUT_FF_MEMLESS
+ 	help
+ 	  Say Y here to support the stock singleadc-joypad DT node on the
+ 	  Anbernic RG556 (power rails for the analog sticks, 18 GPIO buttons
+diff --git a/drivers/input/joystick/rg556-singleadc-joypad.c b/drivers/input/joystick/rg556-singleadc-joypad.c
+index b3e1646e4..a617a11c2 100644
+--- a/drivers/input/joystick/rg556-singleadc-joypad.c
++++ b/drivers/input/joystick/rg556-singleadc-joypad.c
+@@ -14,21 +14,26 @@
+  *    for aftermarket Hall / GuliKit TMR sticks.
+  */
+ 
++#include <linux/bits.h>
+ #include <linux/delay.h>
+ #include <linux/gpio/consumer.h>
+ #include <linux/iio/consumer.h>
+ #include <linux/input.h>
+ #include <linux/input/rg556-joypad.h>
++#include <linux/jiffies.h>
+ #include <linux/math.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/of_gpio.h>
++#include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm.h>
+ #include <linux/property.h>
++#include <linux/regmap.h>
+ #include <linux/regulator/consumer.h>
++#include <linux/workqueue.h>
+ 
+ #define SINGLEADC_MAX_AXES		6
+ #define SINGLEADC_NUM_PWR_CTLS		5
+@@ -44,6 +49,13 @@
+ #define RG556_TRIG_DOWN			(SINGLEADC_TRIG_MAX / 2)	/* 50 % */
+ #define RG556_TRIG_UP			(SINGLEADC_TRIG_MAX * 2 / 5)	/* 40 % */
+ 
++/* UMP9620 / SC2730 PMIC vibrator LDO power-down bits (matches sc27xx-vibra.c) */
++#define UMP9620_LDO_VIBR_PD		BIT(13)
++#define UMP9620_SLP_LDOVIBR_PD		BIT(14)
++#define SINGLEADC_VIBRA_STOP_RETRIES	3
++#define SINGLEADC_VIBRA_WORK_RETRIES	20
++#define SINGLEADC_VIBRA_RETRY_MS	100
++
+ static bool use_adc_mux;
+ module_param(use_adc_mux, bool, 0444);
+ MODULE_PARM_DESC(use_adc_mux,
+@@ -69,6 +81,11 @@ module_param(mcu_axes, bool, 0444);
+ MODULE_PARM_DESC(mcu_axes,
+ 		 "Report the SPI MCU's sticks/triggers on this device: one gamepad (default: true)");
+ 
++static bool rumble = true;
++module_param(rumble, bool, 0444);
++MODULE_PARM_DESC(rumble,
++		 "Bridge native FF_RUMBLE to the UMP9620/SC2730 PMIC vibrator when unclaimed (default: true)");
++
+ /*
+  * The SPI MCU driver registers its fetch callback here (probe order does not
+  * matter). Until it does, the axes stay at rest.
+@@ -159,6 +176,17 @@ struct rg556_singleadc {
+ 	struct singleadc_axis axes[SINGLEADC_MAX_AXES];
+ 	int num_buttons;
+ 	struct singleadc_button *buttons;
++
++	/* Native FF_RUMBLE bridged to UMP9620/SC2730 PMIC vibrator */
++	struct device *vibra_parent;
++	struct regmap *vibra_regmap;
++	u32 vibra_base;
++	struct mutex vibra_lock;
++	struct delayed_work vibra_work;
++	u32 vibra_strength;
++	unsigned int vibra_stop_retries;
++	bool vibra_on;
++	bool suspended;
+ };
+ 
+ static const unsigned int singleadc_default_codes[SINGLEADC_MAX_AXES] = {
+@@ -683,6 +711,240 @@ static struct gpio_desc *singleadc_get_pwr_ctl(struct device *dev,
+ 	return gpio_to_desc(gpio);
+ }
+ 
++static int singleadc_vibra_set_locked(struct rg556_singleadc *jp, bool on)
++{
++	const u32 mask = UMP9620_LDO_VIBR_PD | UMP9620_SLP_LDOVIBR_PD;
++	u32 val = on ? 0 : mask;
++	u32 rb = 0;
++	int ret;
++
++	if (!jp->vibra_regmap)
++		return 0;
++
++	/*
++	 * Update both power-down bits in register vibra_base (0x2390) in one
++	 * RMW and read back to confirm the PMIC register actually latched.
++	 * On any regmap or readback error keep vibra_on=true conservatively
++	 * so the next stop, retry, suspend, shutdown, or teardown retries.
++	 */
++	ret = regmap_update_bits(jp->vibra_regmap, jp->vibra_base, mask, val);
++	if (!ret)
++		ret = regmap_read(jp->vibra_regmap, jp->vibra_base, &rb);
++	if (!ret && (rb & mask) != val)
++		ret = -EIO;
++	if (ret) {
++		dev_warn_ratelimited(jp->dev,
++				     "PMIC vibrator %s unconfirmed (ret=%d rb=%#x)\n",
++				     on ? "enable" : "disable", ret, rb);
++		jp->vibra_on = true;
++		return ret;
++	}
++
++	jp->vibra_on = on;
++	return 0;
++}
++
++static int singleadc_vibra_stop_retry_locked(struct rg556_singleadc *jp,
++					     unsigned int attempts)
++{
++	unsigned int i;
++	int ret = 0;
++
++	for (i = 0; i < attempts; i++) {
++		ret = singleadc_vibra_set_locked(jp, false);
++		if (!ret) {
++			jp->vibra_stop_retries = 0;
++			return 0;
++		}
++		if (i + 1 < attempts)
++			usleep_range(2000, 5000);
++	}
++
++	return ret;
++}
++
++static void singleadc_vibra_work(struct work_struct *work)
++{
++	struct rg556_singleadc *jp = container_of(to_delayed_work(work),
++						  struct rg556_singleadc,
++						  vibra_work);
++	bool want_on, requeue = false;
++	int ret;
++
++	mutex_lock(&jp->vibra_lock);
++	want_on = !READ_ONCE(jp->suspended) && READ_ONCE(jp->vibra_strength) > 0;
++	if (want_on) {
++		jp->vibra_stop_retries = 0;
++		if (!jp->vibra_on)
++			singleadc_vibra_set_locked(jp, true);
++	} else if (jp->vibra_on) {
++		ret = singleadc_vibra_set_locked(jp, false);
++		if (!ret) {
++			jp->vibra_stop_retries = 0;
++		} else if (!READ_ONCE(jp->suspended) &&
++			   jp->vibra_stop_retries < SINGLEADC_VIBRA_WORK_RETRIES) {
++			jp->vibra_stop_retries++;
++			requeue = true;
++		} else {
++			dev_err_ratelimited(jp->dev,
++					    "PMIC vibrator stop failed after %u retries: %d\n",
++					    jp->vibra_stop_retries, ret);
++		}
++	}
++	mutex_unlock(&jp->vibra_lock);
++
++	if (requeue)
++		schedule_delayed_work(&jp->vibra_work,
++				      msecs_to_jiffies(SINGLEADC_VIBRA_RETRY_MS));
++}
++
++static int singleadc_ff_play(struct input_dev *input, void *data,
++			     struct ff_effect *effect)
++{
++	struct rg556_singleadc *jp = input_get_drvdata(input);
++	u32 strength = max_t(u32, effect->u.rumble.strong_magnitude,
++			     effect->u.rumble.weak_magnitude);
++
++	WRITE_ONCE(jp->vibra_strength, strength);
++	if (!READ_ONCE(jp->suspended))
++		mod_delayed_work(system_wq, &jp->vibra_work, 0);
++	return 0;
++}
++
++static void singleadc_vibra_cleanup(void *data)
++{
++	struct rg556_singleadc *jp = data;
++	int ret;
++
++	WRITE_ONCE(jp->suspended, true);
++	WRITE_ONCE(jp->vibra_strength, 0);
++	cancel_delayed_work_sync(&jp->vibra_work);
++
++	mutex_lock(&jp->vibra_lock);
++	ret = singleadc_vibra_stop_retry_locked(jp, SINGLEADC_VIBRA_STOP_RETRIES);
++	if (ret)
++		dev_err(jp->dev, "cannot confirm PMIC vibrator off during cleanup: %d\n", ret);
++	jp->vibra_regmap = NULL;
++	mutex_unlock(&jp->vibra_lock);
++
++	put_device(jp->vibra_parent);
++	jp->vibra_parent = NULL;
++}
++
++static void singleadc_init_rumble(struct rg556_singleadc *jp)
++{
++	struct device *dev = jp->dev;
++	struct device_node *vnp;
++	struct platform_device *vpdev;
++	struct device *parent;
++	struct regmap *rm;
++	u32 base, regval = 0;
++	int ret;
++
++	if (!rumble)
++		return;
++
++	if (IS_ENABLED(CONFIG_INPUT_SC27XX_VIBRA)) {
++		dev_info(dev, "CONFIG_INPUT_SC27XX_VIBRA enabled, leaving vibrator to sc27xx-vibra\n");
++		return;
++	}
++
++	vnp = of_find_compatible_node(NULL, NULL, "sprd,ump9620-vibrator");
++	if (!vnp)
++		vnp = of_find_compatible_node(NULL, NULL, "sprd,sc2730-vibrator");
++	if (!vnp)
++		return;
++
++	if (!of_device_is_available(vnp)) {
++		of_node_put(vnp);
++		return;
++	}
++
++	if (of_property_read_u32(vnp, "reg", &base)) {
++		of_node_put(vnp);
++		return;
++	}
++
++	vpdev = of_find_device_by_node(vnp);
++	of_node_put(vnp);
++	if (!vpdev) {
++		dev_warn(dev, "PMIC vibrator platform device unavailable, continuing without FF_RUMBLE\n");
++		return;
++	}
++
++	if (device_is_bound(&vpdev->dev)) {
++		dev_info(dev, "vibrator node already bound to %s, skipping joypad FF_RUMBLE\n",
++			 vpdev->dev.driver->name);
++		put_device(&vpdev->dev);
++		return;
++	}
++
++	parent = vpdev->dev.parent;
++	rm = parent ? dev_get_regmap(parent, NULL) : NULL;
++	if (!rm) {
++		dev_warn(dev, "PMIC vibrator regmap unavailable, continuing without FF_RUMBLE\n");
++		put_device(&vpdev->dev);
++		return;
++	}
++
++	get_device(parent);
++	put_device(&vpdev->dev);
++
++	mutex_init(&jp->vibra_lock);
++	INIT_DELAYED_WORK(&jp->vibra_work, singleadc_vibra_work);
++	jp->vibra_parent = parent;
++	jp->vibra_regmap = rm;
++	jp->vibra_base = base;
++
++	/*
++	 * Register cleanup before input_register_device() so devres LIFO tears
++	 * down the input device (flushing FF effects) before cancelling work
++	 * and releasing the PMIC parent reference.
++	 */
++	ret = devm_add_action_or_reset(dev, singleadc_vibra_cleanup, jp);
++	if (ret) {
++		WRITE_ONCE(jp->suspended, false);
++		dev_warn(dev, "failed to register FF_RUMBLE cleanup (%d), continuing without rumble\n",
++			 ret);
++		return;
++	}
++
++	mutex_lock(&jp->vibra_lock);
++	ret = singleadc_vibra_stop_retry_locked(jp, SINGLEADC_VIBRA_STOP_RETRIES);
++	mutex_unlock(&jp->vibra_lock);
++	if (ret) {
++		/*
++		 * Do not advertise FF_RUMBLE to userspace, but keep vibra_regmap
++		 * and devres cleanup active with vibra_on=true so delayed-work
++		 * retries, suspend, and shutdown keep trying to confirm the
++		 * hardware motor is off while base joypad input stays working.
++		 */
++		dev_warn(dev, "failed to confirm PMIC vibrator off at probe (%d), disabling FF_RUMBLE while retrying stop\n",
++			 ret);
++		schedule_delayed_work(&jp->vibra_work,
++				      msecs_to_jiffies(SINGLEADC_VIBRA_RETRY_MS));
++		return;
++	}
++
++	input_set_capability(jp->input, EV_FF, FF_RUMBLE);
++	ret = input_ff_create_memless(jp->input, NULL, singleadc_ff_play);
++	if (ret) {
++		dev_warn(dev, "failed to create memless FF_RUMBLE (%d), continuing without rumble\n",
++			 ret);
++		__clear_bit(FF_RUMBLE, jp->input->ffbit);
++		__clear_bit(EV_FF, jp->input->evbit);
++		devm_release_action(dev, singleadc_vibra_cleanup, jp);
++		WRITE_ONCE(jp->suspended, false);
++		return;
++	}
++
++	if (regmap_read(rm, base, &regval))
++		dev_info(dev, "bridged native FF_RUMBLE to PMIC vibrator (reg %#x)\n", base);
++	else
++		dev_info(dev, "bridged native FF_RUMBLE to PMIC vibrator (reg %#x, vol_sel=%#04x)\n",
++			 base, regval & 0xff);
++}
++
+ static int rg556_singleadc_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -834,6 +1096,9 @@ static int rg556_singleadc_probe(struct platform_device *pdev)
+ 
+ 	input_set_poll_interval(input, jp->poll_interval_ms);
+ 
++	/* Rumble is optional and must never block or defer the built-in joypad. */
++	singleadc_init_rumble(jp);
++
+ 	ret = input_register_device(input);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "failed to register input device\n");
+@@ -844,8 +1109,9 @@ static int rg556_singleadc_probe(struct platform_device *pdev)
+ 			dev_warn(dev, "failed to add sysfs group: %d\n", ret);
+ 	}
+ 
+-	dev_info(dev, "RG556 singleadc joypad ready (%d buttons, adc_mux=%u, mcu_axes=%u, poll %u ms)\n",
+-		 jp->num_buttons, jp->adc_mux_active, jp->mcu_axes_active, jp->poll_interval_ms);
++	dev_info(dev, "RG556 singleadc joypad ready (%d buttons, adc_mux=%u, mcu_axes=%u, rumble=%u, poll %u ms)\n",
++		 jp->num_buttons, jp->adc_mux_active, jp->mcu_axes_active,
++		 !!jp->vibra_regmap, jp->poll_interval_ms);
+ 
+ 	return 0;
+ }
+@@ -853,7 +1119,23 @@ static int rg556_singleadc_probe(struct platform_device *pdev)
+ static int rg556_singleadc_suspend(struct device *dev)
+ {
+ 	struct rg556_singleadc *jp = dev_get_drvdata(dev);
+-
++	int ret;
++
++	WRITE_ONCE(jp->suspended, true);
++	if (jp->vibra_regmap) {
++		WRITE_ONCE(jp->vibra_strength, 0);
++		cancel_delayed_work_sync(&jp->vibra_work);
++		mutex_lock(&jp->vibra_lock);
++		ret = singleadc_vibra_stop_retry_locked(jp, SINGLEADC_VIBRA_STOP_RETRIES);
++		mutex_unlock(&jp->vibra_lock);
++		if (ret) {
++			dev_err(dev, "cannot confirm PMIC vibrator off for suspend: %d\n", ret);
++			WRITE_ONCE(jp->suspended, false);
++			mod_delayed_work(system_wq, &jp->vibra_work,
++					 msecs_to_jiffies(SINGLEADC_VIBRA_RETRY_MS));
++			return ret;
++		}
++	}
+ 	singleadc_power_set(jp, false);
+ 	return 0;
+ }
+@@ -861,8 +1143,32 @@ static int rg556_singleadc_suspend(struct device *dev)
+ static int rg556_singleadc_resume(struct device *dev)
+ {
+ 	struct rg556_singleadc *jp = dev_get_drvdata(dev);
++	int ret;
++
++	ret = singleadc_power_set(jp, true);
++	WRITE_ONCE(jp->suspended, false);
++	return ret;
++}
++
++static void rg556_singleadc_shutdown(struct platform_device *pdev)
++{
++	struct rg556_singleadc *jp = platform_get_drvdata(pdev);
++	int ret;
+ 
+-	return singleadc_power_set(jp, true);
++	if (!jp)
++		return;
++
++	WRITE_ONCE(jp->suspended, true);
++	if (jp->vibra_regmap) {
++		WRITE_ONCE(jp->vibra_strength, 0);
++		cancel_delayed_work_sync(&jp->vibra_work);
++		mutex_lock(&jp->vibra_lock);
++		ret = singleadc_vibra_stop_retry_locked(jp, SINGLEADC_VIBRA_STOP_RETRIES);
++		mutex_unlock(&jp->vibra_lock);
++		if (ret)
++			dev_err(jp->dev, "cannot confirm PMIC vibrator off at shutdown: %d\n", ret);
++	}
++	singleadc_power_set(jp, false);
+ }
+ 
+ static DEFINE_SIMPLE_DEV_PM_OPS(rg556_singleadc_pm_ops,
+@@ -878,6 +1184,7 @@ MODULE_DEVICE_TABLE(of, rg556_singleadc_of_match);
+ 
+ static struct platform_driver rg556_singleadc_driver = {
+ 	.probe = rg556_singleadc_probe,
++	.shutdown = rg556_singleadc_shutdown,
+ 	.driver = {
+ 		.name = "rg556-singleadc-joypad",
+ 		.of_match_table = rg556_singleadc_of_match,
