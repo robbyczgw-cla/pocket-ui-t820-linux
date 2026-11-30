@@ -13,3 +13,4 @@
 0013-leds-sc27xx-bltc-Add-UMP9620-PMIC-breathing-LED-supp.patch
 0014-Input-joystick-add-Anbernic-RG556-SPI-MCU-joypad-and.patch
 0015-Input-joystick-add-Anbernic-RG556-singleadc-joypad-d.patch
+0016-nvmem-sc27xx-efuse-UMP9620-UMS9620-s-PMIC.patch
