@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 11:53:30 +0100
+Subject: [PATCH 11/81] hwmon: (pwm-fan) Support optional enable-gpios
+
+Support an optional "enable-gpios" GPIO descriptor in pwm-fan.c and
+toggle it in pwm_fan_switch_power() alongside the optional fan-supply
+regulator.
+
+The stock Anbernic RG556 DTB specifies:
+  pwm-fan { enable-gpios = <&ap_gpio 0x79 0>; pwms = <&aon_pwm 0 40000>; };
+without a regulator node. Mainline DTs can continue using fan-supply
+with a fixed regulator; this patch ensures stock-DTB compatibility too.
+
+Status: Implementation exists but untested on RG556 hardware.
+
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Origin: ours (pocket-ui RG556 bring-up)
+
+diff --git a/drivers/hwmon/pwm-fan.c b/drivers/hwmon/pwm-fan.c
+index 9bdbe63c7..61693ab7d 100644
+--- a/drivers/hwmon/pwm-fan.c
++++ b/drivers/hwmon/pwm-fan.c
+@@ -8,6 +8,7 @@
+  */
+ 
+ #include <linux/delay.h>
++#include <linux/gpio/consumer.h>
+ #include <linux/hwmon.h>
+ #include <linux/interrupt.h>
+ #include <linux/mod_devicetable.h>
+@@ -43,6 +44,7 @@ struct pwm_fan_ctx {
+ 	struct pwm_device *pwm;
+ 	struct pwm_state pwm_state;
+ 	struct regulator *reg_en;
++	struct gpio_desc *enable_gpio;
+ 	enum pwm_fan_enable_mode enable_mode;
+ 	bool regulator_enabled;
+ 	bool enabled;
+@@ -127,6 +129,9 @@ static int pwm_fan_switch_power(struct pwm_fan_ctx *ctx, bool on)
+ {
+ 	int ret = 0;
+ 
++	if (ctx->enable_gpio)
++		gpiod_set_value_cansleep(ctx->enable_gpio, on);
++
+ 	if (!ctx->reg_en)
+ 		return ret;
+ 
+@@ -536,6 +541,11 @@ static int pwm_fan_probe(struct platform_device *pdev)
+ 		ctx->reg_en = NULL;
+ 	}
+ 
++	ctx->enable_gpio = devm_gpiod_get_optional(dev, "enable", GPIOD_OUT_LOW);
++	if (IS_ERR(ctx->enable_gpio))
++		return dev_err_probe(dev, PTR_ERR(ctx->enable_gpio),
++				     "Could not get enable GPIO\n");
++
+ 	pwm_init_state(ctx->pwm, &ctx->pwm_state);
+ 
+ 	/*
