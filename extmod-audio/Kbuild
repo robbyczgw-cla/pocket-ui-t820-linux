@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# RG556 out-of-tree audio modules (paired with the built-in Unisoc vendor audio stack)
+VEND := $(srctree)/sound/soc/sprd/vendor
+obj-m += rg556-audio-pin.o rg556-agcp-dma.o rg556-audio-pcm.o rg556-audio-card.o
+ccflags-y += -include $(src)/noexport.h
+CFLAGS_rg556-agcp-dma.o += -I$(srctree)/drivers/dma
+CFLAGS_rg556-audio-pcm.o += -I$(VEND) -DCONFIG_SND_SOC_UNISOC_CODEC_UMP9620 -DCONFIG_SND_SOC_UNISOC_I2S
+rg556-audio-card-y := card/vbc-rxpx-codec-sc27xx.o card/sprd-asoc-card-utils.o \
+	card/sprd-asoc-card-utils-hook.o card/sprd-asoc-card-utils-legacy.o card/rg556-stubs.o
+CFLAGS_card/vbc-rxpx-codec-sc27xx.o += -I$(VEND) -DCONFIG_SND_SOC_UNISOC_CODEC_UMP9620 -DCONFIG_SND_SOC_UNISOC_I2S
+CFLAGS_card/sprd-asoc-card-utils.o += -I$(VEND) -DCONFIG_SND_SOC_UNISOC_CODEC_UMP9620 -DCONFIG_SND_SOC_UNISOC_I2S
+CFLAGS_card/sprd-asoc-card-utils-hook.o += -I$(VEND) -DCONFIG_SND_SOC_UNISOC_CODEC_UMP9620 -DCONFIG_SND_SOC_UNISOC_I2S
+CFLAGS_card/sprd-asoc-card-utils-legacy.o += -I$(VEND) -DCONFIG_SND_SOC_UNISOC_CODEC_UMP9620 -DCONFIG_SND_SOC_UNISOC_I2S
