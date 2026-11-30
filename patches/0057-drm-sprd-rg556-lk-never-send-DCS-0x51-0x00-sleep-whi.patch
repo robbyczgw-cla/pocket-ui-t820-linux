@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 23:41:20 +0100
+Subject: [PATCH 57/81] drm/sprd: rg556-lk: never send DCS 0x51 0x00, sleep
+ while waiting for the DSI FIFO
+
+Brightness 0 (DPMS off, suspend, user space 0) sent 0x51 0x00, the sequence that gave a bright flash on the
+RG556 (27.11.). Index the stock table as the vendor driver does (level 0 = table[0] = 0x17); the linear
+fallback starts at 0x17 too. DPMS off still blacks the picture by switching the layer off.
+The DSI generic FIFO wait was a 20 ms busy loop under hw_lock; poll with sleeps (200 us, 40 ms) as
+required in video mode, since in video mode the packet can wait up to a frame.
+
+References (template check 27.11., source review):
+- DPU r6p0 register map, IRQ bits, write-1-to-clear: Unisoc vendor 5.4 drivers/gpu/drm/sprd/dpu/dpu_r6p0.c
+  (dikeckaan/zte-ums9620-kernel-5.4.254 @b50db5b, UMS9620).
+- Latch (CTRL bit 4, IRQ 18), VSync (IRQ 4) and the takeover pattern: W202DS r6p0
+  Devices/drm/source/baseline/w202_r6p0_main.c (Yeamika/w202ds-linux @82cb17b). DPU version 0x600: W202DS only.
+- DSI generic packet registers: vendor dsi/core/dsi_ctrl_r1p0.h, dsi/sprd_dsi_api.c (sprd_dsi_wr_pkt).
+- DCS 0x51 in video mode and the table mapping: vendor sprd_dsi_panel.c (sprd_oled_set_brightness),
+  stock RG556 DT oled-backlight (with 0x00 guard and sleeping FIFO poll).
+
+Origin: derived (Yeamika/w202ds-linux @ 82cb17b & weikaizhi4/android_kernel_ums9620 (dpu_r6p0.c, sprd_dsi_panel.c))
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+
+diff --git a/drivers/gpu/drm/sprd/rg556_lk_display.c b/drivers/gpu/drm/sprd/rg556_lk_display.c
+index e4c70e4b5..5e22a8f56 100644
+--- a/drivers/gpu/drm/sprd/rg556_lk_display.c
++++ b/drivers/gpu/drm/sprd/rg556_lk_display.c
+@@ -19,6 +19,7 @@
+  * 100 ms; without both the driver steps back and simpledrm keeps the picture. rg556_lk_display.enable=0 on the
+  * command line keeps simpledrm without touching the DPU at all.
+  */
++#include <linux/iopoll.h>
+ #include <linux/aperture.h>
+ #include <linux/backlight.h>
+ #include <linux/clk.h>
+@@ -91,6 +92,7 @@
+ #define DSI_CMD_MODE_STATUS	0x98
+ #define DSI_GEN_WDATA_EMPTY	BIT(3)
+ #define DSI_GEN_CMD_EMPTY	BIT(5)
++#define RG556_BL_STOCK_MIN	0x17	/* stock table's lowest value (levels 0 and 1) */
+ #define DCS_SET_BRIGHTNESS	0x51
+ 
+ static bool enable = true;
+@@ -157,14 +159,11 @@ static bool rg556_lk_latch(struct rg556_lk *lk)
+ 
+ static int rg556_lk_dsi_wait(struct rg556_lk *lk, u32 mask)
+ {
+-	int i;
++	u32 st;
+ 
+-	for (i = 0; i < 20000; i++) {
+-		if ((readl(lk->dsi + DSI_CMD_MODE_STATUS) & mask) == mask)
+-			return 0;
+-		udelay(1);
+-	}
+-	return -ETIMEDOUT;
++	/* as rg556-panel-bl v3: in video mode the packet leaves in the next blanking, up to a frame away;
++	 * sleep while polling (called under hw_lock, a mutex) instead of a 20 ms busy wait */
++	return readl_poll_timeout(lk->dsi + DSI_CMD_MODE_STATUS, st, (st & mask) == mask, 200, 40000);
+ }
+ 
+ /* Generic short write with two parameters (data type 0x23), as the stock DT's brightness table sends it. */
+@@ -187,7 +186,9 @@ static int rg556_lk_bl_update(struct backlight_device *bl)
+ 	int ret;
+ 
+ 	mutex_lock(&lk->hw_lock);
+-	ret = rg556_lk_dsi_short2(lk, DCS_SET_BRIGHTNESS, level ? lk->levels[min(level, 255)] : 0);
++	/* as the stock driver: index the table, level 0 = table[0] (0x17); 0x51 0x00 never reaches the panel
++	 * (27.11.: 0x00 then a level gave a bright flash on the RG556; DPMS off blacks the layer instead) */
++	ret = rg556_lk_dsi_short2(lk, DCS_SET_BRIGHTNESS, lk->levels[clamp(level, 0, 255)]);
+ 	mutex_unlock(&lk->hw_lock);
+ 	if (ret)
+ 		drm_err(&lk->drm, "brightness %d not sent: %d\n", level, ret);
+@@ -221,7 +222,7 @@ static void rg556_lk_read_levels(struct rg556_lk *lk, struct device_node *panel)
+ 	}
+ 	drm_warn(&lk->drm, "no usable oled-backlight table (%d bytes), using level = value\n", len);
+ 	for (i = 0; i < 256; i++)
+-		lk->levels[i] = i;
++		lk->levels[i] = max(i, RG556_BL_STOCK_MIN);
+ out:
+ 	of_node_put(np);
+ }
