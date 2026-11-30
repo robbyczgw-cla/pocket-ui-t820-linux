@@ -87,3 +87,7 @@ Useful options:
 - **Full attribution**: see [CREDITS.md](CREDITS.md) for every upstream repository, tablet bring-up project, and a complete per-patch origin table (`ours`, `derived`, or `ported`).
 
 Maintained by Robby Czesany (`robbyczgw-cla`).
+
+## How this is made
+
+This kernel is developed with the help of AI coding agents. Every change is reviewed, tested on a real RG556 and credited to its sources before it lands here.
