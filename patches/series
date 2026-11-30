@@ -11,3 +11,4 @@
 0011-hwmon-pwm-fan-Support-optional-enable-gpios.patch
 0012-Input-sc27xx-vibra-add-UMP9620-vibrator-support.patch
 0013-leds-sc27xx-bltc-Add-UMP9620-PMIC-breathing-LED-supp.patch
+0014-Input-joystick-add-Anbernic-RG556-SPI-MCU-joypad-and.patch

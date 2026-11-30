@@ -1,0 +1,1187 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 11:53:30 +0100
+Subject: [PATCH 14/81] Input: joystick - add Anbernic RG556 SPI MCU joypad and
+ stick-ring LED driver
+
+Add mainline evdev input + LED driver for the Anbernic RG556 SPI MCU
+("anbernic,rg556-mcu-joypad" / "sprd,spi-mcu-joy" on ap-apb spi@60000).
+
+Disassembly of the stock GPLv2 module singleadcjoy.ko (PAC 1.11) shows
+that all 6 analog axes (ABS_X/Y, ABS_RX/RY, Hall triggers ABS_Z/RZ) and
+stick-ring LEDs are carried over the 64-byte full-duplex SPI frame at
+1.2 MHz (TX 'Z:ff\0\r\n' + 4-byte LED command; RX 'Z:' + 6x le16<<3 +
+le16 checksum + 3-byte MCU version).
+
+Features:
+- Standard evdev ABS_X/Y/RX/RY (-32767..32767) and ABS_Z/RZ (0..32767)
+- Radial stick deadzone (avoids stock axial cardinal snapping)
+- DT calibration properties plus runtime sysfs calibration (raw_axes,
+  cal_centers, cal_ranges, calibrate, auto_range, deadzone_*) designed
+  for aftermarket sticks such as GuliKit TMR sticks
+- LED class device "rg556::stick-rings" plus led_mode sysfs attribute
+
+Modeled on ROCKNIX / beebono's RG477M spi-mcu-joypad architecture.
+
+Status: Implementation exists but untested on RG556 hardware.
+
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Origin: derived (ROCKNIX & beebono SPI MCU joypad model, RG556 stock protocol)
+
+diff --git a/drivers/input/joystick/Kconfig b/drivers/input/joystick/Kconfig
+index 7755e5b45..2eb1ee0a1 100644
+--- a/drivers/input/joystick/Kconfig
++++ b/drivers/input/joystick/Kconfig
+@@ -422,4 +422,16 @@ config JOYSTICK_SEESAW
+ 	  To compile this driver as a module, choose M here: the module will be
+ 	  called adafruit-seesaw.
+ 
++config JOYSTICK_RG556_MCU
++	tristate "Anbernic RG556 SPI MCU analog joypad and stick-ring LEDs"
++	depends on SPI && OF
++	help
++	  Say Y here if you have an Anbernic RG556 (Unisoc UMS9620/T820) or
++	  compatible handheld whose analog sticks, analog triggers, and
++	  stick-ring LEDs are handled by the SPI MCU (sprd,spi-mcu-joy).
++
++	  To compile this driver as a module, choose M here: the module will be
++	  called rg556-mcu-joypad.
++
++
+ endif
+diff --git a/drivers/input/joystick/Makefile b/drivers/input/joystick/Makefile
+index 9976f596a..7d4f560d3 100644
+--- a/drivers/input/joystick/Makefile
++++ b/drivers/input/joystick/Makefile
+@@ -28,6 +28,7 @@ obj-$(CONFIG_JOYSTICK_N64)		+= n64joy.o
+ obj-$(CONFIG_JOYSTICK_PSXPAD_SPI)	+= psxpad-spi.o
+ obj-$(CONFIG_JOYSTICK_PXRC)		+= pxrc.o
+ obj-$(CONFIG_JOYSTICK_QWIIC)		+= qwiic-joystick.o
++obj-$(CONFIG_JOYSTICK_RG556_MCU)	+= rg556-mcu-joypad.o
+ obj-$(CONFIG_JOYSTICK_SEESAW)		+= adafruit-seesaw.o
+ obj-$(CONFIG_JOYSTICK_SENSEHAT)	+= sensehat-joystick.o
+ obj-$(CONFIG_JOYSTICK_SIDEWINDER)	+= sidewinder.o
+diff --git a/drivers/input/joystick/rg556-mcu-joypad.c b/drivers/input/joystick/rg556-mcu-joypad.c
+new file mode 100644
+index 000000000..34b041b1b
+--- /dev/null
++++ b/drivers/input/joystick/rg556-mcu-joypad.c
+@@ -0,0 +1,1118 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Anbernic RG556 SPI MCU Joypad & Stick Ring LED driver
++ *
++ * On the Anbernic RG556 (Unisoc UMS9620 / T820), an SPI-connected MCU
++ * ("sprd,spi-mcu-joy" on /soc/ap-apb/spi@60000 CS0, 1.2 MHz, mode 0)
++ * samples all 6 analog axes (left/right Hall or GuliKit TMR sticks and
++ * left/right analog triggers) and drives the stick-ring LEDs in a single
++ * 64-byte full-duplex transfer.
++ *
++ * Wire protocol verified from the stock GPLv2 module singleadcjoy.ko
++ * (PAC 1.11); driver architecture modeled on ROCKNIX / beebono's
++ * spi-mcu-joypad (RG477M) with DT + runtime calibration for aftermarket
++ * sticks (e.g. GuliKit TMR).
++ */
++
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/input.h>
++#include <linux/leds.h>
++#include <linux/math.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of_gpio.h>
++#include <linux/pm.h>
++#include <linux/property.h>
++#include <linux/regulator/consumer.h>
++#include <linux/spi/spi.h>
++#include <linux/unaligned.h>
++#include <linux/workqueue.h>
++
++#define RG556_MCU_BUF_LEN		64
++#define RG556_MCU_REPLY_OFFSET		32
++#define RG556_MCU_REPLY_MIN_OFF		30
++#define RG556_MCU_REPLY_MAX_OFF		36
++#define RG556_MCU_VER_OFFSET		61
++
++#define RG556_MCU_TX_LED_SWITCH		7
++#define RG556_MCU_TX_LED_LEVEL		8
++#define RG556_MCU_TX_LED_MODE		9
++#define RG556_MCU_TX_LED_CSUM		10
++
++#define RG556_NUM_AXES			6
++#define RG556_NUM_PWR_CTLS		5
++
++#define RG556_AXIS_MIN			(-32767)
++#define RG556_AXIS_MAX			32767
++#define RG556_TRIG_MIN			0
++#define RG556_TRIG_MAX			32767
++
++/*
++ * MCU reports 13-bit ADC samples shifted left by 3 (0..65528).
++ * Seed a conservative initial half-span when DT ranges are omitted so
++ * sticks work immediately while auto_range learns exact physical limits
++ * (important for GuliKit TMR sticks whose swing differs from stock).
++ */
++#define RG556_RAW_MID_DEFAULT		32768
++#define RG556_RAW_SEED_SPAN		12000
++#define RG556_RAW_MIN_VALID_SPAN	1024
++
++#define RG556_DEFAULT_POLL_MS		4
++#define RG556_CAL_FRAMES		32
++#define RG556_DEADZONE_DEFAULT		2000
++
++enum rg556_axis_idx {
++	AXIS_LX = 0,
++	AXIS_LY = 1,
++	AXIS_RX = 2,
++	AXIS_RY = 3,
++	AXIS_LT = 4,
++	AXIS_RT = 5,
++};
++
++struct rg556_axis_cal {
++	s32 min;
++	s32 max;
++	s32 center;
++	bool has_dt_range;
++	bool has_dt_center;
++	bool invert;
++};
++
++struct rg556_mcu_joypad {
++	struct spi_device *spi;
++	struct device *dev;
++	struct input_dev *input;
++
++	struct regulator *sim_vdd;
++	struct regulator *vdd;
++	u32 vdd_uv;
++
++	struct gpio_desc *mcu_pwr_gpio;
++	struct gpio_desc *reset_gpio;
++	struct gpio_desc *wakeup_gpio;
++	struct gpio_desc *pwr_ctl_gpios[RG556_NUM_PWR_CTLS];
++
++	u8 tx_buf[RG556_MCU_BUF_LEN] ____cacheline_aligned;
++	u8 rx_buf[RG556_MCU_BUF_LEN] ____cacheline_aligned;
++
++	struct mutex lock;
++	struct delayed_work poll_work;
++	unsigned int poll_interval_ms;
++	bool input_opened;
++
++	struct rg556_axis_cal cal[RG556_NUM_AXES];
++	u16 last_raw[RG556_NUM_AXES];
++	bool has_raw;
++	bool swap_sticks;
++	bool auto_range;
++
++	u32 deadzone_left;
++	u32 deadzone_right;
++	u32 deadzone_triggers;
++
++	u8 mcu_ver[3];
++
++#if IS_ENABLED(CONFIG_LEDS_CLASS)
++	struct led_classdev led_cdev;
++#endif
++	u8 led_switch;
++	u8 led_level;
++	u8 led_mode;
++	bool led_dirty;
++};
++
++static const u8 rg556_mcu_header[] = { 'Z', ':', 'f', 'f', 0x00, '\r', '\n' };
++
++static const unsigned int rg556_axis_codes[RG556_NUM_AXES] = {
++	ABS_X, ABS_Y, ABS_RX, ABS_RY, ABS_Z, ABS_RZ,
++};
++
++static void rg556_mcu_init_tx(struct rg556_mcu_joypad *jp)
++{
++	memset(jp->tx_buf, 0, sizeof(jp->tx_buf));
++	memcpy(jp->tx_buf, rg556_mcu_header, sizeof(rg556_mcu_header));
++}
++
++static void rg556_mcu_encode_led_locked(struct rg556_mcu_joypad *jp)
++{
++	jp->tx_buf[RG556_MCU_TX_LED_SWITCH] = jp->led_switch;
++	jp->tx_buf[RG556_MCU_TX_LED_LEVEL]  = jp->led_level;
++	jp->tx_buf[RG556_MCU_TX_LED_MODE]   = jp->led_mode;
++	jp->tx_buf[RG556_MCU_TX_LED_CSUM]   =
++		(u8)(jp->led_switch + jp->led_level + jp->led_mode);
++	jp->led_dirty = false;
++}
++
++static int rg556_mcu_parse_rx(struct rg556_mcu_joypad *jp,
++			      u16 axes[RG556_NUM_AXES])
++{
++	const u8 *rx = jp->rx_buf;
++	const u8 *r = NULL;
++	u16 raw[RG556_NUM_AXES];
++	int off, i;
++
++	for (off = RG556_MCU_REPLY_MIN_OFF; off <= RG556_MCU_REPLY_MAX_OFF; off++) {
++		const u8 *c = rx + off;
++		u16 sum = 0;
++
++		if (c[0] != 'Z' || c[1] != ':')
++			continue;
++
++		for (i = 2; i <= 13; i++)
++			sum += c[i];
++
++		if ((sum & 0xff) == c[14] && (sum >> 8) == c[15]) {
++			r = c;
++			break;
++		}
++	}
++
++	if (!r)
++		return -EBADMSG;
++
++	for (i = 0; i < RG556_NUM_AXES; i++)
++		raw[i] = get_unaligned_le16(&r[2 + i * 2]) << 3;
++
++	/*
++	 * Stock RG556 mapping verified from singleadcjoy.ko:
++	 *   raw[0] = LY (inverted), raw[1] = LX
++	 *   raw[2] = RY (inverted), raw[3] = RX
++	 *   raw[4] = LT (ABS_Z),    raw[5] = RT (ABS_RZ)
++	 */
++	axes[AXIS_LX] = raw[1];
++	axes[AXIS_LY] = raw[0];
++	axes[AXIS_RX] = raw[3];
++	axes[AXIS_RY] = raw[2];
++	axes[AXIS_LT] = raw[4];
++	axes[AXIS_RT] = raw[5];
++
++	if (jp->swap_sticks) {
++		swap(axes[AXIS_LX], axes[AXIS_RX]);
++		swap(axes[AXIS_LY], axes[AXIS_RY]);
++	}
++
++	memcpy(jp->mcu_ver, &rx[RG556_MCU_VER_OFFSET], sizeof(jp->mcu_ver));
++
++	return 0;
++}
++
++static int rg556_mcu_xfer_locked(struct rg556_mcu_joypad *jp,
++				 u16 axes[RG556_NUM_AXES])
++{
++	struct spi_transfer xfer = {
++		.tx_buf = jp->tx_buf,
++		.rx_buf = jp->rx_buf,
++		.len = RG556_MCU_BUF_LEN,
++	};
++	int ret;
++
++	if (jp->led_dirty)
++		rg556_mcu_encode_led_locked(jp);
++
++	ret = spi_sync_transfer(jp->spi, &xfer, 1);
++	if (ret)
++		return ret;
++
++	return rg556_mcu_parse_rx(jp, axes);
++}
++
++static s32 rg556_scale_stick_axis(const struct rg556_axis_cal *c, s32 raw)
++{
++	s32 val = 0;
++
++	if (raw > c->center) {
++		s32 span = c->max - c->center;
++
++		if (span >= RG556_RAW_MIN_VALID_SPAN)
++			val = (s32)div_s64((s64)(raw - c->center) * RG556_AXIS_MAX,
++					   span);
++	} else if (raw < c->center) {
++		s32 span = c->center - c->min;
++
++		if (span >= RG556_RAW_MIN_VALID_SPAN)
++			val = -(s32)div_s64((s64)(c->center - raw) * (-RG556_AXIS_MIN),
++					    span);
++	}
++
++	val = clamp_t(s32, val, RG556_AXIS_MIN, RG556_AXIS_MAX);
++	return c->invert ? -val : val;
++}
++
++static s32 rg556_scale_trigger_axis(const struct rg556_axis_cal *c, s32 raw)
++{
++	s32 delta = abs(raw - c->center);
++	s32 span;
++	s32 val;
++
++	if (raw >= c->center)
++		span = c->max - c->center;
++	else
++		span = c->center - c->min;
++
++	if (span < RG556_RAW_MIN_VALID_SPAN)
++		return 0;
++
++	val = (s32)div_s64((s64)delta * RG556_TRIG_MAX, span);
++	return clamp_t(s32, val, RG556_TRIG_MIN, RG556_TRIG_MAX);
++}
++
++static void rg556_apply_radial_deadzone(s32 *px, s32 *py, u32 dz)
++{
++	s32 x = *px;
++	s32 y = *py;
++	u64 mag_sq;
++	u64 dz_sq;
++	u32 mag;
++	s64 scaled;
++
++	if (!dz || dz >= RG556_AXIS_MAX)
++		return;
++
++	mag_sq = (u64)((s64)x * x + (s64)y * y);
++	dz_sq = (u64)dz * dz;
++	if (mag_sq <= dz_sq) {
++		*px = 0;
++		*py = 0;
++		return;
++	}
++
++	mag = int_sqrt64(mag_sq);
++	if (!mag)
++		return;
++
++	/* Rescale [dz .. AXIS_MAX] -> [0 .. AXIS_MAX] preserving angle. */
++	scaled = div_s64((s64)(mag - dz) * RG556_AXIS_MAX,
++			 RG556_AXIS_MAX - (s32)dz);
++	if (scaled > RG556_AXIS_MAX)
++		scaled = RG556_AXIS_MAX;
++
++	*px = clamp_t(s32, (s32)div_s64((s64)x * scaled, mag),
++		      RG556_AXIS_MIN, RG556_AXIS_MAX);
++	*py = clamp_t(s32, (s32)div_s64((s64)y * scaled, mag),
++		      RG556_AXIS_MIN, RG556_AXIS_MAX);
++}
++
++static s32 rg556_apply_trigger_deadzone(s32 val, u32 dz)
++{
++	if (!dz || dz >= RG556_TRIG_MAX)
++		return val;
++	if (val <= (s32)dz)
++		return 0;
++
++	return clamp_t(s32,
++		       (s32)div_s64((s64)(val - dz) * RG556_TRIG_MAX,
++				    RG556_TRIG_MAX - (s32)dz),
++		       RG556_TRIG_MIN, RG556_TRIG_MAX);
++}
++
++static void rg556_seed_range_around_center(struct rg556_axis_cal *c)
++{
++	c->min = max_t(s32, 0, c->center - RG556_RAW_SEED_SPAN);
++	c->max = min_t(s32, 65535, c->center + RG556_RAW_SEED_SPAN);
++}
++
++static int rg556_mcu_calibrate_locked(struct rg556_mcu_joypad *jp,
++				      bool force_center, bool reset_ranges)
++{
++	u32 sum[RG556_NUM_AXES] = { };
++	u16 axes[RG556_NUM_AXES];
++	int good = 0;
++	int i, a, ret;
++
++	for (i = 0; i < RG556_CAL_FRAMES + 16 && good < RG556_CAL_FRAMES; i++) {
++		ret = rg556_mcu_xfer_locked(jp, axes);
++		if (!ret) {
++			for (a = 0; a < RG556_NUM_AXES; a++)
++				sum[a] += axes[a];
++			good++;
++		}
++		usleep_range(jp->poll_interval_ms * 1000,
++			     jp->poll_interval_ms * 1000 + 500);
++	}
++
++	if (!good)
++		return -EIO;
++
++	for (a = 0; a < RG556_NUM_AXES; a++) {
++		struct rg556_axis_cal *c = &jp->cal[a];
++		s32 avg = (s32)(sum[a] / good);
++
++		if (force_center || !c->has_dt_center)
++			c->center = avg;
++		if (reset_ranges || !c->has_dt_range)
++			rg556_seed_range_around_center(c);
++	}
++
++	dev_info(jp->dev,
++		 "calibrated centers: L(%d,%d) R(%d,%d) T(%d,%d) (%d frames)\n",
++		 jp->cal[AXIS_LX].center, jp->cal[AXIS_LY].center,
++		 jp->cal[AXIS_RX].center, jp->cal[AXIS_RY].center,
++		 jp->cal[AXIS_LT].center, jp->cal[AXIS_RT].center, good);
++
++	return 0;
++}
++
++static void rg556_mcu_report_locked(struct rg556_mcu_joypad *jp,
++				    const u16 raw[RG556_NUM_AXES])
++{
++	s32 lx, ly, rx, ry, lt, rt;
++	int a;
++
++	memcpy(jp->last_raw, raw, sizeof(jp->last_raw));
++	jp->has_raw = true;
++
++	if (jp->auto_range) {
++		for (a = 0; a < RG556_NUM_AXES; a++) {
++			if ((s32)raw[a] < jp->cal[a].min)
++				jp->cal[a].min = raw[a];
++			if ((s32)raw[a] > jp->cal[a].max)
++				jp->cal[a].max = raw[a];
++		}
++	}
++
++	lx = rg556_scale_stick_axis(&jp->cal[AXIS_LX], raw[AXIS_LX]);
++	ly = rg556_scale_stick_axis(&jp->cal[AXIS_LY], raw[AXIS_LY]);
++	rx = rg556_scale_stick_axis(&jp->cal[AXIS_RX], raw[AXIS_RX]);
++	ry = rg556_scale_stick_axis(&jp->cal[AXIS_RY], raw[AXIS_RY]);
++	lt = rg556_scale_trigger_axis(&jp->cal[AXIS_LT], raw[AXIS_LT]);
++	rt = rg556_scale_trigger_axis(&jp->cal[AXIS_RT], raw[AXIS_RT]);
++
++	rg556_apply_radial_deadzone(&lx, &ly, jp->deadzone_left);
++	rg556_apply_radial_deadzone(&rx, &ry, jp->deadzone_right);
++	lt = rg556_apply_trigger_deadzone(lt, jp->deadzone_triggers);
++	rt = rg556_apply_trigger_deadzone(rt, jp->deadzone_triggers);
++
++	input_report_abs(jp->input, ABS_X,  lx);
++	input_report_abs(jp->input, ABS_Y,  ly);
++	input_report_abs(jp->input, ABS_RX, rx);
++	input_report_abs(jp->input, ABS_RY, ry);
++	input_report_abs(jp->input, ABS_Z,  lt);
++	input_report_abs(jp->input, ABS_RZ, rt);
++	input_sync(jp->input);
++}
++
++static void rg556_mcu_poll_work(struct work_struct *work)
++{
++	struct rg556_mcu_joypad *jp =
++		container_of(work, struct rg556_mcu_joypad, poll_work.work);
++	u16 axes[RG556_NUM_AXES];
++	bool keep_polling;
++	int ret;
++
++	mutex_lock(&jp->lock);
++	if (jp->input_opened || jp->led_dirty) {
++		ret = rg556_mcu_xfer_locked(jp, axes);
++		if (!ret && jp->input_opened)
++			rg556_mcu_report_locked(jp, axes);
++		else if (ret && ret != -EBADMSG)
++			dev_err_ratelimited(jp->dev, "SPI transfer failed: %d\n", ret);
++	}
++	keep_polling = jp->input_opened;
++	mutex_unlock(&jp->lock);
++
++	if (keep_polling)
++		schedule_delayed_work(&jp->poll_work,
++				      msecs_to_jiffies(jp->poll_interval_ms));
++}
++
++static int rg556_mcu_input_open(struct input_dev *input)
++{
++	struct rg556_mcu_joypad *jp = input_get_drvdata(input);
++
++	mutex_lock(&jp->lock);
++	jp->input_opened = true;
++	mutex_unlock(&jp->lock);
++
++	schedule_delayed_work(&jp->poll_work, 0);
++	return 0;
++}
++
++static void rg556_mcu_input_close(struct input_dev *input)
++{
++	struct rg556_mcu_joypad *jp = input_get_drvdata(input);
++
++	mutex_lock(&jp->lock);
++	jp->input_opened = false;
++	mutex_unlock(&jp->lock);
++
++	cancel_delayed_work_sync(&jp->poll_work);
++}
++
++/* ---- Runtime calibration & diagnostics sysfs ---------------------------- */
++
++static ssize_t raw_axes_show(struct device *dev,
++			     struct device_attribute *attr, char *buf)
++{
++	struct rg556_mcu_joypad *jp = dev_get_drvdata(dev);
++	u16 axes[RG556_NUM_AXES];
++	int ret;
++
++	mutex_lock(&jp->lock);
++	if (jp->input_opened && jp->has_raw) {
++		memcpy(axes, jp->last_raw, sizeof(axes));
++		ret = 0;
++	} else {
++		ret = rg556_mcu_xfer_locked(jp, axes);
++		if (!ret) {
++			memcpy(jp->last_raw, axes, sizeof(axes));
++			jp->has_raw = true;
++		}
++	}
++	mutex_unlock(&jp->lock);
++
++	if (ret)
++		return ret;
++
++	return sysfs_emit(buf, "%u %u %u %u %u %u\n",
++			  axes[AXIS_LX], axes[AXIS_LY],
++			  axes[AXIS_RX], axes[AXIS_RY],
++			  axes[AXIS_LT], axes[AXIS_RT]);
++}
++static DEVICE_ATTR_RO(raw_axes);
++
++static ssize_t cal_centers_show(struct device *dev,
++				struct device_attribute *attr, char *buf)
++{
++	struct rg556_mcu_joypad *jp = dev_get_drvdata(dev);
++	int len;
++
++	mutex_lock(&jp->lock);
++	len = sysfs_emit(buf, "%d %d %d %d %d %d\n",
++			 jp->cal[0].center, jp->cal[1].center,
++			 jp->cal[2].center, jp->cal[3].center,
++			 jp->cal[4].center, jp->cal[5].center);
++	mutex_unlock(&jp->lock);
++
++	return len;
++}
++
++static ssize_t cal_centers_store(struct device *dev,
++				 struct device_attribute *attr,
++				 const char *buf, size_t count)
++{
++	struct rg556_mcu_joypad *jp = dev_get_drvdata(dev);
++	s32 v[RG556_NUM_AXES];
++	int i;
++
++	if (sscanf(buf, "%d %d %d %d %d %d",
++		   &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]) != RG556_NUM_AXES)
++		return -EINVAL;
++
++	for (i = 0; i < RG556_NUM_AXES; i++) {
++		if (v[i] < 0 || v[i] > 65535)
++			return -ERANGE;
++	}
++
++	mutex_lock(&jp->lock);
++	for (i = 0; i < RG556_NUM_AXES; i++) {
++		jp->cal[i].center = v[i];
++		jp->cal[i].has_dt_center = true;
++	}
++	mutex_unlock(&jp->lock);
++
++	return count;
++}
++static DEVICE_ATTR_RW(cal_centers);
++
++static ssize_t cal_ranges_show(struct device *dev,
++			       struct device_attribute *attr, char *buf)
++{
++	struct rg556_mcu_joypad *jp = dev_get_drvdata(dev);
++	int len;
++
++	mutex_lock(&jp->lock);
++	len = sysfs_emit(buf, "%d %d %d %d %d %d %d %d %d %d %d %d\n",
++			 jp->cal[0].min, jp->cal[0].max,
++			 jp->cal[1].min, jp->cal[1].max,
++			 jp->cal[2].min, jp->cal[2].max,
++			 jp->cal[3].min, jp->cal[3].max,
++			 jp->cal[4].min, jp->cal[4].max,
++			 jp->cal[5].min, jp->cal[5].max);
++	mutex_unlock(&jp->lock);
++
++	return len;
++}
++
++static ssize_t cal_ranges_store(struct device *dev,
++				struct device_attribute *attr,
++				const char *buf, size_t count)
++{
++	struct rg556_mcu_joypad *jp = dev_get_drvdata(dev);
++	s32 v[RG556_NUM_AXES * 2];
++	int i;
++
++	if (sscanf(buf, "%d %d %d %d %d %d %d %d %d %d %d %d",
++		   &v[0], &v[1], &v[2], &v[3], &v[4], &v[5],
++		   &v[6], &v[7], &v[8], &v[9], &v[10], &v[11]) != RG556_NUM_AXES * 2)
++		return -EINVAL;
++
++	for (i = 0; i < RG556_NUM_AXES; i++) {
++		if (v[i * 2] < 0 || v[i * 2 + 1] > 65535 || v[i * 2] >= v[i * 2 + 1])
++			return -ERANGE;
++	}
++
++	mutex_lock(&jp->lock);
++	for (i = 0; i < RG556_NUM_AXES; i++) {
++		jp->cal[i].min = v[i * 2];
++		jp->cal[i].max = v[i * 2 + 1];
++		jp->cal[i].has_dt_range = true;
++	}
++	mutex_unlock(&jp->lock);
++
++	return count;
++}
++static DEVICE_ATTR_RW(cal_ranges);
++
++static ssize_t calibrate_store(struct device *dev,
++			       struct device_attribute *attr,
++			       const char *buf, size_t count)
++{
++	struct rg556_mcu_joypad *jp = dev_get_drvdata(dev);
++	unsigned int mode;
++	int ret;
++
++	if (kstrtouint(buf, 0, &mode) || mode < 1 || mode > 2)
++		return -EINVAL;
++
++	mutex_lock(&jp->lock);
++	ret = rg556_mcu_calibrate_locked(jp, true, mode == 2);
++	mutex_unlock(&jp->lock);
++
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_WO(calibrate);
++
++static ssize_t auto_range_show(struct device *dev,
++			       struct device_attribute *attr, char *buf)
++{
++	struct rg556_mcu_joypad *jp = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%u\n", jp->auto_range ? 1 : 0);
++}
++
++static ssize_t auto_range_store(struct device *dev,
++				struct device_attribute *attr,
++				const char *buf, size_t count)
++{
++	struct rg556_mcu_joypad *jp = dev_get_drvdata(dev);
++	bool val;
++
++	if (kstrtobool(buf, &val))
++		return -EINVAL;
++
++	mutex_lock(&jp->lock);
++	jp->auto_range = val;
++	mutex_unlock(&jp->lock);
++
++	return count;
++}
++static DEVICE_ATTR_RW(auto_range);
++
++#define RG556_DZ_ATTR(name, field)						\
++static ssize_t name##_show(struct device *dev,					\
++			   struct device_attribute *attr, char *buf)		\
++{										\
++	struct rg556_mcu_joypad *jp = dev_get_drvdata(dev);			\
++	return sysfs_emit(buf, "%u\n", jp->field);				\
++}										\
++static ssize_t name##_store(struct device *dev,					\
++			    struct device_attribute *attr,			\
++			    const char *buf, size_t count)			\
++{										\
++	struct rg556_mcu_joypad *jp = dev_get_drvdata(dev);			\
++	u32 val;								\
++	if (kstrtou32(buf, 0, &val))						\
++		return -EINVAL;							\
++	if (val >= RG556_AXIS_MAX)						\
++		return -ERANGE;							\
++	mutex_lock(&jp->lock);							\
++	jp->field = val;							\
++	mutex_unlock(&jp->lock);						\
++	return count;								\
++}										\
++static DEVICE_ATTR_RW(name)
++
++RG556_DZ_ATTR(deadzone_left, deadzone_left);
++RG556_DZ_ATTR(deadzone_right, deadzone_right);
++RG556_DZ_ATTR(deadzone_triggers, deadzone_triggers);
++
++static ssize_t poll_interval_ms_show(struct device *dev,
++				     struct device_attribute *attr, char *buf)
++{
++	struct rg556_mcu_joypad *jp = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%u\n", jp->poll_interval_ms);
++}
++
++static ssize_t poll_interval_ms_store(struct device *dev,
++				      struct device_attribute *attr,
++				      const char *buf, size_t count)
++{
++	struct rg556_mcu_joypad *jp = dev_get_drvdata(dev);
++	unsigned int val;
++
++	if (kstrtouint(buf, 0, &val))
++		return -EINVAL;
++	if (val < 1 || val > 100)
++		return -ERANGE;
++
++	mutex_lock(&jp->lock);
++	jp->poll_interval_ms = val;
++	mutex_unlock(&jp->lock);
++
++	return count;
++}
++static DEVICE_ATTR_RW(poll_interval_ms);
++
++static ssize_t mcu_version_show(struct device *dev,
++				struct device_attribute *attr, char *buf)
++{
++	struct rg556_mcu_joypad *jp = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%02x%02x%02x\n",
++			  jp->mcu_ver[0], jp->mcu_ver[1], jp->mcu_ver[2]);
++}
++static DEVICE_ATTR_RO(mcu_version);
++
++static ssize_t led_mode_show(struct device *dev,
++			     struct device_attribute *attr, char *buf)
++{
++	struct rg556_mcu_joypad *jp = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%u\n", jp->led_mode);
++}
++
++static ssize_t led_mode_store(struct device *dev,
++			      struct device_attribute *attr,
++			      const char *buf, size_t count)
++{
++	struct rg556_mcu_joypad *jp = dev_get_drvdata(dev);
++	u8 val;
++
++	if (kstrtou8(buf, 0, &val))
++		return -EINVAL;
++
++	mutex_lock(&jp->lock);
++	jp->led_mode = val;
++	jp->led_dirty = true;
++	mutex_unlock(&jp->lock);
++
++	schedule_delayed_work(&jp->poll_work, 0);
++	return count;
++}
++static DEVICE_ATTR_RW(led_mode);
++
++static struct attribute *rg556_mcu_attrs[] = {
++	&dev_attr_raw_axes.attr,
++	&dev_attr_cal_centers.attr,
++	&dev_attr_cal_ranges.attr,
++	&dev_attr_calibrate.attr,
++	&dev_attr_auto_range.attr,
++	&dev_attr_deadzone_left.attr,
++	&dev_attr_deadzone_right.attr,
++	&dev_attr_deadzone_triggers.attr,
++	&dev_attr_poll_interval_ms.attr,
++	&dev_attr_mcu_version.attr,
++	&dev_attr_led_mode.attr,
++	NULL,
++};
++
++static const struct attribute_group rg556_mcu_attr_group = {
++	.attrs = rg556_mcu_attrs,
++};
++
++#if IS_ENABLED(CONFIG_LEDS_CLASS)
++static int rg556_mcu_led_set(struct led_classdev *cdev,
++			     enum led_brightness brightness)
++{
++	struct rg556_mcu_joypad *jp =
++		container_of(cdev, struct rg556_mcu_joypad, led_cdev);
++	u16 axes[RG556_NUM_AXES];
++
++	mutex_lock(&jp->lock);
++	jp->led_switch = brightness > 0 ? 1 : 0;
++	jp->led_level = (u8)brightness;
++	jp->led_dirty = true;
++	if (!jp->input_opened)
++		rg556_mcu_xfer_locked(jp, axes);
++	mutex_unlock(&jp->lock);
++
++	return 0;
++}
++#endif
++
++static int rg556_mcu_power_set(struct rg556_mcu_joypad *jp, bool on)
++{
++	int i, ret;
++
++	if (on) {
++		if (jp->vdd) {
++			if (jp->vdd_uv) {
++				ret = regulator_set_voltage(jp->vdd,
++							    jp->vdd_uv,
++							    jp->vdd_uv);
++				if (ret)
++					return ret;
++			}
++			ret = regulator_enable(jp->vdd);
++			if (ret)
++				return ret;
++		}
++		if (jp->sim_vdd) {
++			ret = regulator_enable(jp->sim_vdd);
++			if (ret) {
++				if (jp->vdd)
++					regulator_disable(jp->vdd);
++				return ret;
++			}
++		}
++		for (i = 0; i < RG556_NUM_PWR_CTLS; i++) {
++			if (jp->pwr_ctl_gpios[i])
++				gpiod_set_value_cansleep(jp->pwr_ctl_gpios[i], 1);
++		}
++		if (jp->mcu_pwr_gpio)
++			gpiod_set_value_cansleep(jp->mcu_pwr_gpio, 1);
++		if (jp->reset_gpio)
++			gpiod_set_value_cansleep(jp->reset_gpio, 1);
++		if (jp->wakeup_gpio)
++			gpiod_set_value_cansleep(jp->wakeup_gpio, 1);
++		msleep(20);
++	} else {
++		if (jp->wakeup_gpio)
++			gpiod_set_value_cansleep(jp->wakeup_gpio, 0);
++		if (jp->reset_gpio)
++			gpiod_set_value_cansleep(jp->reset_gpio, 0);
++		if (jp->mcu_pwr_gpio)
++			gpiod_set_value_cansleep(jp->mcu_pwr_gpio, 0);
++		for (i = 0; i < RG556_NUM_PWR_CTLS; i++) {
++			if (jp->pwr_ctl_gpios[i])
++				gpiod_set_value_cansleep(jp->pwr_ctl_gpios[i], 0);
++		}
++		if (jp->sim_vdd)
++			regulator_disable(jp->sim_vdd);
++		if (jp->vdd)
++			regulator_disable(jp->vdd);
++	}
++
++	return 0;
++}
++
++static void rg556_mcu_power_off_action(void *data)
++{
++	struct rg556_mcu_joypad *jp = data;
++
++	rg556_mcu_power_set(jp, false);
++}
++
++static void rg556_mcu_parse_axis_dt(struct rg556_mcu_joypad *jp, int idx,
++				    const char *prefix)
++{
++	struct rg556_axis_cal *c = &jp->cal[idx];
++	char prop[32];
++	u32 val;
++
++	c->center = RG556_RAW_MID_DEFAULT;
++	rg556_seed_range_around_center(c);
++
++	snprintf(prop, sizeof(prop), "%s-center", prefix);
++	if (!device_property_read_u32(jp->dev, prop, &val)) {
++		c->center = val;
++		c->has_dt_center = true;
++	}
++
++	snprintf(prop, sizeof(prop), "%s-min", prefix);
++	if (!device_property_read_u32(jp->dev, prop, &val)) {
++		c->min = val;
++		c->has_dt_range = true;
++	}
++
++	snprintf(prop, sizeof(prop), "%s-max", prefix);
++	if (!device_property_read_u32(jp->dev, prop, &val)) {
++		c->max = val;
++		c->has_dt_range = true;
++	}
++}
++
++static void rg556_mcu_parse_dt(struct rg556_mcu_joypad *jp)
++{
++	static const char * const prefixes[RG556_NUM_AXES] = {
++		"abs-x", "abs-y", "abs-rx", "abs-ry", "abs-z", "abs-rz",
++	};
++	bool all_dt_ranges = true;
++	u32 val;
++	int i;
++
++	jp->poll_interval_ms = RG556_DEFAULT_POLL_MS;
++	if (!device_property_read_u32(jp->dev, "poll-interval-ms", &val) && val)
++		jp->poll_interval_ms = clamp_t(u32, val, 1, 100);
++
++	jp->swap_sticks = device_property_read_bool(jp->dev, "anbernic,swap-sticks");
++
++	for (i = 0; i < RG556_NUM_AXES; i++) {
++		rg556_mcu_parse_axis_dt(jp, i, prefixes[i]);
++		if (!jp->cal[i].has_dt_range)
++			all_dt_ranges = false;
++	}
++
++	/* Stock RG556 inverts ABS_Y and ABS_RY; allow DT override in either direction. */
++	jp->cal[AXIS_LX].invert = device_property_read_bool(jp->dev, "anbernic,invert-absx");
++	jp->cal[AXIS_LY].invert = !device_property_read_bool(jp->dev, "anbernic,no-invert-absy");
++	jp->cal[AXIS_RX].invert = device_property_read_bool(jp->dev, "anbernic,invert-absrx");
++	jp->cal[AXIS_RY].invert = !device_property_read_bool(jp->dev, "anbernic,no-invert-absry");
++
++	jp->auto_range = !all_dt_ranges ||
++			 device_property_read_bool(jp->dev, "anbernic,auto-range");
++
++	jp->deadzone_left = RG556_DEADZONE_DEFAULT;
++	jp->deadzone_right = RG556_DEADZONE_DEFAULT;
++	jp->deadzone_triggers = RG556_DEADZONE_DEFAULT;
++	device_property_read_u32(jp->dev, "deadzone-left", &jp->deadzone_left);
++	device_property_read_u32(jp->dev, "deadzone-right", &jp->deadzone_right);
++	device_property_read_u32(jp->dev, "deadzone-triggers", &jp->deadzone_triggers);
++	device_property_read_u32(jp->dev, "vdd-voltage-microvolt", &jp->vdd_uv);
++}
++
++static struct gpio_desc *rg556_mcu_get_pwr_ctl(struct device *dev,
++					       const char *name)
++{
++	struct gpio_desc *desc;
++	int gpio, ret;
++
++	desc = devm_gpiod_get_optional(dev, name, GPIOD_OUT_LOW);
++	if (desc || IS_ERR(desc))
++		return desc;
++
++	if (!dev->of_node)
++		return NULL;
++
++	gpio = of_get_named_gpio(dev->of_node, name, 0);
++	if (gpio == -ENOENT)
++		return NULL;
++	if (gpio < 0)
++		return ERR_PTR(gpio);
++
++	ret = devm_gpio_request_one(dev, gpio, GPIOF_OUT_INIT_HIGH, name);
++	if (ret)
++		return ERR_PTR(ret);
++
++	return gpio_to_desc(gpio);
++}
++
++static int rg556_mcu_probe(struct spi_device *spi)
++{
++	struct device *dev = &spi->dev;
++	struct rg556_mcu_joypad *jp;
++	struct input_dev *input;
++	char name[24];
++	int i, ret;
++
++	jp = devm_kzalloc(dev, sizeof(*jp), GFP_KERNEL);
++	if (!jp)
++		return -ENOMEM;
++
++	jp->spi = spi;
++	jp->dev = dev;
++	spi_set_drvdata(spi, jp);
++	mutex_init(&jp->lock);
++	INIT_DELAYED_WORK(&jp->poll_work, rg556_mcu_poll_work);
++
++	rg556_mcu_parse_dt(jp);
++
++	jp->sim_vdd = devm_regulator_get_optional(dev, "sim-vdd");
++	if (IS_ERR(jp->sim_vdd)) {
++		if (PTR_ERR(jp->sim_vdd) != -ENODEV)
++			return dev_err_probe(dev, PTR_ERR(jp->sim_vdd),
++					     "failed to get sim-vdd supply\n");
++		jp->sim_vdd = NULL;
++	}
++
++	jp->vdd = devm_regulator_get_optional(dev, "vdd");
++	if (IS_ERR(jp->vdd)) {
++		if (PTR_ERR(jp->vdd) != -ENODEV)
++			return dev_err_probe(dev, PTR_ERR(jp->vdd),
++					     "failed to get vdd supply\n");
++		jp->vdd = NULL;
++	}
++
++	jp->mcu_pwr_gpio = devm_gpiod_get_optional(dev, "mcu-pwr", GPIOD_OUT_LOW);
++	if (IS_ERR(jp->mcu_pwr_gpio))
++		return dev_err_probe(dev, PTR_ERR(jp->mcu_pwr_gpio),
++				     "failed to get mcu-pwr GPIO\n");
++
++	jp->reset_gpio = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_LOW);
++	if (IS_ERR(jp->reset_gpio))
++		return dev_err_probe(dev, PTR_ERR(jp->reset_gpio),
++				     "failed to get reset GPIO\n");
++
++	jp->wakeup_gpio = devm_gpiod_get_optional(dev, "wakeup", GPIOD_OUT_LOW);
++	if (IS_ERR(jp->wakeup_gpio))
++		return dev_err_probe(dev, PTR_ERR(jp->wakeup_gpio),
++				     "failed to get wakeup GPIO\n");
++
++	for (i = 0; i < RG556_NUM_PWR_CTLS; i++) {
++		snprintf(name, sizeof(name), "adc-power-ctl%d", i + 1);
++		jp->pwr_ctl_gpios[i] = rg556_mcu_get_pwr_ctl(dev, name);
++		if (IS_ERR(jp->pwr_ctl_gpios[i]))
++			return dev_err_probe(dev, PTR_ERR(jp->pwr_ctl_gpios[i]),
++					     "failed to get %s GPIO\n", name);
++	}
++
++	ret = rg556_mcu_power_set(jp, true);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to power on MCU\n");
++
++	ret = devm_add_action_or_reset(dev, rg556_mcu_power_off_action, jp);
++	if (ret)
++		return ret;
++
++	spi->mode = SPI_MODE_0;
++	spi->bits_per_word = 8;
++	if (!spi->max_speed_hz)
++		spi->max_speed_hz = 1200000;
++	ret = spi_setup(spi);
++	if (ret)
++		return dev_err_probe(dev, ret, "SPI setup failed\n");
++
++	rg556_mcu_init_tx(jp);
++	jp->led_switch = 0;
++	jp->led_level = 0;
++	jp->led_mode = 1;
++	jp->led_dirty = true;
++
++	input = devm_input_allocate_device(dev);
++	if (!input)
++		return -ENOMEM;
++
++	jp->input = input;
++	input_set_drvdata(input, jp);
++
++	input->name = "Anbernic RG556 Analog Sticks";
++	device_property_read_string(dev, "joypad-name", &input->name);
++	input->phys = dev_name(dev);
++	input->id.bustype = BUS_SPI;
++	input->id.vendor = 0x484b;
++	input->id.product = 0x1101;
++	input->id.version = 0x0100;
++	input->open = rg556_mcu_input_open;
++	input->close = rg556_mcu_input_close;
++
++	for (i = 0; i < 4; i++)
++		input_set_abs_params(input, rg556_axis_codes[i],
++				     RG556_AXIS_MIN, RG556_AXIS_MAX, 0, 0);
++	for (i = 4; i < RG556_NUM_AXES; i++)
++		input_set_abs_params(input, rg556_axis_codes[i],
++				     RG556_TRIG_MIN, RG556_TRIG_MAX, 0, 0);
++
++	mutex_lock(&jp->lock);
++	ret = rg556_mcu_calibrate_locked(jp, false, false);
++	mutex_unlock(&jp->lock);
++	if (ret)
++		dev_warn(dev, "initial MCU auto-calibration failed (%d), using defaults\n",
++			 ret);
++
++	ret = input_register_device(input);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to register input device\n");
++
++	ret = devm_device_add_group(dev, &rg556_mcu_attr_group);
++	if (ret)
++		dev_warn(dev, "failed to create sysfs calibration group: %d\n", ret);
++
++#if IS_ENABLED(CONFIG_LEDS_CLASS)
++	jp->led_cdev.name = "rg556::stick-rings";
++	jp->led_cdev.max_brightness = 255;
++	jp->led_cdev.brightness = 0;
++	jp->led_cdev.brightness_set_blocking = rg556_mcu_led_set;
++
++	ret = devm_led_classdev_register(dev, &jp->led_cdev);
++	if (ret)
++		dev_warn(dev, "failed to register stick-ring LED: %d\n", ret);
++#endif
++
++	dev_info(dev, "RG556 SPI MCU joypad ready (poll %u ms, auto_range=%u, ver=%02x%02x%02x)\n",
++		 jp->poll_interval_ms, jp->auto_range,
++		 jp->mcu_ver[0], jp->mcu_ver[1], jp->mcu_ver[2]);
++
++	return 0;
++}
++
++static void rg556_mcu_remove(struct spi_device *spi)
++{
++	struct rg556_mcu_joypad *jp = spi_get_drvdata(spi);
++
++	cancel_delayed_work_sync(&jp->poll_work);
++}
++
++static int rg556_mcu_suspend(struct device *dev)
++{
++	struct rg556_mcu_joypad *jp = dev_get_drvdata(dev);
++	u16 axes[RG556_NUM_AXES];
++
++	cancel_delayed_work_sync(&jp->poll_work);
++
++	mutex_lock(&jp->lock);
++	jp->led_switch = 0;
++	jp->led_dirty = true;
++	rg556_mcu_xfer_locked(jp, axes);
++	mutex_unlock(&jp->lock);
++
++	rg556_mcu_power_set(jp, false);
++	return 0;
++}
++
++static int rg556_mcu_resume(struct device *dev)
++{
++	struct rg556_mcu_joypad *jp = dev_get_drvdata(dev);
++	int ret;
++
++	ret = rg556_mcu_power_set(jp, true);
++	if (ret)
++		return ret;
++
++	mutex_lock(&jp->lock);
++	rg556_mcu_init_tx(jp);
++	jp->led_switch = jp->led_level > 0 ? 1 : 0;
++	jp->led_dirty = true;
++	mutex_unlock(&jp->lock);
++
++	if (jp->input_opened)
++		schedule_delayed_work(&jp->poll_work,
++				      msecs_to_jiffies(jp->poll_interval_ms));
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(rg556_mcu_pm_ops,
++				rg556_mcu_suspend, rg556_mcu_resume);
++
++static const struct of_device_id rg556_mcu_of_match[] = {
++	{ .compatible = "anbernic,rg556-mcu-joypad" },
++	{ .compatible = "sprd,spi-mcu-joy" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, rg556_mcu_of_match);
++
++static const struct spi_device_id rg556_mcu_spi_ids[] = {
++	{ "rg556-mcu-joypad", 0 },
++	{ "spi-mcu-joy", 0 },
++	{ }
++};
++MODULE_DEVICE_TABLE(spi, rg556_mcu_spi_ids);
++
++static struct spi_driver rg556_mcu_driver = {
++	.driver = {
++		.name = "rg556-mcu-joypad",
++		.of_match_table = rg556_mcu_of_match,
++		.pm = pm_sleep_ptr(&rg556_mcu_pm_ops),
++	},
++	.id_table = rg556_mcu_spi_ids,
++	.probe = rg556_mcu_probe,
++	.remove = rg556_mcu_remove,
++};
++module_spi_driver(rg556_mcu_driver);
++
++MODULE_AUTHOR("Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>");
++MODULE_DESCRIPTION("Anbernic RG556 SPI MCU analog joypad and stick-ring LED driver");
++MODULE_LICENSE("GPL");
