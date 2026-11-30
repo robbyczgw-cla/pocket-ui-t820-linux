@@ -68,3 +68,4 @@
 0068-Input-rg556-singleadc-parse-linux-input-type-before-.patch
 0069-hwmon-pwm-fan-disable-enable-GPIO-and-regulator-acro.patch
 0070-cpuidle-psci-add-disable_cluster-boot-param-to-skip-.patch
+0071-power-supply-aw32257-clear-the-OTG-pin-override-at-s.patch

@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 22:32:11 +0100
+Subject: [PATCH 71/81] power: supply: aw32257: clear the OTG pin override at
+ shutdown
+
+The existing shutdown stops the monitor and clears OPA_MODE while setting
+CEN and HZ. Also clear and verify OTG_EN in REG02 without changing VOREG
+or OTG polarity so self-sourced boost VBUS cannot wake the UMP9620 PMIC.
+
+Based on: weikaizhi4/android_kernel_ums9620 @ dfab7ff34 aw32257_enable_otg(false);
+Awinic AW32257 V1.5 Table 5 and p. 29.
+
+Origin: derived (weikaizhi4/android_kernel_ums9620 @ dfab7ff34 (aw32257_charger.c) & Awinic AW32257 V1.5)
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+
+diff --git a/drivers/power/supply/aw32257.c b/drivers/power/supply/aw32257.c
+index 25a30a4d6..50d029f6d 100644
+--- a/drivers/power/supply/aw32257.c
++++ b/drivers/power/supply/aw32257.c
+@@ -542,6 +542,19 @@ static void aw32257_stop(struct i2c_client *client)
+ 	aw32257_disable(chip, true);
+ }
+ 
++static void aw32257_shutdown(struct i2c_client *client)
++{
++	struct aw32257 *chip = i2c_get_clientdata(client);
++	int ret;
++
++	aw32257_stop(client);
++
++	/* Clear the OTG pin override before the PMIC cuts system power. */
++	ret = aw32257_write_checked(chip, AW32257_VOLTAGE, AW32257_OTG_ENABLE, 0);
++	if (ret)
++		dev_err(&client->dev, "cannot confirm OTG disabled at shutdown: %d\n", ret);
++}
++
+ static DEFINE_SIMPLE_DEV_PM_OPS(aw32257_pm, aw32257_suspend, aw32257_resume);
+ 
+ static const struct of_device_id aw32257_of_match[] = {
+@@ -558,7 +571,7 @@ static struct i2c_driver aw32257_driver = {
+ 	},
+ 	.probe = aw32257_probe,
+ 	.remove = aw32257_stop,
+-	.shutdown = aw32257_stop,
++	.shutdown = aw32257_shutdown,
+ };
+ module_i2c_driver(aw32257_driver);
+ 
