@@ -1,0 +1,7 @@
+build/
+*.o
+*.ko
+*.dtbo
+*.dtb
+*.img
+__pycache__/
