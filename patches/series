@@ -27,3 +27,4 @@
 0027-usb-dwc3-match-the-UMS9620-wrapper-and-core.patch
 0028-power-supply-sc27xx_fuel_gauge-UMP9620-UMS9620-s-PMI.patch
 0029-power-supply-sc27xx_fuel_gauge-the-status-from-the-U.patch
+0030-power-supply-sc27xx_fuel_gauge-UMP9620-s-saved-capac.patch
