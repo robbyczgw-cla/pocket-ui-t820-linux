@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 17:53:41 +0100
+Subject: [PATCH 75/81] power: supply: sc27xx-fgu: fall back to nominal
+ resistance on temp read error and fix temp unit
+
+Keep POWER_SUPPLY_PROP_VOLTAGE_OCV and power_supply_uevent() working even if the PMIC AUXADC fails to report battery temperature:
+- If sc27xx_fgu_get_temp() fails inside sc27xx_fgu_get_vbat_ocv(), warn rate-limited and keep nominal data->internal_resist instead of aborting OCV/uevent.
+- Convert sc27xx_fgu_get_temp() tenths of degC to whole degC via DIV_ROUND_CLOSEST(temp, 10) for power_supply_temp2resist_simple() (matching fgu3).
+- Rate-limit the 'get battery ocv error.' message in sc27xx_fgu_capacity_calibration().
+- POWER_SUPPLY_PROP_TEMP itself still returns the raw ADC error so aw32257 JEITA stays fail-closed.
+
+Origin: ours (pocket-ui RG556 fuel gauge temperature fallback and unit fix)
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+
+diff --git a/drivers/power/supply/sc27xx_fuel_gauge.c b/drivers/power/supply/sc27xx_fuel_gauge.c
+index d4e55ef1d..15990b3d0 100644
+--- a/drivers/power/supply/sc27xx_fuel_gauge.c
++++ b/drivers/power/supply/sc27xx_fuel_gauge.c
+@@ -631,12 +631,20 @@ static int sc27xx_fgu_get_vbat_ocv(struct sc27xx_fgu_data *data, int *val)
+ 	resistance = data->internal_resist;
+ 	if (data->resist_table_len > 0) {
+ 		ret = sc27xx_fgu_get_temp(data, &temp);
+-		if (ret)
+-			return ret;
+-
+-		resistance = power_supply_temp2resist_simple(data->resist_table,
+-						data->resist_table_len, temp);
+-		resistance = data->internal_resist * resistance / 100;
++		if (!ret) {
++			/*
++			 * sc27xx_fgu_get_temp() returns tenths of degC, while the DT
++			 * resistance-temp-table entries are in whole degC.
++			 */
++			resistance = power_supply_temp2resist_simple(data->resist_table,
++							data->resist_table_len,
++							DIV_ROUND_CLOSEST(temp, 10));
++			resistance = data->internal_resist * resistance / 100;
++		} else {
++			dev_warn_ratelimited(data->dev,
++					     "temp read failed (%d), using nominal resistance for OCV\n",
++					     ret);
++		}
+ 	}
+ 
+ 	/* Return the battery OCV in micro volts. */
+@@ -993,7 +1001,7 @@ static void sc27xx_fgu_capacity_calibration(struct sc27xx_fgu_data *data,
+ 
+ 	ret = sc27xx_fgu_get_vbat_ocv(data, &ocv);
+ 	if (ret) {
+-		dev_err(data->dev, "get battery ocv error.\n");
++		dev_err_ratelimited(data->dev, "get battery ocv error.\n");
+ 		return;
+ 	}
+ 
