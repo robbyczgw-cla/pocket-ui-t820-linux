@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 21:37:08 +0100
+Subject: [PATCH 49/81] cpufreq: let the core publish available frequencies on
+ UMS9620
+
+Linux 6.18 cpufreq_add_dev_interface() registers scaling_available_frequencies when the policy has a frequency table. The redundant driver attribute collides with that file and prevents policy creation on RG556.
+
+Reference: Linux 6.18.55 drivers/cpufreq/cpufreq.c, cpufreq-dt.c and scmi-cpufreq.c at dd9d1e376.
+
+Origin: ours (pocket-ui Linux 6.18 cpufreq fix)
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+
+diff --git a/drivers/cpufreq/sprd-cpufreq-v2-driver.c b/drivers/cpufreq/sprd-cpufreq-v2-driver.c
+index ac117d330..c3c12ba35 100644
+--- a/drivers/cpufreq/sprd-cpufreq-v2-driver.c
++++ b/drivers/cpufreq/sprd-cpufreq-v2-driver.c
+@@ -445,7 +445,6 @@ static ssize_t show_scaling_voltage_domain(struct cpufreq_policy *policy, char *
+ cpufreq_freq_attr_ro(scaling_voltage_domain);
+ 
+ static struct freq_attr *sprd_cpufreq_attr[] = {
+-	&cpufreq_freq_attr_scaling_available_freqs,
+ 	&scaling_voltage_table, &scaling_voltage_domain, NULL,
+ };
+ 
