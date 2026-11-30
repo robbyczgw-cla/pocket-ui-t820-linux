@@ -36,3 +36,4 @@
 0036-mmc-sdhci-sprd-Fix-power-sequence.patch
 0037-mmc-sdhci-sprd-acknowledge-the-late-interrupt-after-.patch
 0038-net-wireless-add-the-Unisoc-sprdwcn-Marlin3-Lite-SC2.patch
+0039-wifi-add-the-Unisoc-sc23xx-cfg80211-driver-SC2355-ov.patch

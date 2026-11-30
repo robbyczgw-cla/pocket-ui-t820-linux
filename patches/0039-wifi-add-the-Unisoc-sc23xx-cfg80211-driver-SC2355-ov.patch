@@ -1,0 +1,6633 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 12:03:27 +0100
+Subject: [PATCH 39/81] wifi: add the Unisoc sc23xx cfg80211 driver (SC2355
+ over SDIO)
+
+Import of drivers/net/wireless/unisoc from thwonp/linux-mainline-sprd
+rotate-fixes @ 8dd3fac9562f. Otto Pflueger's integrated-WiFi WIP driver with
+Noxwell's SC2355 SDIO transport (sdio.c, on top of sprdwcn's sdiohal) and
+the fixes of crackerjacques and thwonp (connect wedge, scan sizing, suspend,
+power-off while no interface is up).
+
+Origin: ported (thwonp/linux-mainline-sprd @ 8dd3fac (Otto Pflueger, Noxwell, crackerjacques, thwonp))
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+
+diff --git a/drivers/net/wireless/Kconfig b/drivers/net/wireless/Kconfig
+index 2a1dd8445..b4335bcb4 100644
+--- a/drivers/net/wireless/Kconfig
++++ b/drivers/net/wireless/Kconfig
+@@ -35,6 +35,7 @@ source "drivers/net/wireless/silabs/Kconfig"
+ source "drivers/net/wireless/st/Kconfig"
+ source "drivers/net/wireless/ti/Kconfig"
+ source "drivers/net/wireless/zydas/Kconfig"
++source "drivers/net/wireless/unisoc/Kconfig"
+ source "drivers/net/wireless/sprdwcn/Kconfig"
+ source "drivers/net/wireless/quantenna/Kconfig"
+ 
+diff --git a/drivers/net/wireless/Makefile b/drivers/net/wireless/Makefile
+index daf8cf36f..1753e09b0 100644
+--- a/drivers/net/wireless/Makefile
++++ b/drivers/net/wireless/Makefile
+@@ -20,6 +20,7 @@ obj-$(CONFIG_WLAN_VENDOR_RSI) += rsi/
+ obj-$(CONFIG_WLAN_VENDOR_SILABS) += silabs/
+ obj-$(CONFIG_WLAN_VENDOR_ST) += st/
+ obj-$(CONFIG_WLAN_VENDOR_TI) += ti/
++obj-$(CONFIG_WLAN_VENDOR_UNISOC) += unisoc/
+ obj-$(CONFIG_WLAN_VENDOR_ZYDAS) += zydas/
+ 
+ obj-$(CONFIG_WLAN) += virtual/
+diff --git a/drivers/net/wireless/unisoc/Kconfig b/drivers/net/wireless/unisoc/Kconfig
+new file mode 100644
+index 000000000..90c95fd30
+--- /dev/null
++++ b/drivers/net/wireless/unisoc/Kconfig
+@@ -0,0 +1,40 @@
++# SPDX-License-Identifier: GPL-2.0-only
++config WLAN_VENDOR_UNISOC
++	bool "Unisoc devices"
++	default y
++	help
++	  If you have a wireless card belonging to this class, say Y.
++
++	  Note that the answer to this question doesn't directly affect the
++	  kernel: saying N will just cause the configurator to skip all the
++	  questions about these cards. If you say Y, you will be asked for
++	  your specific card in the following questions.
++
++if WLAN_VENDOR_UNISOC
++
++config SC23XX_CORE
++	tristate
++	select CRC16
++
++config SC23XX_SIPC
++	tristate "Unisoc UMW26xx/SC23xx series integrated WiFi support"
++	depends on CFG80211
++	depends on RPMSG
++	select SC23XX_CORE
++	help
++	  This driver implements support for WiFi on Unisoc SoCs with an
++	  integrated wireless controller combined with an SC23xx-series
++	  chip.
++
++config SC23XX_SDIO
++	tristate "Unisoc SC2355 external SDIO WiFi support"
++	depends on CFG80211
++	depends on UNISOC_WCN_BSP
++	select SC23XX_CORE
++	help
++	  This driver implements support for WiFi on an external Unisoc
++	  SC2355 (Marlin3-Lite) WiFi/BT combo chip attached over SDIO,
++	  using the sprdwcn BSP bus (sdiohal) for transport and firmware
++	  download.
++
++endif
+diff --git a/drivers/net/wireless/unisoc/Makefile b/drivers/net/wireless/unisoc/Makefile
+new file mode 100644
+index 000000000..fe449c213
+--- /dev/null
++++ b/drivers/net/wireless/unisoc/Makefile
+@@ -0,0 +1,10 @@
++sc23xx_wlan-y			+= cmd.o hw_param.o main.o reorder.o txrx.o vif.o
++obj-$(CONFIG_SC23XX_CORE)	+= sc23xx_wlan.o
++sc23xx_wlan_sipc-y		+= sipc.o
++obj-$(CONFIG_SC23XX_SIPC)	+= sc23xx_wlan_sipc.o
++sc23xx_wlan_sdio-y		+= sdio.o
++obj-$(CONFIG_SC23XX_SDIO)	+= sc23xx_wlan_sdio.o
++
++# the SDIO transport rides the BSP sprdwcn bus (sdiohal); its public
++# headers live in that module's private include directory
++CFLAGS_sdio.o			+= -I$(srctree)/drivers/net/wireless/sprdwcn/include
+diff --git a/drivers/net/wireless/unisoc/cmd.c b/drivers/net/wireless/unisoc/cmd.c
+new file mode 100644
+index 000000000..acb1a96e2
+--- /dev/null
++++ b/drivers/net/wireless/unisoc/cmd.c
+@@ -0,0 +1,1710 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Copyright (C) 2025 Otto Pflüger
++ */
++
++#include <linux/crc16.h>
++
++#include "cmd.h"
++#include "txrx.h"
++#include "vif.h"
++
++#define SC23XX_CMD_TIMEOUT	3000
++
++static struct sk_buff *sc23xx_cmd_alloc_skb(u8 cmd, u16 len, u8 ctx_id)
++{
++	struct sk_buff *skb;
++	struct sc23xx_cmd_hdr *hdr;
++
++	skb = alloc_skb(sizeof(*hdr) + len, GFP_KERNEL);
++	if (!skb)
++		return NULL;
++
++	hdr = skb_put_zero(skb, sizeof(*hdr));
++	hdr->common.type = SC23XX_HDR_TYPE_CMD;
++	hdr->common.data_dir = 0;
++	hdr->common.need_rsp = 1;
++	hdr->common.ctx_id = ctx_id;
++	hdr->cmd = cmd;
++	hdr->len = cpu_to_le16(sizeof(*hdr) + len);
++	hdr->timestamp = cpu_to_le32((u32)ktime_to_ms(ktime_get()));
++
++	return skb;
++}
++
++static bool sc23xx_get_ie(struct sk_buff *skb, const u8 **data, u16 *len)
++{
++	if (skb->len < 2)
++		goto no_ie;
++	*len = get_unaligned_le16(skb_pull_data(skb, 2));
++	if (skb->len < *len)
++		goto no_ie;
++	*data = skb_pull_data(skb, *len);
++
++	return true;
++no_ie:
++	*len = 0;
++	*data = NULL;
++	return false;
++}
++
++static int sc23xx_cmd_handle_error(struct sc23xx_dev *sdev,
++				   struct sc23xx_cmd_hdr *hdr)
++{
++	const char *err;
++	int ret = -EINVAL;
++
++	/* The return codes might be inaccurate for some errors since
++	 * not all names provided by Unisoc are equally meaningful.
++	 */
++	switch (hdr->status) {
++	case SC23XX_CMD_STATUS_ARG_ERROR:
++		err = "ARG_ERROR";
++		break;
++	case SC23XX_CMD_STATUS_GET_RESULT_ERROR:
++		err = "GET_RESULT_ERROR";
++		ret = -EREMOTEIO;
++		break;
++	case SC23XX_CMD_STATUS_EXEC_ERROR:
++		err = "EXEC_ERROR";
++		ret = -EREMOTEIO;
++		break;
++	case SC23XX_CMD_STATUS_MALLOC_ERROR:
++		err = "MALLOC_ERROR";
++		ret = -ENOMEM;
++		break;
++	case SC23XX_CMD_STATUS_WIFIMODE_ERROR:
++		err = "WIFIMODE_ERROR";
++		break;
++	case SC23XX_CMD_STATUS_CANNOT_EXEC_ERROR:
++		err = "CANNOT_EXEC_ERROR";
++		ret = -EOPNOTSUPP;
++		break;
++	case SC23XX_CMD_STATUS_NOT_SUPPORT_ERROR:
++		err = "NOT_SUPPORT_ERROR";
++		ret = -EOPNOTSUPP;
++		break;
++	case SC23XX_CMD_STATUS_CRC_ERROR:
++		err = "CRC_ERROR";
++		break;
++	case SC23XX_CMD_STATUS_INI_INDEX_ERROR:
++		err = "INI_INDEX_ERROR";
++		break;
++	case SC23XX_CMD_STATUS_LENGTH_ERROR:
++		err = "LENGTH_ERROR";
++		break;
++	case SC23XX_CMD_STATUS_OTHER_ERROR:
++		err = "OTHER_ERROR";
++		ret = -EREMOTEIO;
++		break;
++	default:
++		err = "unknown error";
++		ret = -EREMOTEIO;
++		break;
++	}
++
++	wiphy_warn(sdev->wiphy, "command %d status: %s\n", hdr->cmd, err);
++
++	return ret;
++}
++
++static int sc23xx_send_cmd_wait(struct sc23xx_dev *sdev, struct sk_buff *skb,
++				struct sk_buff **ret_skb, size_t min_rsp_len)
++{
++	struct sc23xx_cmd_hdr *hdr, *rhdr;
++	struct sk_buff *rskb;
++	int ret;
++
++	hdr = (void *)skb->data;
++	if (skb->len > sizeof(*hdr))
++		wiphy_dbg(sdev->wiphy, "command %d (subcmd %d, len %u)\n",
++			  hdr->cmd, ((u8 *)skb->data)[sizeof(*hdr)], skb->len);
++	else
++		wiphy_dbg(sdev->wiphy, "command %d (len %u)\n",
++			  hdr->cmd, skb->len);
++
++	mutex_lock(&sdev->cmd_lock);
++
++	ret = sc23xx_tx_cmd(sdev, skb);
++	if (ret)
++		goto out;
++
++retry_dequeue:
++	wait_event_timeout(sdev->rsp_wait, !skb_queue_empty(&sdev->rsp_q),
++			   msecs_to_jiffies(SC23XX_CMD_TIMEOUT));
++
++	rskb = skb_dequeue(&sdev->rsp_q);
++	if (!rskb) {
++		wiphy_warn(sdev->wiphy, "command %d timeout\n", hdr->cmd);
++		ret = -ETIMEDOUT;
++		goto out;
++	}
++
++	/* Check that the response is correct and for the right command */
++	rhdr = (void *)rskb->data;
++	if (rskb->len < (sizeof(*rhdr) + min_rsp_len) ||
++	    rskb->len < le16_to_cpu(rhdr->len) || rhdr->cmd != hdr->cmd ||
++	    rhdr->timestamp != hdr->timestamp) {
++		wiphy_err(sdev->wiphy,
++			  "mismatch: rsp ctx=%d len=%d/%d cmd=%d ts=%d, req %d >=%ld %d %d\n",
++			  rhdr->common.ctx_id, le16_to_cpu(rhdr->len), rskb->len,
++			  rhdr->cmd, le32_to_cpu(rhdr->timestamp), hdr->common.ctx_id,
++			  sizeof(*rhdr) + min_rsp_len, hdr->cmd,
++			  le32_to_cpu(hdr->timestamp));
++		dev_kfree_skb(rskb);
++		goto retry_dequeue;
++	}
++
++	if (rhdr->status < 0) {
++		ret = sc23xx_cmd_handle_error(sdev, rhdr);
++		dev_kfree_skb(rskb);
++		goto out;
++	}
++
++	skb_pull(rskb, sizeof(*rhdr));
++
++	if (ret_skb)
++		*ret_skb = rskb;
++	else
++		dev_kfree_skb(rskb);
++
++out:
++	dev_kfree_skb(skb);
++	mutex_unlock(&sdev->cmd_lock);
++
++	return ret;
++}
++
++/*
++ * Number of pad bytes the firmware requires in front of the embedded TX
++ * descriptor in a CMD_TX_DATA command: the descriptor (11 bytes) plus this
++ * pad must total 16. The vendor driver fills it with a don't-care marker.
++ */
++#define SC23XX_DATA2CMD_PAD	5
++
++static void sc23xx_tx_data2cmd_work(struct work_struct *work)
++{
++	struct sc23xx_data2cmd *dc =
++		container_of(work, struct sc23xx_data2cmd, work);
++	struct sk_buff *skb;
++
++	skb = sc23xx_cmd_alloc_skb(CMD_TX_DATA, dc->skb->len, dc->ctx_id);
++	if (skb) {
++		skb_put_data(skb, dc->skb->data, dc->skb->len);
++		sc23xx_send_cmd_wait(dc->sdev, skb, NULL, 0);
++	}
++
++	dev_kfree_skb_any(dc->skb);
++	kfree(dc);
++}
++
++/*
++ * Transmit an 802.1X (EAPOL) frame through the command channel instead of the
++ * data plane. Before the pairwise key is installed the firmware refuses to
++ * transmit a handshake frame handed to it as an ordinary data MSDU, so the
++ * 4-way handshake stalls (the AP keeps retransmitting message 1 and eventually
++ * gives up with reason=2). The vendor driver routes EAPOL/WAPI frames via
++ * CMD_TX_DATA; mirror that here.
++ *
++ * Called from ndo_start_xmit with softirqs disabled, so the actual (sleeping)
++ * command send is deferred to the event workqueue. The command payload is
++ * [pad][tx_data_hdr][802.3 frame], matching sc2355_hif_fill_msdu_dscr().
++ */
++void sc23xx_tx_data2cmd(struct sc23xx_vif *vif, struct sk_buff *skb)
++{
++	static const u8 pad_marker[SC23XX_DATA2CMD_PAD] = "01234";
++	struct sc23xx_dev *sdev = vif->sdev;
++	struct ethhdr *ethhdr = (void *)skb->data;
++	struct sc23xx_tx_data_hdr *hdr;
++	struct sc23xx_data2cmd *dc;
++	unsigned long flags;
++	u16 pkt_len = skb->len;
++	u8 lut_index = 0;
++	u8 *pad;
++	int i;
++
++	dc = kmalloc(sizeof(*dc), GFP_ATOMIC);
++	if (!dc)
++		goto drop;
++
++	/* Resolve the hardware STA LUT index the same way the data path does. */
++	spin_lock_irqsave(&sdev->sta_lock, flags);
++	for (i = SC23XX_STA_IDX_MIN; i <= SC23XX_STA_IDX_MAX; i++) {
++		struct sc23xx_sta *sta = &sdev->sta[i - SC23XX_STA_IDX_MIN];
++
++		if (!sta->valid || sta->ctx_id != vif->idx)
++			continue;
++
++		/* use first entry as fallback in STA mode */
++		if (vif->mode != SC23XX_MODE_AP && !lut_index)
++			lut_index = i;
++
++		if (!memcmp(sta->addr, ethhdr->h_dest, ETH_ALEN)) {
++			lut_index = i;
++			break;
++		}
++	}
++	spin_unlock_irqrestore(&sdev->sta_lock, flags);
++
++	if (!lut_index && vif->mode == SC23XX_MODE_AP)
++		lut_index = SC23XX_STA_IDX_AP_MULTICAST;
++
++	/*
++	 * The firmware asserts (module_id=7 vdev op on sta_idx=0 -> reset) if we
++	 * hand it a unicast frame stamped with an unresolved LUT index. The
++	 * vendor rejects the frame in this case; do the same rather than ship a
++	 * bogus sta_idx=0.
++	 */
++	if (lut_index < SC23XX_STA_IDX_MIN) {
++		wiphy_warn(sdev->wiphy,
++			   "EAPOL TX dropped: no STA LUT index for %pM (mode %d)\n",
++			   ethhdr->h_dest, vif->mode);
++		kfree(dc);
++		goto drop;
++	}
++
++	wiphy_dbg(sdev->wiphy, "EAPOL TX via cmd: dst=%pM lut_index=%u\n",
++		  ethhdr->h_dest, lut_index);
++
++	/* Prepend the TX descriptor (type CMD, no color/seq/credit). */
++	hdr = skb_push(skb, sizeof(*hdr));
++	memset(hdr, 0, sizeof(*hdr));
++	hdr->common.type = SC23XX_HDR_TYPE_CMD;
++	hdr->common.ctx_id = vif->idx;
++	hdr->offset = sizeof(*hdr);
++	hdr->pkt_len = cpu_to_le16(pkt_len);
++	hdr->sta_lut_index = lut_index;
++
++	/* Prepend the firmware's required pad in front of the descriptor. */
++	pad = skb_push(skb, SC23XX_DATA2CMD_PAD);
++	memcpy(pad, pad_marker, SC23XX_DATA2CMD_PAD);
++
++	dc->sdev = sdev;
++	dc->ctx_id = vif->idx;
++	dc->skb = skb;
++	INIT_WORK(&dc->work, sc23xx_tx_data2cmd_work);
++	queue_work(sdev->evt_wq, &dc->work);
++	return;
++
++drop:
++	dev_kfree_skb_any(skb);
++}
++
++int sc23xx_cmd_open(struct sc23xx_vif *vif, const u8 *mac_addr)
++{
++	struct sc23xx_req_open *req;
++	struct sk_buff *skb;
++
++	skb = sc23xx_cmd_alloc_skb(CMD_OPEN, sizeof(*req), vif->idx);
++	if (!skb)
++		return -ENOMEM;
++
++	req = skb_put(skb, sizeof(*req));
++	req->mode = vif->mode;
++	memcpy(req->mac, mac_addr, ETH_ALEN);
++
++	return sc23xx_send_cmd_wait(vif->sdev, skb, NULL, 0);
++}
++
++static int sc23xx_cmd_set_ie(struct sc23xx_vif *vif, u8 type,
++			     const u8 *ie, u16 ie_len)
++{
++	struct sk_buff *skb;
++
++	skb = sc23xx_cmd_alloc_skb(CMD_SET_IE, 3 + ie_len, vif->idx);
++	if (!skb)
++		return -ENOMEM;
++
++	skb_put_u8(skb, type);
++	put_unaligned_le16(ie_len, skb_put(skb, 2));
++	skb_put_data(skb, ie, ie_len);
++
++	return sc23xx_send_cmd_wait(vif->sdev, skb, NULL, 0);
++}
++
++int sc23xx_cmd_close(struct sc23xx_vif *vif)
++{
++	struct sc23xx_req_close *req;
++	struct sk_buff *skb;
++
++	skb = sc23xx_cmd_alloc_skb(CMD_CLOSE, sizeof(*req), vif->idx);
++	if (!skb)
++		return -ENOMEM;
++
++	req = skb_put(skb, sizeof(*req));
++	req->mode = vif->mode;
++
++	return sc23xx_send_cmd_wait(vif->sdev, skb, NULL, 0);
++}
++
++int sc23xx_cmd_set_power_save(struct sc23xx_vif *vif, bool enabled)
++{
++	struct sk_buff *skb;
++
++	skb = sc23xx_cmd_alloc_skb(CMD_POWER_SAVE, 2, vif->idx);
++	if (!skb)
++		return -ENOMEM;
++
++	skb_put_u8(skb, SC23XX_POWER_SAVE_PS_STATE);
++	skb_put_u8(skb, enabled);
++
++	return sc23xx_send_cmd_wait(vif->sdev, skb, NULL, 0);
++}
++
++int sc23xx_cmd_set_suspend(struct sc23xx_vif *vif, bool suspend)
++{
++	struct sk_buff *skb;
++
++	skb = sc23xx_cmd_alloc_skb(CMD_POWER_SAVE, 2, vif->idx);
++	if (!skb)
++		return -ENOMEM;
++
++	skb_put_u8(skb, SC23XX_POWER_SAVE_SUSPEND_RESUME);
++	skb_put_u8(skb, !suspend);
++
++	return sc23xx_send_cmd_wait(vif->sdev, skb, NULL, 0);
++}
++
++int sc23xx_cmd_wakeup_fw(struct sc23xx_vif *vif)
++{
++	struct sk_buff *skb;
++
++	skb = sc23xx_cmd_alloc_skb(CMD_POWER_SAVE, 2, vif->idx);
++	if (!skb)
++		return -ENOMEM;
++
++	skb_put_u8(skb, SC23XX_POWER_SAVE_HOST_WAKEUP_FW);
++	skb_put_u8(skb, 0);
++
++	wiphy_dbg(vif->sdev->wiphy, "waking up firmware\n");
++
++	return sc23xx_send_cmd_wait(vif->sdev, skb, NULL, 0);
++}
++
++int sc23xx_cmd_connect(struct sc23xx_vif *vif, struct cfg80211_connect_params *sme)
++{
++	struct sc23xx_req_connect *req;
++	struct sk_buff *skb;
++	int ret;
++
++	if (vif->state == SC23XX_STATE_CONNECTED)
++		return -EALREADY;
++
++	if (sme->key_len) {
++		struct key_params params = {
++			.key = sme->key,
++			.key_len = sme->key_len,
++			.cipher = sme->crypto.cipher_group,
++		};
++
++		ret = sc23xx_cmd_add_key(vif, sme->key_idx, false, NULL, &params);
++		if (ret)
++			return ret;
++
++		ret = sc23xx_cmd_set_def_key(vif, sme->key_idx);
++		if (ret)
++			return ret;
++	}
++
++	/* The firmware rejects a zero-length IE blob with ARG_ERROR, failing
++	 * the whole connect. No extra assoc IEs is valid (e.g. iw's plain
++	 * open-system connect), so only send the command when there are any. */
++	if (sme->ie_len) {
++		ret = sc23xx_cmd_set_ie(vif, SC23XX_IE_ASSOC_REQ, sme->ie,
++					sme->ie_len);
++		if (ret)
++			return ret;
++	}
++
++	skb = sc23xx_cmd_alloc_skb(CMD_CONNECT, sizeof(*req), vif->idx);
++	if (!skb)
++		return -ENOMEM;
++
++	req = skb_put_zero(skb, sizeof(*req));
++
++	req->wpa_versions = cpu_to_le32(sc23xx_convert_wpa(sme->crypto.wpa_versions));
++
++	if (sme->channel)
++		req->channel = sme->channel->hw_value;
++	else if (sme->channel_hint)
++		req->channel = sme->channel_hint->hw_value;
++
++	if (sme->bssid) {
++		memcpy(req->bssid, sme->bssid, ETH_ALEN);
++		memcpy(vif->bssid, sme->bssid, ETH_ALEN);
++	} else if (sme->bssid_hint) {
++		memcpy(req->bssid, sme->bssid_hint, ETH_ALEN);
++		memcpy(vif->bssid, sme->bssid_hint, ETH_ALEN);
++	} else {
++		dev_kfree_skb(skb);
++		return -EOPNOTSUPP;
++	}
++
++	switch (sme->auth_type) {
++	case NL80211_AUTHTYPE_OPEN_SYSTEM:
++		req->auth_type = SC23XX_AUTH_OPEN;
++		break;
++	case NL80211_AUTHTYPE_SHARED_KEY:
++		req->auth_type = SC23XX_AUTH_SHARED;
++		break;
++	case NL80211_AUTHTYPE_SAE:
++		req->auth_type = SC23XX_AUTH_SAE;
++		break;
++	default:
++		if (sme->crypto.cipher_group == WLAN_CIPHER_SUITE_WEP40 ||
++		    sme->crypto.cipher_group == WLAN_CIPHER_SUITE_WEP104)
++			req->auth_type = SC23XX_AUTH_SHARED;
++		else
++			req->auth_type = SC23XX_AUTH_OPEN;
++		break;
++	}
++
++	if (sme->crypto.n_ciphers_pairwise)
++		req->pairwise_cipher = sc23xx_convert_cipher(sme->crypto.ciphers_pairwise[0]);
++
++	req->group_cipher = sc23xx_convert_cipher(sme->crypto.cipher_group);
++
++	if (sme->crypto.n_akm_suites)
++		req->key_mgmt = sc23xx_convert_akm(sme->crypto.akm_suites[0]);
++
++	req->mfp_enable = sme->mfp;
++
++	if (sme->ssid_len) {
++		memcpy(req->ssid, sme->ssid, sme->ssid_len);
++		req->ssid_len = sme->ssid_len;
++	}
++
++	ret = sc23xx_send_cmd_wait(vif->sdev, skb, NULL, 0);
++	if (ret)
++		return ret;
++
++	vif->state = SC23XX_STATE_CONNECTING;
++
++	return 0;
++}
++
++int sc23xx_cmd_disconnect(struct sc23xx_vif *vif, u16 reason_code)
++{
++	struct sc23xx_req_disconnect *req;
++	struct sk_buff *skb;
++
++	skb = sc23xx_cmd_alloc_skb(CMD_DISCONNECT, sizeof(*req), vif->idx);
++	if (!skb)
++		return -ENOMEM;
++
++	req = skb_put(skb, sizeof(*req));
++	req->reason_code = cpu_to_le16(reason_code);
++
++	return sc23xx_send_cmd_wait(vif->sdev, skb, NULL, 0);
++}
++
++int sc23xx_cmd_add_key(struct sc23xx_vif *vif, u8 key_index, bool pairwise,
++		       const u8 *mac_addr, struct key_params *params)
++{
++	struct sc23xx_req_add_key *req;
++	struct sk_buff *skb;
++
++	if (params->seq_len > sizeof(req->key_seq)) {
++		netdev_err(vif->wdev.netdev, "key seq_len %d too large\n",
++			   params->seq_len);
++		return -EINVAL;
++	}
++
++	if (params->key_len > U8_MAX) {
++		netdev_err(vif->wdev.netdev, "key_len %d too large\n",
++			   params->key_len);
++		return -EINVAL;
++	}
++
++	skb = sc23xx_cmd_alloc_skb(CMD_KEY, sizeof(*req) + params->key_len, vif->idx);
++	if (!skb)
++		return -ENOMEM;
++
++	req = skb_put_zero(skb, sizeof(*req));
++	req->subcmd = SUBCMD_ADD;
++	req->key_index = key_index;
++	req->pairwise = pairwise;
++	if (mac_addr)
++		memcpy(req->mac, mac_addr, ETH_ALEN);
++	if (params->seq)
++		memcpy(req->key_seq, params->seq, params->seq_len);
++	req->cipher_type = sc23xx_convert_cipher(params->cipher) &
++			   SC23XX_CRYPTO_SUITE_MASK;
++	req->key_len = params->key_len;
++
++	if (params->key)
++		skb_put_data(skb, params->key, params->key_len);
++
++	return sc23xx_send_cmd_wait(vif->sdev, skb, NULL, 0);
++}
++
++int sc23xx_cmd_del_key(struct sc23xx_vif *vif, u8 key_index, bool pairwise,
++		       const u8 *mac_addr)
++{
++	struct sc23xx_req_del_key *req;
++	struct sk_buff *skb;
++
++	skb = sc23xx_cmd_alloc_skb(CMD_KEY, sizeof(*req), vif->idx);
++	if (!skb)
++		return -ENOMEM;
++
++	req = skb_put_zero(skb, sizeof(*req));
++	req->subcmd = SUBCMD_DEL;
++	req->key_index = key_index;
++	req->pairwise = pairwise;
++	if (mac_addr)
++		memcpy(req->mac, mac_addr, ETH_ALEN);
++
++	return sc23xx_send_cmd_wait(vif->sdev, skb, NULL, 0);
++}
++
++int sc23xx_cmd_set_def_key(struct sc23xx_vif *vif, u8 key_index)
++{
++	struct sc23xx_req_set_def_key *req;
++	struct sk_buff *skb;
++
++	skb = sc23xx_cmd_alloc_skb(CMD_KEY, sizeof(*req), vif->idx);
++	if (!skb)
++		return -ENOMEM;
++
++	req = skb_put(skb, sizeof(*req));
++	req->subcmd = SUBCMD_SET;
++	req->key_index = key_index;
++
++	return sc23xx_send_cmd_wait(vif->sdev, skb, NULL, 0);
++}
++
++int sc23xx_cmd_set_rekey_data(struct sc23xx_vif *vif,
++			      struct cfg80211_gtk_rekey_data *data)
++{
++	struct sc23xx_req_set_rekey_data *req;
++	struct sk_buff *skb;
++
++	skb = sc23xx_cmd_alloc_skb(CMD_KEY, sizeof(*req), vif->idx);
++	if (!skb)
++		return -ENOMEM;
++
++	req = skb_put(skb, sizeof(*req));
++	req->subcmd = SUBCMD_REKEY;
++	memcpy(req->kek, data->kek, NL80211_KEK_LEN);
++	memcpy(req->kck, data->kck, NL80211_KCK_LEN);
++	memcpy(req->replay_ctr, data->replay_ctr, NL80211_REPLAY_CTR_LEN);
++
++	return sc23xx_send_cmd_wait(vif->sdev, skb, NULL, 0);
++}
++
++int sc23xx_cmd_set_probe_req_ie(struct sc23xx_vif *vif, const u8 *ie, u16 ie_len)
++{
++	return sc23xx_cmd_set_ie(vif, SC23XX_IE_PROBE_REQ, ie, ie_len);
++}
++
++int sc23xx_cmd_scan(struct sc23xx_vif *vif,
++		    struct cfg80211_scan_request *request)
++{
++	struct sc23xx_req_scan *req;
++	struct sk_buff *skb;
++	unsigned int ssids_len = 0, n_chns_5g = 0, req_size;
++	u32 chn_2g_mask = 0;
++	u16 chns_5g[64];
++	int i;
++
++	for (i = 0; i < request->n_ssids; i++)
++		ssids_len += 1 + request->ssids[i].ssid_len;
++
++	/* Count the 5 GHz channels before sizing the command: the header
++	 * length must cover the channel list the firmware reads after the
++	 * SSIDs. */
++	for (i = 0; i < request->n_channels; i++) {
++		u16 ch_idx = request->channels[i]->hw_value;
++
++		if (sc23xx_channel_is_2ghz(ch_idx))
++			chn_2g_mask |= BIT(ch_idx - 1);
++		else if (n_chns_5g < ARRAY_SIZE(chns_5g))
++			chns_5g[n_chns_5g++] = ch_idx;
++	}
++
++	req_size = sizeof(*req) + ssids_len + 2 * (1 + n_chns_5g);
++
++	skb = sc23xx_cmd_alloc_skb(CMD_SCAN, req_size, vif->idx);
++	if (!skb)
++		return -ENOMEM;
++
++	req = skb_put(skb, sizeof(*req));
++
++	req->channel_mask = cpu_to_le32(chn_2g_mask);
++	req->abort = cpu_to_le32(0);
++	req->ssids_len = cpu_to_le16(ssids_len);
++
++	for (i = 0; i < request->n_ssids; i++) {
++		struct cfg80211_ssid *ssid = &request->ssids[i];
++
++		skb_put_u8(skb, ssid->ssid_len);
++		skb_put_data(skb, ssid->ssid, ssid->ssid_len);
++	}
++
++	put_unaligned_le16(n_chns_5g, skb_put(skb, 2));
++	for (i = 0; i < n_chns_5g; i++)
++		put_unaligned_le16(chns_5g[i], skb_put(skb, 2));
++
++	return sc23xx_send_cmd_wait(vif->sdev, skb, NULL, 0);
++}
++
++int sc23xx_cmd_abort_scan(struct sc23xx_vif *vif)
++{
++	struct sc23xx_req_scan *req;
++	struct sk_buff *skb;
++
++	skb = sc23xx_cmd_alloc_skb(CMD_SCAN, sizeof(*req), vif->idx);
++	if (!skb)
++		return -ENOMEM;
++
++	req = skb_put_zero(skb, sizeof(*req));
++	req->abort = cpu_to_le32(1);
++
++	return sc23xx_send_cmd_wait(vif->sdev, skb, NULL, 0);
++}
++
++int sc23xx_cmd_sched_scan_start(struct sc23xx_vif *vif,
++				struct cfg80211_sched_scan_request *request)
++{
++	struct sc23xx_req_sched_scan *req;
++	struct sc23xx_sched_scan_ie_hdr *ie;
++	struct sc23xx_sched_scan_ifrc_ie *ifrc;
++	struct sk_buff *skb;
++	size_t len = sizeof(*req) + sizeof(*ie) + sizeof(*ifrc) +
++		(request->n_ssids > 0 ? sizeof(*ie) : 0) +
++		request->n_ssids * IEEE80211_MAX_SSID_LEN +
++		(request->n_match_sets > 0 ? sizeof(*ie) : 0) +
++		request->n_match_sets * IEEE80211_MAX_SSID_LEN +
++		(request->ie_len > 0 ? sizeof(*ie) : 0) +
++		request->ie_len;
++	int i;
++
++	skb = sc23xx_cmd_alloc_skb(CMD_SCHED_SCAN, len, vif->idx);
++	if (!skb)
++		return -ENOMEM;
++
++	req = skb_put(skb, sizeof(*req));
++	req->start = cpu_to_le16(1);
++	req->buf_flags = cpu_to_le16(1);
++
++	ie = skb_put(skb, sizeof(*ie));
++	ie->type = cpu_to_le16(SC23XX_SCHED_SCAN_IFRC);
++	ie->len = cpu_to_le16(sizeof(*ifrc));
++
++	ifrc = skb_put(skb, sizeof(*ifrc));
++
++	ifrc->interval = cpu_to_le32(request->scan_plans[0].interval);
++
++	/* The firmware apparently understands nl80211_scan_flags */
++	ifrc->flags = cpu_to_le32(request->flags);
++
++	if (request->min_rssi_thold <= NL80211_SCAN_RSSI_THOLD_OFF)
++		ifrc->rssi_thold = 0;
++	else if (request->min_rssi_thold < -127)
++		ifrc->rssi_thold = cpu_to_le32(-127);
++	else
++		ifrc->rssi_thold = cpu_to_le32(request->min_rssi_thold);
++
++	ifrc->n_channels = min_t(u8, ARRAY_SIZE(ifrc->channels),
++				 request->n_channels);
++	for (i = 0; i < ifrc->n_channels; i++)
++		ifrc->channels[i] = request->channels[i]->hw_value;
++
++	if (request->n_ssids > 0) {
++		ie = skb_put(skb, sizeof(*ie));
++		put_unaligned_le16(SC23XX_SCHED_SCAN_SSID, &ie->type);
++		put_unaligned_le16(request->n_ssids * IEEE80211_MAX_SSID_LEN,
++				   &ie->len);
++		for (i = 0; i < request->n_ssids; i++)
++			skb_put_data(skb, request->ssids[i].ssid,
++				     IEEE80211_MAX_SSID_LEN);
++	}
++
++	if (request->n_match_sets > 0) {
++		ie = skb_put(skb, sizeof(*ie));
++		put_unaligned_le16(SC23XX_SCHED_SCAN_MATCH_SSID, &ie->type);
++		put_unaligned_le16(request->n_match_sets *
++				   IEEE80211_MAX_SSID_LEN, &ie->len);
++		for (i = 0; i < request->n_match_sets; i++)
++			skb_put_data(skb, request->match_sets[i].ssid.ssid,
++				     IEEE80211_MAX_SSID_LEN);
++	}
++
++	if (request->ie_len > 0) {
++		ie = skb_put(skb, sizeof(*ie));
++		put_unaligned_le16(SC23XX_SCHED_SCAN_IE, &ie->type);
++		put_unaligned_le16(request->ie_len, &ie->len);
++		skb_put_data(skb, request->ie, request->ie_len);
++	}
++
++	return sc23xx_send_cmd_wait(vif->sdev, skb, NULL, 0);
++}
++
++int sc23xx_cmd_sched_scan_stop(struct sc23xx_vif *vif)
++{
++	struct sc23xx_req_sched_scan *req;
++	struct sk_buff *skb;
++
++	skb = sc23xx_cmd_alloc_skb(CMD_SCHED_SCAN, sizeof(*req), vif->idx);
++	if (!skb)
++		return -ENOMEM;
++
++	req = skb_put(skb, sizeof(*req));
++	req->start = cpu_to_le16(0);
++	req->buf_flags = cpu_to_le16(1);
++
++	return sc23xx_send_cmd_wait(vif->sdev, skb, NULL, 0);
++}
++
++int sc23xx_cmd_mgmt_tx(struct sc23xx_vif *vif, struct cfg80211_mgmt_tx_params *params,
++		       u64 *cookie)
++{
++	struct sc23xx_req_mgmt_tx *req;
++	struct sk_buff *skb;
++
++	if (params->len > U16_MAX) {
++		netdev_err(vif->wdev.netdev, "MGMT tx length %ld too large\n",
++			   params->len);
++		return -EINVAL;
++	}
++
++	skb = sc23xx_cmd_alloc_skb(CMD_TX_MGMT, sizeof(*req) + params->len, vif->idx);
++	if (!skb)
++		return -ENOMEM;
++
++	req = skb_put(skb, sizeof(*req));
++	req->chan = params->chan->hw_value;
++	req->dont_wait_for_ack = params->dont_wait_for_ack;
++	put_unaligned_le32(params->wait, &req->wait);
++	put_unaligned_le64(*cookie, &req->cookie);
++	req->len = cpu_to_le16(params->len);
++
++	skb_put_data(skb, params->buf, params->len);
++
++	return sc23xx_send_cmd_wait(vif->sdev, skb, NULL, 0);
++}
++
++int sc23xx_cmd_set_multicast(struct sc23xx_vif *vif)
++{
++	struct net_device *ndev = vif->wdev.netdev;
++	struct netdev_hw_addr *ha;
++	struct sk_buff *skb;
++
++	skb = sc23xx_cmd_alloc_skb(CMD_MULTICAST_FILTER,
++				   2 + ETH_ALEN * ndev->mc.count,
++				   vif->idx);
++	if (!skb)
++		return -ENOMEM;
++
++	skb_put_u8(skb, 1);
++	skb_put_u8(skb, ndev->mc.count);
++
++	netdev_for_each_mc_addr(ha, ndev)
++		skb_put_data(skb, ha->addr, ETH_ALEN);
++
++	return sc23xx_send_cmd_wait(vif->sdev, skb, NULL, 0);
++}
++
++/*
++ * Tell the firmware the interface's IP address. The vendor driver sends this
++ * from an inetaddr notifier as soon as the address is configured; the
++ * payload is just the raw address, 4 bytes for IPv4 and 16 for IPv6, and the
++ * firmware tells them apart by length.
++ */
++int sc23xx_cmd_notify_ip(struct sc23xx_vif *vif, const u8 *ip, u8 len)
++{
++	struct sk_buff *skb;
++
++	skb = sc23xx_cmd_alloc_skb(CMD_NOTIFY_IP_ACQUIRED, len, vif->idx);
++	if (!skb)
++		return -ENOMEM;
++
++	skb_put_data(skb, ip, len);
++
++	return sc23xx_send_cmd_wait(vif->sdev, skb, NULL, 0);
++}
++
++int sc23xx_cmd_set_mac_addr(struct sc23xx_vif *vif, const u8 *mac_addr)
++{
++	struct sc23xx_req_set_mac_addr *req;
++	struct sk_buff *skb;
++
++	skb = sc23xx_cmd_alloc_skb(CMD_SET_MAC, sizeof(*req), vif->idx);
++	if (!skb)
++		return -ENOMEM;
++
++	req = skb_put(skb, sizeof(*req));
++	req->mode = SC23XX_CONNECT_RANDOM_ADDR;
++	memcpy(req->mac_addr, mac_addr, ETH_ALEN);
++
++	return sc23xx_send_cmd_wait(vif->sdev, skb, NULL, 0);
++}
++
++/* Runs on the ordered event WQ, so sta will never be modified concurrently */
++void sc23xx_cmd_tx_addba_req(struct work_struct *work)
++{
++	struct sc23xx_sta *sta =
++		container_of(work, struct sc23xx_sta, tx_ba_setup.work);
++	struct sc23xx_dev *sdev = sta->sdev;
++	u8 sta_lut_idx = SC23XX_STA_IDX_MIN + (sta - sdev->sta);
++	struct sc23xx_req_tx_addba *req;
++	struct sk_buff *skb, *rskb;
++	u16 capab;
++	int ret;
++
++	if (!sta->ht_enabled || !sta->addba_retries)
++		return;
++
++	skb = sc23xx_cmd_alloc_skb(CMD_ADDBA_REQ, sizeof(*req), sta->ctx_id);
++	if (!skb)
++		return;
++
++	req = skb_put(skb, sizeof(*req));
++
++	req->sta_lut_index = sta_lut_idx;
++	memcpy(req->addr, sta->addr, ETH_ALEN);
++	req->dialog_token = 1;
++	req->timeout = 0;
++
++	capab = IEEE80211_ADDBA_PARAM_POLICY_MASK;
++	/* only tid 0 is used at the moment */
++	capab |= u16_encode_bits(SC23XX_TX_BA_WIN_SIZE,
++				 IEEE80211_ADDBA_PARAM_BUF_SIZE_MASK);
++	req->addba_param = cpu_to_le16(capab);
++
++	ret = sc23xx_send_cmd_wait(sdev, skb, &rskb, 1);
++	if (ret || rskb->data[0]) {
++		if (!ret)
++			dev_kfree_skb(rskb);
++		sta->addba_retries--;
++		wiphy_warn(sdev->wiphy,
++			   "tx addba for sta %d failed, %d retries left\n",
++			   sta_lut_idx, sta->addba_retries);
++		if (sta->addba_retries)
++			queue_delayed_work(sdev->evt_wq, &sta->tx_ba_setup,
++					   msecs_to_jiffies(2000));
++	} else {
++		sta->addba_retries = 0;
++	}
++}
++
++int sc23xx_cmd_addba_rsp(struct sc23xx_dev *sdev, struct sc23xx_sta *sta,
++			 u8 tid)
++{
++	struct sc23xx_req_ba *req;
++	struct sk_buff *skb;
++
++	skb = sc23xx_cmd_alloc_skb(CMD_BA, sizeof(*req), sta->ctx_id);
++	if (!skb)
++		return -ENOMEM;
++
++	req = skb_put(skb, sizeof(*req));
++	req->type = SC23XX_ADDBA_RSP;
++	req->tid = tid;
++	memcpy(req->addr, sta->addr, ETH_ALEN);
++	req->success = 1;
++
++	return sc23xx_send_cmd_wait(sdev, skb, NULL, 0);
++}
++
++int sc23xx_cmd_set_regdom(struct sc23xx_dev *sdev)
++{
++	const struct ieee80211_reg_rule *rules[39];
++	unsigned int n_rules = 0;
++	enum nl80211_band band;
++	struct sk_buff *skb;
++	size_t req_size;
++	int i;
++
++	for (band = 0; band < NUM_NL80211_BANDS &&
++		       n_rules < ARRAY_SIZE(rules); band++) {
++		if (!sdev->wiphy->bands[band])
++			continue;
++
++		for (i = 0; i < sdev->wiphy->bands[band]->n_channels &&
++			    n_rules < ARRAY_SIZE(rules); i++) {
++			const struct ieee80211_reg_rule *reg_rule;
++			struct ieee80211_channel *ch;
++
++			ch = &sdev->wiphy->bands[band]->channels[i];
++
++			reg_rule = freq_reg_info(sdev->wiphy,
++						 MHZ_TO_KHZ(ch->center_freq));
++			if (IS_ERR(reg_rule))
++				continue;
++
++			rules[n_rules++] = reg_rule;
++		}
++	}
++
++	req_size = 4 + 4 + n_rules * sizeof(struct sc23xx_reg_rule);
++
++	skb = sc23xx_cmd_alloc_skb(CMD_SET_REGDOM, req_size, 0);
++	if (!skb)
++		return -ENOMEM;
++
++	*(__le32 *)skb_put(skb, 4) = cpu_to_le32(n_rules);
++
++	skb_put_data(skb, sdev->country_code, 2);
++	skb_put_zero(skb, 2);
++
++	for (i = 0; i < n_rules; i++) {
++		const struct ieee80211_freq_range *freq = &rules[i]->freq_range;
++		const struct ieee80211_power_rule *pwr = &rules[i]->power_rule;
++		struct sc23xx_reg_rule *r =
++			skb_put(skb, sizeof(struct sc23xx_reg_rule));
++
++		r->start_freq_khz = cpu_to_le32(freq->start_freq_khz);
++		r->end_freq_khz = cpu_to_le32(freq->end_freq_khz);
++		r->max_bandwidth_khz = cpu_to_le32(freq->max_bandwidth_khz);
++
++		r->max_antenna_gain = cpu_to_le32(pwr->max_antenna_gain);
++		r->max_eirp = cpu_to_le32(pwr->max_eirp);
++
++		r->flags = cpu_to_le32(rules[i]->flags);
++		r->dfs_cac_ms = cpu_to_le32(rules[i]->dfs_cac_ms);
++	}
++
++	return sc23xx_send_cmd_wait(sdev, skb, NULL, 0);
++}
++
++int sc23xx_download_config_section(struct sc23xx_dev *sdev, u32 section,
++				   const void *data, u16 size)
++{
++	struct sk_buff *skb;
++
++	skb = sc23xx_cmd_alloc_skb(CMD_DOWNLOAD_INI, 4 + size, 0);
++	if (!skb)
++		return -ENOMEM;
++
++	*(__le32 *)skb_put(skb, 4) = cpu_to_le32(section);
++	skb_put_data(skb, data, size);
++
++	return sc23xx_send_cmd_wait(sdev, skb, NULL, 0);
++}
++
++/*
++ * Marlin3-Lite (SC2355) firmware expects a trailing CRC-16 after each INI
++ * section payload and rejects the command with SC23XX_CMD_STATUS_CRC_ERROR
++ * otherwise. The polynomial is CRC-16/MODBUS (0xA001, seed 0xFFFF), which is
++ * exactly the kernel's crc16(). The CRC covers the section payload only, not
++ * the leading section number. Kept separate from
++ * sc23xx_download_config_section() so the integrated (SIPC) config path, whose
++ * firmware does not carry the CRC, is unaffected.
++ */
++int sc23xx_download_ini_section(struct sc23xx_dev *sdev, u32 section,
++				const void *data, u16 size)
++{
++	struct sk_buff *skb;
++
++	skb = sc23xx_cmd_alloc_skb(CMD_DOWNLOAD_INI, 4 + size + 2, 0);
++	if (!skb)
++		return -ENOMEM;
++
++	*(__le32 *)skb_put(skb, 4) = cpu_to_le32(section);
++	skb_put_data(skb, data, size);
++	*(__le16 *)skb_put(skb, 2) = cpu_to_le16(crc16(0xffff, data, size));
++
++	return sc23xx_send_cmd_wait(sdev, skb, NULL, 0);
++}
++
++/*
++ * CMD_SYNC_VERSION handshake. The SC2355 firmware negotiates a per-command
++ * API version map before it will service other commands, so this must be the
++ * first command sent after the chip is up. main_ver and the map are taken
++ * verbatim from the vendor sc2355 api_version table (MAIN_DRV_VERSION = 1).
++ */
++#define SC23XX_API_MAIN_VERSION 1
++
++static const u8 sc23xx_api_map[256] = {
++	1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1,
++	1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
++	1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0,
++	0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
++	1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
++	1, 0, 1, 0, 1, 1, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0,
++	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++	1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0,
++	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++	1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++	1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++	1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++	0, 0, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0,
++};
++
++int sc23xx_sync_version(struct sc23xx_dev *sdev)
++{
++	struct sk_buff *skb;
++
++	skb = sc23xx_cmd_alloc_skb(CMD_SYNC_VERSION,
++				   4 + sizeof(sc23xx_api_map), 0);
++	if (!skb)
++		return -ENOMEM;
++
++	put_unaligned_le32(SC23XX_API_MAIN_VERSION, skb_put(skb, 4));
++	skb_put_data(skb, sc23xx_api_map, sizeof(sc23xx_api_map));
++
++	/* firmware echoes its own version map; we don't need to inspect it */
++	return sc23xx_send_cmd_wait(sdev, skb, NULL, 0);
++}
++EXPORT_SYMBOL_GPL(sc23xx_sync_version);
++
++int sc23xx_get_fw_info(struct sc23xx_dev *sdev)
++{
++	struct sk_buff *skb, *rskb;
++	struct sc23xx_rsp_fw_info_1 *info_1;
++	struct sc23xx_rsp_fw_info_2 *info_2;
++	u32 fw_std, fw_capa, ampdu_params, val;
++	int ret;
++
++	skb = sc23xx_cmd_alloc_skb(CMD_GET_INFO, 0, 0);
++	if (!skb)
++		return -ENOMEM;
++
++	ret = sc23xx_send_cmd_wait(sdev, skb, &rskb, sizeof(*info_1));
++	if (ret)
++		return ret;
++
++	/*
++	 * After SEC1 (sizeof info_1) + wiphy sec2 (sizeof info_2) the response
++	 * carries a 6-byte MAC and a 1-byte credit capability (0 = TX needs
++	 * credit/color flow control, 1 = no credit). Read them before pulling.
++	 */
++	if (rskb->len > sizeof(*info_1) + sizeof(*info_2) + ETH_ALEN) {
++		const u8 *fw_mac = rskb->data + sizeof(*info_1) + sizeof(*info_2);
++
++		sdev->credit_capa = fw_mac[ETH_ALEN];
++		wiphy_dbg(sdev->wiphy, "fw_info: mac=%pM credit_capa=%s\n",
++			  fw_mac, sdev->credit_capa ? "NO_CREDIT" : "WITH_CREDIT");
++
++		if (is_zero_ether_addr(sdev->mac_addr) &&
++		    is_valid_ether_addr(fw_mac))
++			memcpy(sdev->mac_addr, fw_mac, ETH_ALEN);
++	}
++
++	info_1 = skb_pull_data(rskb, sizeof(*info_1));
++
++	fw_std = le32_to_cpu(info_1->fw_std);
++	fw_capa = le32_to_cpu(info_1->fw_capa);
++
++	wiphy_dbg(sdev->wiphy, "Chip model: %x (version 0x%x)\n",
++		  le32_to_cpu(info_1->chip_model),
++		  le32_to_cpu(info_1->chip_version));
++	wiphy_dbg(sdev->wiphy, "FW version: %d, std: 0x%x, capa: 0x%x\n",
++		  le32_to_cpu(info_1->fw_version), fw_std, fw_capa);
++
++	if (fw_capa & SC23XX_CAPA_MC_FILTER)
++		sdev->max_mc_mac_addrs = info_1->max_mc_mac_addrs;
++
++	sdev->wiphy->bands[NL80211_BAND_2GHZ] = &sdev->band_2ghz;
++
++	if (fw_capa & SC23XX_CAPA_5G) {
++		wiphy_dbg(sdev->wiphy, "5GHz band is supported\n");
++		sdev->wiphy->bands[NL80211_BAND_5GHZ] = &sdev->band_5ghz;
++	}
++
++	if (fw_capa & SC23XX_CAPA_AP_SME) {
++		wiphy_dbg(sdev->wiphy, "AP SME is supported\n");
++		sdev->wiphy->flags |= WIPHY_FLAG_HAVE_AP_SME;
++		sdev->wiphy->ap_sme_capa = 1;
++	}
++
++	if ((fw_capa & SC23XX_CAPA_PMK_OKC_OFFLOAD) &&
++	    (fw_capa & SC23XX_CAPA_11R_ROAM_OFFLOAD)) {
++		wiphy_dbg(sdev->wiphy, "Roaming offload is supported\n");
++		sdev->wiphy->flags |= WIPHY_FLAG_SUPPORTS_FW_ROAM;
++	}
++
++	if (fw_capa & SC23XX_CAPA_SCHED_SCAN) {
++		wiphy_dbg(sdev->wiphy, "Scheduled scan is supported\n");
++		wiphy_ext_feature_set(sdev->wiphy,
++				NL80211_EXT_FEATURE_SCHED_SCAN_RELATIVE_RSSI);
++		sdev->wiphy->max_sched_scan_reqs = 1;
++		sdev->wiphy->max_sched_scan_ssids = SC23XX_MAX_PFN_LIST_COUNT;
++		sdev->wiphy->max_match_sets = SC23XX_MAX_PFN_LIST_COUNT;
++		sdev->wiphy->max_sched_scan_ie_len = SC23XX_MAX_SCAN_IE_LEN;
++	}
++
++	info_2 = skb_pull_data(rskb, sizeof(*info_2));
++	if (info_2) {
++		if (info_2->ht_cap_info) {
++			wiphy_dbg(sdev->wiphy, "HT capability info present\n");
++			sdev->band_2ghz.ht_cap.cap = le16_to_cpu(info_2->ht_cap_info);
++		}
++		ampdu_params = le16_to_cpu(info_2->ampdu_params);
++		sdev->band_2ghz.ht_cap.ampdu_factor = ampdu_params & 3;
++		sdev->band_2ghz.ht_cap.ampdu_density = (ampdu_params >> 2) & 7;
++		memcpy(&sdev->band_2ghz.ht_cap.mcs, &info_2->ht_mcs,
++		       sizeof(struct ieee80211_mcs_info));
++
++		if (info_2->ht_cap_info)
++			sdev->band_5ghz.ht_cap.cap = le16_to_cpu(info_2->ht_cap_info);
++		sdev->band_5ghz.ht_cap.ampdu_factor = ampdu_params & 3;
++		sdev->band_5ghz.ht_cap.ampdu_density = (ampdu_params >> 2) & 7;
++		memcpy(&sdev->band_5ghz.ht_cap.mcs, &info_2->ht_mcs,
++		       sizeof(struct ieee80211_mcs_info));
++
++		if (info_2->vht_cap_info) {
++			wiphy_dbg(sdev->wiphy, "VHT capability info present\n");
++			sdev->band_5ghz.vht_cap.cap = le32_to_cpu(info_2->vht_cap_info);
++		}
++		memcpy(&sdev->band_5ghz.vht_cap.vht_mcs, &info_2->vht_mcs,
++		       sizeof(struct ieee80211_vht_mcs_info));
++
++		if (info_2->antenna_tx) {
++			val = le32_to_cpu(info_2->antenna_tx);
++			wiphy_dbg(sdev->wiphy, "Available TX antennas: %d\n", val);
++			sdev->wiphy->available_antennas_tx = val;
++		}
++		if (info_2->antenna_rx) {
++			val = le32_to_cpu(info_2->antenna_rx);
++			wiphy_dbg(sdev->wiphy, "Available RX antennas: %d\n", val);
++			sdev->wiphy->available_antennas_rx = val;
++		}
++		if (info_2->retry_short) {
++			wiphy_dbg(sdev->wiphy, "FW retry_short: %d\n",
++				  info_2->retry_short);
++			sdev->wiphy->retry_short = info_2->retry_short;
++		}
++		if (info_2->retry_long) {
++			wiphy_dbg(sdev->wiphy, "FW retry_long: %d\n",
++				  info_2->retry_long);
++			sdev->wiphy->retry_long = info_2->retry_long;
++		}
++		val = le32_to_cpu(info_2->frag_threshold);
++		if (val && val <= IEEE80211_MAX_FRAG_THRESHOLD) {
++			wiphy_dbg(sdev->wiphy, "FW frag_threshold: %d\n", val);
++			sdev->wiphy->frag_threshold = val;
++		}
++		val = le32_to_cpu(info_2->rts_threshold);
++		if (val && val <= IEEE80211_MAX_RTS_THRESHOLD) {
++			wiphy_dbg(sdev->wiphy, "FW rts_threshold: %d\n", val);
++			sdev->wiphy->rts_threshold = val;
++		}
++	}
++
++	dev_kfree_skb(rskb);
++
++	return 0;
++}
++
++static void sc23xx_handle_connect(struct sc23xx_vif *vif, struct sk_buff *skb)
++{
++	struct wiphy *wiphy = vif->wdev.wiphy;
++	struct sc23xx_evt_connect *hdr;
++	struct cfg80211_roam_info roam_info = { };
++	u16 req_ie_len, rsp_ie_len, bea_ie_len;
++	const u8 *req_ie, *rsp_ie, *bea_ie;
++	struct cfg80211_bss *bss = NULL;
++	u8 type;
++
++	if (skb->len < 3) {
++		wiphy_err(wiphy, "connect event is too short\n");
++		return;
++	}
++
++	type = *skb->data;
++	if (type != SC23XX_CONNECT_DONE && type != SC23XX_ROAM_DONE) {
++		u8 status_code = skb->data[2];
++
++		if (!status_code)
++			status_code = WLAN_STATUS_UNSPECIFIED_FAILURE;
++
++		if (vif->state == SC23XX_STATE_CONNECTING) {
++			cfg80211_connect_result(vif->wdev.netdev, vif->bssid,
++						NULL, 0, NULL, 0, status_code,
++						GFP_KERNEL);
++			schedule_delayed_work(&vif->reset_work, 0);
++		} else if (vif->state == SC23XX_STATE_CONNECTED) {
++			cfg80211_disconnected(vif->wdev.netdev, status_code,
++					      NULL, 0, false, GFP_KERNEL);
++		}
++
++		vif->state = SC23XX_STATE_DISCONNECTED;
++
++		/*
++		 * A connection state change resets the data path. The netdev TX
++		 * queue may have been left stopped by transport backpressure
++		 * (SDIO credit starvation) whose wake condition — draining the
++		 * backlog — can no longer be met across a disconnect/roam, since
++		 * queue state is otherwise only reset on interface up/down. Wake
++		 * it so the next association isn't wedged. Skip if the DMA path
++		 * has its own backpressure asserted (tx_blocked; never on SDIO).
++		 */
++		if (!vif->sdev->tx_blocked)
++			sc23xx_netif_tx(vif->sdev, true);
++
++		return;
++	}
++
++	hdr = skb_pull_data(skb, sizeof(*hdr));
++	if (!hdr) {
++		wiphy_err(wiphy, "connect event is too short\n");
++		return;
++	}
++
++	sc23xx_get_ie(skb, &req_ie, &req_ie_len);
++	sc23xx_get_ie(skb, &rsp_ie, &rsp_ie_len);
++
++	if (sc23xx_get_ie(skb, &bea_ie, &bea_ie_len)) {
++		int freq = sc23xx_channel_to_freq(hdr->channel);
++		struct ieee80211_channel *channel = ieee80211_get_channel(wiphy, freq);
++
++		if (!channel) {
++			wiphy_err(wiphy, "connect on invalid channel %d (freq %d)\n",
++				  hdr->channel, freq);
++			return;
++		}
++
++		bss = cfg80211_inform_bss_frame(wiphy, channel, (void *)bea_ie, bea_ie_len,
++						hdr->signal * 100, GFP_KERNEL);
++	}
++
++	if (hdr->type == SC23XX_CONNECT_DONE) {
++		cfg80211_connect_bss(vif->wdev.netdev, hdr->bssid, bss,
++				     req_ie, req_ie_len, rsp_ie, rsp_ie_len,
++				     WLAN_STATUS_SUCCESS, GFP_KERNEL,
++				     NL80211_TIMEOUT_UNSPECIFIED);
++	} else {
++		roam_info.req_ie = req_ie;
++		roam_info.req_ie_len = req_ie_len;
++		roam_info.resp_ie = rsp_ie;
++		roam_info.resp_ie_len = rsp_ie_len;
++		roam_info.links[0].bssid = hdr->bssid;
++		roam_info.links[0].bss = bss;
++		cfg80211_roamed(vif->wdev.netdev, &roam_info, GFP_KERNEL);
++	}
++
++	vif->state = SC23XX_STATE_CONNECTED;
++
++	/* Clear any stale transport backpressure from before this (re)connect
++	 * so the fresh link starts with the TX queue running. */
++	if (!vif->sdev->tx_blocked)
++		sc23xx_netif_tx(vif->sdev, true);
++}
++
++static void sc23xx_handle_disconnect(struct sc23xx_vif *vif, struct sk_buff *skb)
++{
++	struct wiphy *wiphy = vif->wdev.wiphy;
++	u16 status_code;
++
++	if (skb->len < 2) {
++		wiphy_err(wiphy, "disconnect event is too short\n");
++		return;
++	}
++
++	status_code = le16_to_cpu(*(__le16 *)skb->data);
++
++	if (!status_code)
++		status_code = WLAN_STATUS_UNSPECIFIED_FAILURE;
++
++	if (vif->state == SC23XX_STATE_CONNECTING) {
++		cfg80211_connect_result(vif->wdev.netdev, vif->bssid,
++					NULL, 0, NULL, 0, status_code,
++					GFP_KERNEL);
++	} else if (vif->state == SC23XX_STATE_CONNECTED) {
++		cfg80211_disconnected(vif->wdev.netdev, status_code,
++				      NULL, 0, false, GFP_KERNEL);
++	}
++
++	vif->state = SC23XX_STATE_DISCONNECTED;
++
++	/* Unwedge the TX queue in case transport backpressure left it stopped
++	 * (see sc23xx_handle_connect). */
++	if (!vif->sdev->tx_blocked)
++		sc23xx_netif_tx(vif->sdev, true);
++}
++
++static void sc23xx_handle_scan_done(struct sc23xx_vif *vif, struct sk_buff *skb)
++{
++	struct wiphy *wiphy = vif->wdev.wiphy;
++	u8 type;
++
++	if (skb->len == 0) {
++		wiphy_err(wiphy, "scan done event is too short\n");
++		return;
++	}
++
++	type = *skb->data;
++	switch (type) {
++	case SC23XX_NORMAL_SCAN_DONE:
++		sc23xx_notify_scan_done(vif, false);
++		break;
++	case SC23XX_SCHED_SCAN_DONE:
++		if (test_and_clear_bit(SC23XX_FLAG_SCHED_SCAN, &vif->flags))
++			cfg80211_sched_scan_results(wiphy, 0);
++		break;
++	case SC23XX_SCAN_ERROR:
++		if (test_and_clear_bit(SC23XX_FLAG_SCHED_SCAN, &vif->flags))
++			cfg80211_sched_scan_stopped(wiphy, 0);
++		fallthrough;
++	case SC23XX_SCAN_ABORT_DONE:
++		sc23xx_notify_scan_done(vif, true);
++		break;
++	default:
++		wiphy_err(wiphy, "unhandled scan done event type %d\n", type);
++		break;
++	}
++}
++
++static void sc23xx_handle_mgmt_frame(struct sc23xx_vif *vif, struct sk_buff *skb)
++{
++	struct wiphy *wiphy = vif->wdev.wiphy;
++	struct sc23xx_evt_mgmt_frame *hdr;
++	struct ieee80211_channel *channel;
++	struct cfg80211_bss *bss;
++	int freq, frame_len;
++
++	hdr = skb_pull_data(skb, sizeof(*hdr));
++	if (!hdr) {
++		wiphy_err(wiphy, "MGMT frame event is too short\n");
++		return;
++	}
++
++	freq = sc23xx_channel_to_freq(hdr->channel);
++	channel = ieee80211_get_channel(wiphy, freq);
++	if (!channel) {
++		wiphy_err(wiphy, "MGMT frame on invalid channel %d (freq %d)\n",
++			  hdr->channel, freq);
++		return;
++	}
++
++	frame_len = le16_to_cpu(hdr->len);
++	if (skb->len < frame_len) {
++		wiphy_err(wiphy, "MGMT frame: length %d but got only %d bytes\n",
++			  frame_len, skb->len);
++		return;
++	}
++
++	switch (hdr->type) {
++	case SC23XX_MGMT_TYPE_NORMAL:
++		cfg80211_rx_mgmt(&vif->wdev, freq, 0, skb->data, frame_len, 0);
++		break;
++	case SC23XX_MGMT_TYPE_DEAUTH:
++	case SC23XX_MGMT_TYPE_DISASSOC:
++		cfg80211_rx_unprot_mlme_mgmt(vif->wdev.netdev, skb->data, frame_len);
++		break;
++	case SC23XX_MGMT_TYPE_SCAN:
++		bss = cfg80211_inform_bss_frame(wiphy, channel, (void *)skb->data, frame_len,
++						hdr->signal * 100, GFP_KERNEL);
++		cfg80211_put_bss(wiphy, bss);
++		break;
++	default:
++		wiphy_err(wiphy, "unhandled MGMT frame type %d\n", hdr->type);
++		break;
++	}
++}
++
++static void sc23xx_handle_mgmt_tx_status(struct sc23xx_vif *vif, struct sk_buff *skb)
++{
++	struct wiphy *wiphy = vif->wdev.wiphy;
++	struct sc23xx_evt_mgmt_tx_status *hdr;
++	int frame_len;
++
++	hdr = skb_pull_data(skb, sizeof(*hdr));
++	if (!hdr) {
++		wiphy_err(wiphy, "MGMT tx status event is too short\n");
++		return;
++	}
++
++	frame_len = get_unaligned_le16(&hdr->len);
++	if (skb->len < frame_len) {
++		wiphy_err(wiphy, "MGMT tx status: length %d but got only %d bytes\n",
++			  frame_len, skb->len);
++		return;
++	}
++
++	cfg80211_mgmt_tx_status(&vif->wdev, get_unaligned_le64(&hdr->cookie),
++				skb->data, frame_len, hdr->ack, GFP_KERNEL);
++}
++
++static void sc23xx_handle_ba_mgmt(struct sc23xx_dev *sdev, struct sk_buff *skb)
++{
++	struct sc23xx_evt_ba *hdr;
++	struct sc23xx_sta *sta;
++
++	hdr = skb_pull_data(skb, sizeof(*hdr));
++	if (!hdr) {
++		wiphy_err(sdev->wiphy, "BA event is too short\n");
++		return;
++	}
++
++	if (hdr->sta_lut_index < SC23XX_STA_IDX_MIN ||
++	    hdr->sta_lut_index > SC23XX_STA_IDX_MAX) {
++		wiphy_err(sdev->wiphy, "BA event: STA index %d out of range\n",
++			  hdr->sta_lut_index);
++		return;
++	}
++
++	switch (hdr->type) {
++	case SC23XX_ADDBA_REQ:
++		sc23xx_rx_addba_req(sdev, hdr->sta_lut_index, hdr->tid,
++				    le16_to_cpu(hdr->win.start),
++				    le16_to_cpu(hdr->win.size));
++		break;
++	case SC23XX_DELBA_REQ:
++		sc23xx_rx_delba_req(sdev, hdr->sta_lut_index, hdr->tid);
++		break;
++	case SC23XX_DELTXBA:
++		wiphy_dbg(sdev->wiphy, "tx delba for sta %d\n",
++			  hdr->sta_lut_index);
++		sta = &sdev->sta[hdr->sta_lut_index - SC23XX_STA_IDX_MIN];
++		sta->addba_retries = 3;
++		if (sta->ht_enabled)
++			queue_delayed_work(sdev->evt_wq, &sta->tx_ba_setup,
++					   msecs_to_jiffies(1000));
++		break;
++	default:
++		wiphy_warn(sdev->wiphy, "unhandled BA event: %d\n", hdr->type);
++		break;
++	}
++}
++
++static void sc23xx_handle_sta_lut_index(struct sc23xx_dev *sdev, struct sk_buff *skb)
++{
++	struct sc23xx_evt_sta_lut_ind *hdr;
++	struct sc23xx_sta *sta;
++
++	hdr = skb_pull_data(skb, sizeof(*hdr));
++	if (!hdr) {
++		wiphy_err(sdev->wiphy, "STA LUT index event is too short\n");
++		return;
++	}
++
++	if (hdr->sta_lut_index < SC23XX_STA_IDX_MIN ||
++	    hdr->sta_lut_index > SC23XX_STA_IDX_MAX) {
++		wiphy_err(sdev->wiphy, "STA LUT index %d out of range\n",
++			  hdr->sta_lut_index);
++		return;
++	}
++
++	spin_lock_irq(&sdev->sta_lock);
++	sta = &sdev->sta[hdr->sta_lut_index - SC23XX_STA_IDX_MIN];
++	if (hdr->action == SC23XX_ADD_LUT_IDX ||
++	    hdr->action == SC23XX_UPD_LUT_IDX) {
++		sta->valid = true;
++		sta->ht_enabled = hdr->ht_enabled;
++		sta->addba_retries = 3;
++		sta->ctx_id = hdr->ctx_id;
++		memcpy(sta->addr, hdr->addr, ETH_ALEN);
++	} else {
++		sta->valid = false;
++		sta->ht_enabled = false;
++	}
++	spin_unlock_irq(&sdev->sta_lock);
++
++	/*
++	 * Do NOT set up TX block-ack here. The STA LUT event fires at
++	 * association, before the 4-way handshake and DHCP. Sending CMD_ADDBA_REQ
++	 * that early sets up an aggregation session on an unauthorized/unencrypted
++	 * link; the subsequent group-key (GTK) cipher change then resets the CP
++	 * (module_id=7 vdev op on sta_idx=0). The vendor gates TX ADDBA on
++	 * ip_acquired (post-DHCP) and drives it lazily from the data path. Until
++	 * that is ported, only tear down on invalidation; the firmware can still
++	 * request setup via the DELTXBA BA event once data is flowing.
++	 */
++	if (!sta->ht_enabled)
++		cancel_delayed_work(&sta->tx_ba_setup);
++}
++
++static void sc23xx_handle_fw_pwr_down(struct sc23xx_vif *vif)
++{
++	struct sk_buff *skb;
++	int ret;
++
++	skb = sc23xx_cmd_alloc_skb(CMD_POWER_SAVE, 2, vif->idx);
++	if (!skb)
++		return;
++
++	skb_put_u8(skb, SC23XX_POWER_SAVE_FW_PWR_DOWN_ACK);
++
++	mutex_lock(&vif->sdev->pwr_state_lock);
++
++	if (vif->sdev->pwr_state != SC23XX_PWR_ACTIVE) {
++		skb_put_u8(skb, 1);
++		wiphy_dbg(vif->sdev->wiphy, "firmware suspending\n");
++	} else {
++		skb_put_u8(skb, 0);
++		wiphy_dbg(vif->sdev->wiphy, "not ready to suspend\n");
++	}
++
++	ret = sc23xx_send_cmd_wait(vif->sdev, skb, NULL, 0);
++	if (ret)
++		netdev_err(vif->wdev.netdev, "failed to send pwr down ack\n");
++
++	if (vif->sdev->pwr_state == SC23XX_PWR_HOST_IDLE)
++		vif->sdev->pwr_state = SC23XX_PWR_SUSPENDED;
++
++	mutex_unlock(&vif->sdev->pwr_state_lock);
++}
++
++/*
++ * SC2355 credit-based flow control. The firmware grants per-color TX credits
++ * two ways, both additive: the explicit EVT_SDIO_FLOWCON event and a piggyback
++ * carried in special-data RX frames. It periodically resyncs the host by
++ * sending an all-zero FLOWCON *event*, which zeroes every color (see
++ * sc23xx_handle_flowcon) — mirrors the vendor's `ret == -1` reset path. Honour
++ * that reset: without it, grants accumulate without bound (colors we never send
++ * on climb forever), the host's credit count drifts far above the firmware's
++ * real buffer pool, and a traffic burst overruns the CP and asserts it.
++ *
++ * The vendor never decrements per frame (it relies solely on grant+reset); we
++ * additionally decrement one credit per frame in sc23xx_tx_reserve_credit,
++ * which is a strictly-safer meter within a grant window. Credits gate data TX
++ * on chips reporting credit_capa == SC23XX_TX_WITH_CREDIT.
++ */
++void sc23xx_tx_credit_add(struct sc23xx_dev *sdev, const u8 *flow)
++{
++	int i;
++
++	for (i = 0; i < SC23XX_TX_COLORS; i++)
++		if (flow[i])
++			atomic_add(flow[i], &sdev->tx_credit[i]);
++
++	/*
++	 * Credit just landed: kick the transport in case it parked its TX path
++	 * on credit starvation (see sc23xx_sdio_data_tx_thread). The atomic_add
++	 * above is ordered before the wake, so a thread re-checking
++	 * sc23xx_tx_credit_ready() after the wake sees the new credit.
++	 */
++	if (sdev->bus_ops->tx_kick)
++		sdev->bus_ops->tx_kick(sdev);
++}
++
++static void sc23xx_handle_flowcon(struct sc23xx_dev *sdev, struct sk_buff *skb)
++{
++	const u8 *flow = skb->data;
++	int i, total = 0;
++
++	if (skb->len < SC23XX_TX_COLORS) {
++		wiphy_warn(sdev->wiphy, "flow control event too short\n");
++		return;
++	}
++
++	for (i = 0; i < SC23XX_TX_COLORS; i++)
++		total += flow[i];
++
++	/*
++	 * All-zero FLOWCON event = firmware credit reset/resync: drop every
++	 * color back to zero. Grants that follow rebuild it from the firmware's
++	 * current buffer availability.
++	 */
++	if (total == 0) {
++		for (i = 0; i < SC23XX_TX_COLORS; i++)
++			atomic_set(&sdev->tx_credit[i], 0);
++		wiphy_dbg(sdev->wiphy, "flowcon reset (all-zero): credits cleared\n");
++		return;
++	}
++
++	sc23xx_tx_credit_add(sdev, flow);
++	wiphy_dbg(sdev->wiphy, "flowcon +[%u %u %u %u] now[%d %d %d %d]\n",
++		  flow[0], flow[1], flow[2], flow[3],
++		  atomic_read(&sdev->tx_credit[0]), atomic_read(&sdev->tx_credit[1]),
++		  atomic_read(&sdev->tx_credit[2]), atomic_read(&sdev->tx_credit[3]));
++}
++
++int sc23xx_tx_reserve_credit(struct sc23xx_dev *sdev)
++{
++	int i;
++
++	/*
++	 * The firmware grants credit across all four colors and expects the host
++	 * to spend it across all of them: color 0 is our STA's exclusive color,
++	 * colors 1-3 are a shared pool (unassigned while only one interface is
++	 * up). Spend color 0 first, then borrow from the shared colors when it
++	 * runs dry -- otherwise color 0 starves (refilled only by sparse FLOWCON
++	 * grants) while ~50 shared credits sit idle and we needlessly drop
++	 * frames. Mirrors the vendor's shared-credit borrow
++	 * (sprdwl_fc_get_shared_num). NOTE: this assumes a single active mode;
++	 * multi-interface (AP+STA/P2P) would need per-mode color assignment so we
++	 * don't spend a color the firmware handed to another mode.
++	 */
++	for (i = 0; i < SC23XX_TX_COLORS; i++)
++		if (atomic_dec_if_positive(&sdev->tx_credit[i]) >= 0)
++			return i;
++
++	return -EBUSY;
++}
++EXPORT_SYMBOL_GPL(sc23xx_tx_reserve_credit);
++
++void sc23xx_handle_event(struct work_struct *work)
++{
++	struct sc23xx_event *evt =
++		container_of(work, struct sc23xx_event, work);
++	struct sc23xx_cmd_hdr *hdr = (void *)evt->skb->data;
++	struct sc23xx_vif *vif;
++	u16 payload_len;
++	int srcu_idx;
++
++	if (evt->skb->len < sizeof(*hdr)) {
++		wiphy_err(evt->sdev->wiphy, "event too short, only %d bytes\n",
++			  evt->skb->len);
++		goto out_free;
++	}
++
++	payload_len = le16_to_cpu(hdr->len);
++	if (evt->skb->len < payload_len) {
++		wiphy_err(evt->sdev->wiphy,
++			  "event %d: length %d but got only %d bytes\n",
++			  hdr->cmd, payload_len, evt->skb->len);
++		goto out_free;
++	}
++
++	skb_trim(evt->skb, payload_len);
++	skb_pull(evt->skb, sizeof(*hdr));
++
++	switch (hdr->cmd) {
++	case EVT_BA:
++		sc23xx_handle_ba_mgmt(evt->sdev, evt->skb);
++		goto out_free;
++	case EVT_STA_LUT_INDEX:
++		sc23xx_handle_sta_lut_index(evt->sdev, evt->skb);
++		goto out_free;
++	case EVT_SDIO_FLOWCON:
++		sc23xx_handle_flowcon(evt->sdev, evt->skb);
++		goto out_free;
++	default:
++		break;
++	}
++
++	srcu_idx = srcu_read_lock(&evt->sdev->vif_srcu);
++
++	vif = sc23xx_get_vif(evt->sdev, hdr->common.ctx_id);
++	if (!vif)
++		goto out_unlock;
++
++	switch (hdr->cmd) {
++	case EVT_CONNECT:
++		sc23xx_handle_connect(vif, evt->skb);
++		break;
++	case EVT_DISCONNECT:
++		sc23xx_handle_disconnect(vif, evt->skb);
++		break;
++	case EVT_SCAN_DONE:
++		sc23xx_handle_scan_done(vif, evt->skb);
++		break;
++	case EVT_MGMT_FRAME:
++		sc23xx_handle_mgmt_frame(vif, evt->skb);
++		break;
++	case EVT_MGMT_TX_STATUS:
++		sc23xx_handle_mgmt_tx_status(vif, evt->skb);
++		break;
++	case EVT_FW_PWR_DOWN:
++		sc23xx_handle_fw_pwr_down(vif);
++		break;
++	default:
++		netdev_dbg(vif->wdev.netdev, "event %d\n", hdr->cmd);
++		break;
++	}
++
++out_unlock:
++	srcu_read_unlock(&evt->sdev->vif_srcu, srcu_idx);
++
++out_free:
++	dev_kfree_skb(evt->skb);
++	kfree(evt);
++}
+diff --git a/drivers/net/wireless/unisoc/cmd.h b/drivers/net/wireless/unisoc/cmd.h
+new file mode 100644
+index 000000000..ad9ba9aa3
+--- /dev/null
++++ b/drivers/net/wireless/unisoc/cmd.h
+@@ -0,0 +1,64 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Copyright (C) 2025 Otto Pflüger
++ */
++
++#ifndef __SC23XX_CMD_H
++#define __SC23XX_CMD_H
++
++#include "sc23xx.h"
++
++int sc23xx_cmd_open(struct sc23xx_vif *vif, const u8 *mac_addr);
++int sc23xx_cmd_close(struct sc23xx_vif *vif);
++int sc23xx_cmd_set_power_save(struct sc23xx_vif *vif, bool enabled);
++int sc23xx_cmd_set_suspend(struct sc23xx_vif *vif, bool suspend);
++int sc23xx_cmd_wakeup_fw(struct sc23xx_vif *vif);
++int sc23xx_cmd_connect(struct sc23xx_vif *vif, struct cfg80211_connect_params *sme);
++int sc23xx_cmd_disconnect(struct sc23xx_vif *vif, u16 reason_code);
++int sc23xx_cmd_add_key(struct sc23xx_vif *vif, u8 key_index, bool pairwise,
++		       const u8 *mac_addr, struct key_params *params);
++int sc23xx_cmd_del_key(struct sc23xx_vif *vif, u8 key_index, bool pairwise,
++		       const u8 *mac_addr);
++int sc23xx_cmd_set_def_key(struct sc23xx_vif *vif, u8 key_index);
++int sc23xx_cmd_set_probe_req_ie(struct sc23xx_vif *vif, const u8 *ie, u16 ie_len);
++int sc23xx_cmd_scan(struct sc23xx_vif *vif,
++		    struct cfg80211_scan_request *request);
++int sc23xx_cmd_abort_scan(struct sc23xx_vif *vif);
++int sc23xx_cmd_sched_scan_start(struct sc23xx_vif *vif,
++				struct cfg80211_sched_scan_request *request);
++int sc23xx_cmd_sched_scan_stop(struct sc23xx_vif *vif);
++int sc23xx_cmd_set_rekey_data(struct sc23xx_vif *vif,
++			      struct cfg80211_gtk_rekey_data *data);
++int sc23xx_cmd_mgmt_tx(struct sc23xx_vif *vif, struct cfg80211_mgmt_tx_params *params,
++		       u64 *cookie);
++int sc23xx_cmd_set_multicast(struct sc23xx_vif *vif);
++int sc23xx_cmd_set_mac_addr(struct sc23xx_vif *vif, const u8 *mac_addr);
++int sc23xx_cmd_addba_rsp(struct sc23xx_dev *sdev, struct sc23xx_sta *sta,
++			 u8 tid);
++int sc23xx_cmd_set_regdom(struct sc23xx_dev *sdev);
++int sc23xx_download_config_section(struct sc23xx_dev *sdev, u32 section,
++				   const void *data, u16 size);
++int sc23xx_download_ini_section(struct sc23xx_dev *sdev, u32 section,
++				const void *data, u16 size);
++int sc23xx_get_fw_info(struct sc23xx_dev *sdev);
++int sc23xx_cmd_notify_ip(struct sc23xx_vif *vif, const u8 *ip, u8 len);
++
++void sc23xx_cmd_tx_addba_req(struct work_struct *work);
++
++struct sc23xx_event {
++	struct work_struct work;
++	struct sc23xx_dev *sdev;
++	struct sk_buff *skb;
++};
++
++struct sc23xx_data2cmd {
++	struct work_struct work;
++	struct sc23xx_dev *sdev;
++	struct sk_buff *skb;
++	u8 ctx_id;
++};
++
++void sc23xx_handle_event(struct work_struct *work);
++void sc23xx_tx_data2cmd(struct sc23xx_vif *vif, struct sk_buff *skb);
++
++#endif
+diff --git a/drivers/net/wireless/unisoc/hw_param.c b/drivers/net/wireless/unisoc/hw_param.c
+new file mode 100644
+index 000000000..c28517398
+--- /dev/null
++++ b/drivers/net/wireless/unisoc/hw_param.c
+@@ -0,0 +1,462 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Board-config ("INI") parsing and download for the external Marlin3-Lite
++ * (SC2355) WCN combo.
++ *
++ * Ported from the Unisoc 5.4 vendor sc2355 driver (hw_param.c, cmdevt.c). The
++ * config is a text INI (key = comma-separated values) that is marshalled by a
++ * name table into the wifi_conf_t binary struct and pushed to the chip in four
++ * fixed sections via CMD_DOWNLOAD_INI (each with a trailing CRC-16, handled by
++ * sc23xx_download_ini_section()).
++ *
++ * The vendor's runtime cruft (adaptive-channel globals, prj_name/hulk SKU
++ * selection) is dropped; the caller selects the INI filename for the chip
++ * variant. The name table and struct layout are kept byte-identical so the
++ * on-wire result matches what the firmware was validated against.
++ *
++ * Copyright 2021-2022 Unisoc (Shanghai) Technologies Co., Ltd
++ */
++
++#include <linux/firmware.h>
++#include <linux/kernel.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/vmalloc.h>
++
++#include "sc23xx.h"
++#include "cmd.h"
++#include "hw_param.h"
++
++/* Section numbers in the CMD_DOWNLOAD_INI frame. */
++#define SEC1	1
++#define SEC2	2
++#define SEC3	3
++#define SEC4	4
++
++#define CF_TAB(NAME, MEM_OFFSET, TYPE) \
++	{ NAME, (size_t)(&(((struct wifi_conf_t *)(0))->MEM_OFFSET)), TYPE }
++
++/*
++ * name -> (offset in wifi_conf_t, element type). type: 1=u8, 2=u16, 4=u32.
++ * Kept verbatim from the vendor driver, including the Chain1_153/157 entries
++ * that (in the vendor source) write into chain0 -- preserved so the emitted
++ * bytes match the vendor exactly.
++ */
++static const struct nvm_name_table sc2355_nvm_table[] = {
++	/* [Section 1: Version] */
++	CF_TAB("Major", version.major, 2),
++	CF_TAB("Minor", version.minor, 2),
++
++	/* [Section 2] Board Config */
++	CF_TAB("Calib_Bypass", board_config.calib_bypass, 2),
++	CF_TAB("TxChain_Mask", board_config.txchain_mask, 1),
++	CF_TAB("RxChain_Mask", board_config.rxchain_mask, 1),
++
++	/* [Section 3] Board Config TPC */
++	CF_TAB("DPD_LUT_idx", board_config_tpc.dpd_lut_idx[0], 1),
++	CF_TAB("TPC_Goal_Chain0", board_config_tpc.tpc_goal_chain0[0], 2),
++	CF_TAB("TPC_Goal_Chain1", board_config_tpc.tpc_goal_chain1[0], 2),
++
++	/* [Section 4] TPC-LUT */
++	CF_TAB("Chain0_LUT_0", tpc_lut.chain0_lut[0], 1),
++	CF_TAB("Chain0_LUT_1", tpc_lut.chain0_lut[1], 1),
++	CF_TAB("Chain0_LUT_2", tpc_lut.chain0_lut[2], 1),
++	CF_TAB("Chain0_LUT_3", tpc_lut.chain0_lut[3], 1),
++	CF_TAB("Chain0_LUT_4", tpc_lut.chain0_lut[4], 1),
++	CF_TAB("Chain0_LUT_5", tpc_lut.chain0_lut[5], 1),
++	CF_TAB("Chain0_LUT_6", tpc_lut.chain0_lut[6], 1),
++	CF_TAB("Chain0_LUT_7", tpc_lut.chain0_lut[7], 1),
++	CF_TAB("Chain1_LUT_0", tpc_lut.chain1_lut[0], 1),
++	CF_TAB("Chain1_LUT_1", tpc_lut.chain1_lut[1], 1),
++	CF_TAB("Chain1_LUT_2", tpc_lut.chain1_lut[2], 1),
++	CF_TAB("Chain1_LUT_3", tpc_lut.chain1_lut[3], 1),
++	CF_TAB("Chain1_LUT_4", tpc_lut.chain1_lut[4], 1),
++	CF_TAB("Chain1_LUT_5", tpc_lut.chain1_lut[5], 1),
++	CF_TAB("Chain1_LUT_6", tpc_lut.chain1_lut[6], 1),
++	CF_TAB("Chain1_LUT_7", tpc_lut.chain1_lut[7], 1),
++
++	/* [Section 5] Board Config Frequency Compensation */
++	CF_TAB("2G_Channel_Chain0", board_conf_freq_comp.channel_2g_chain0[0], 1),
++	CF_TAB("2G_Channel_Chain1", board_conf_freq_comp.channel_2g_chain1[0], 1),
++	CF_TAB("5G_Channel_Chain0", board_conf_freq_comp.channel_5g_chain0[0], 1),
++	CF_TAB("5G_Channel_Chain1", board_conf_freq_comp.channel_5g_chain1[0], 1),
++
++	/* [Section 6] Rate To Power with BW 20M */
++	CF_TAB("11b_Power", power_20m.power_11b[0], 1),
++	CF_TAB("11ag_Power", power_20m.power_11ag[0], 1),
++	CF_TAB("11n_Power", power_20m.power_11n[0], 1),
++	CF_TAB("11ac_Power", power_20m.power_11ac[0], 1),
++
++	/* [Section 7] Power Backoff */
++	CF_TAB("Green_WIFI_offset", power_backoff.green_wifi_offset, 1),
++	CF_TAB("HT40_Power_offset", power_backoff.ht40_power_offset, 1),
++	CF_TAB("VHT40_Power_offset", power_backoff.vht40_power_offset, 1),
++	CF_TAB("VHT80_Power_offset", power_backoff.vht80_power_offset, 1),
++	CF_TAB("SAR_Power_offset", power_backoff.sar_power_offset, 1),
++	CF_TAB("Mean_Power_offset", power_backoff.mean_power_offset, 1),
++
++	/* [Section 8] Reg Domain */
++	CF_TAB("reg_domain1", reg_domain.reg_domain1, 4),
++	CF_TAB("reg_domain2", reg_domain.reg_domain2, 4),
++
++	/* [Section 9] Band Edge Power offset (MKK, FCC, ETSI) */
++	CF_TAB("BW20M", band_edge_power_offset.bw20m[0], 1),
++	CF_TAB("BW40M", band_edge_power_offset.bw40m[0], 1),
++	CF_TAB("BW80M", band_edge_power_offset.bw80m[0], 1),
++
++	/* [Section 10] TX Scale */
++	CF_TAB("Chain0_1", tx_scale.chain0[0][0], 1),
++	CF_TAB("Chain1_1", tx_scale.chain1[0][0], 1),
++	CF_TAB("Chain0_2", tx_scale.chain0[1][0], 1),
++	CF_TAB("Chain1_2", tx_scale.chain1[1][0], 1),
++	CF_TAB("Chain0_3", tx_scale.chain0[2][0], 1),
++	CF_TAB("Chain1_3", tx_scale.chain1[2][0], 1),
++	CF_TAB("Chain0_4", tx_scale.chain0[3][0], 1),
++	CF_TAB("Chain1_4", tx_scale.chain1[3][0], 1),
++	CF_TAB("Chain0_5", tx_scale.chain0[4][0], 1),
++	CF_TAB("Chain1_5", tx_scale.chain1[4][0], 1),
++	CF_TAB("Chain0_6", tx_scale.chain0[5][0], 1),
++	CF_TAB("Chain1_6", tx_scale.chain1[5][0], 1),
++	CF_TAB("Chain0_7", tx_scale.chain0[6][0], 1),
++	CF_TAB("Chain1_7", tx_scale.chain1[6][0], 1),
++	CF_TAB("Chain0_8", tx_scale.chain0[7][0], 1),
++	CF_TAB("Chain1_8", tx_scale.chain1[7][0], 1),
++	CF_TAB("Chain0_9", tx_scale.chain0[8][0], 1),
++	CF_TAB("Chain1_9", tx_scale.chain1[8][0], 1),
++	CF_TAB("Chain0_10", tx_scale.chain0[9][0], 1),
++	CF_TAB("Chain1_10", tx_scale.chain1[9][0], 1),
++	CF_TAB("Chain0_11", tx_scale.chain0[10][0], 1),
++	CF_TAB("Chain1_11", tx_scale.chain1[10][0], 1),
++	CF_TAB("Chain0_12", tx_scale.chain0[11][0], 1),
++	CF_TAB("Chain1_12", tx_scale.chain1[11][0], 1),
++	CF_TAB("Chain0_13", tx_scale.chain0[12][0], 1),
++	CF_TAB("Chain1_13", tx_scale.chain1[12][0], 1),
++	CF_TAB("Chain0_14", tx_scale.chain0[13][0], 1),
++	CF_TAB("Chain1_14", tx_scale.chain1[13][0], 1),
++	CF_TAB("Chain0_36", tx_scale.chain0[14][0], 1),
++	CF_TAB("Chain1_36", tx_scale.chain1[14][0], 1),
++	CF_TAB("Chain0_40", tx_scale.chain0[15][0], 1),
++	CF_TAB("Chain1_40", tx_scale.chain1[15][0], 1),
++	CF_TAB("Chain0_44", tx_scale.chain0[16][0], 1),
++	CF_TAB("Chain1_44", tx_scale.chain1[16][0], 1),
++	CF_TAB("Chain0_48", tx_scale.chain0[17][0], 1),
++	CF_TAB("Chain1_48", tx_scale.chain1[17][0], 1),
++	CF_TAB("Chain0_52", tx_scale.chain0[18][0], 1),
++	CF_TAB("Chain1_52", tx_scale.chain1[18][0], 1),
++	CF_TAB("Chain0_56", tx_scale.chain0[19][0], 1),
++	CF_TAB("Chain1_56", tx_scale.chain1[19][0], 1),
++	CF_TAB("Chain0_60", tx_scale.chain0[20][0], 1),
++	CF_TAB("Chain1_60", tx_scale.chain1[20][0], 1),
++	CF_TAB("Chain0_64", tx_scale.chain0[21][0], 1),
++	CF_TAB("Chain1_64", tx_scale.chain1[21][0], 1),
++	CF_TAB("Chain0_100", tx_scale.chain0[22][0], 1),
++	CF_TAB("Chain1_100", tx_scale.chain1[22][0], 1),
++	CF_TAB("Chain0_104", tx_scale.chain0[23][0], 1),
++	CF_TAB("Chain1_104", tx_scale.chain1[23][0], 1),
++	CF_TAB("Chain0_108", tx_scale.chain0[24][0], 1),
++	CF_TAB("Chain1_108", tx_scale.chain1[24][0], 1),
++	CF_TAB("Chain0_112", tx_scale.chain0[25][0], 1),
++	CF_TAB("Chain1_112", tx_scale.chain1[25][0], 1),
++	CF_TAB("Chain0_116", tx_scale.chain0[26][0], 1),
++	CF_TAB("Chain1_116", tx_scale.chain1[26][0], 1),
++	CF_TAB("Chain0_120", tx_scale.chain0[27][0], 1),
++	CF_TAB("Chain1_120", tx_scale.chain1[27][0], 1),
++	CF_TAB("Chain0_124", tx_scale.chain0[28][0], 1),
++	CF_TAB("Chain1_124", tx_scale.chain1[28][0], 1),
++	CF_TAB("Chain0_128", tx_scale.chain0[29][0], 1),
++	CF_TAB("Chain1_128", tx_scale.chain1[29][0], 1),
++	CF_TAB("Chain0_132", tx_scale.chain0[30][0], 1),
++	CF_TAB("Chain1_132", tx_scale.chain1[30][0], 1),
++	CF_TAB("Chain0_136", tx_scale.chain0[31][0], 1),
++	CF_TAB("Chain1_136", tx_scale.chain1[31][0], 1),
++	CF_TAB("Chain0_140", tx_scale.chain0[32][0], 1),
++	CF_TAB("Chain1_140", tx_scale.chain1[32][0], 1),
++	CF_TAB("Chain0_144", tx_scale.chain0[33][0], 1),
++	CF_TAB("Chain1_144", tx_scale.chain1[33][0], 1),
++	CF_TAB("Chain0_149", tx_scale.chain0[34][0], 1),
++	CF_TAB("Chain1_149", tx_scale.chain1[34][0], 1),
++	CF_TAB("Chain0_153", tx_scale.chain0[35][0], 1),
++	CF_TAB("Chain1_153", tx_scale.chain0[35][0], 1),
++	CF_TAB("Chain0_157", tx_scale.chain0[36][0], 1),
++	CF_TAB("Chain1_157", tx_scale.chain0[36][0], 1),
++	CF_TAB("Chain0_161", tx_scale.chain0[37][0], 1),
++	CF_TAB("Chain1_161", tx_scale.chain1[37][0], 1),
++	CF_TAB("Chain0_165", tx_scale.chain0[38][0], 1),
++	CF_TAB("Chain1_165", tx_scale.chain1[38][0], 1),
++
++	/* [Section 11] misc */
++	CF_TAB("DFS_switch", misc.dfs_switch, 1),
++	CF_TAB("power_save_switch", misc.power_save_switch, 1),
++	CF_TAB("ex-Fem_and_ex-LNA_param_setup", misc.fem_lan_param_setup, 1),
++	CF_TAB("rssi_report_diff", misc.rssi_report_diff, 1),
++
++	/* [Section 12] debug reg */
++	CF_TAB("address", debug_reg.address[0], 4),
++	CF_TAB("value", debug_reg.value[0], 4),
++
++	/* [Section 13] coex_config */
++	CF_TAB("bt_performance_cfg0", coex_config.bt_performance_cfg0, 4),
++	CF_TAB("bt_performance_cfg1", coex_config.bt_performance_cfg1, 4),
++	CF_TAB("wifi_performance_cfg0", coex_config.wifi_performance_cfg0, 4),
++	CF_TAB("wifi_performance_cfg2", coex_config.wifi_performance_cfg2, 4),
++	CF_TAB("strategy_cfg0", coex_config.strategy_cfg0, 4),
++	CF_TAB("strategy_cfg1", coex_config.strategy_cfg1, 4),
++	CF_TAB("strategy_cfg2", coex_config.strategy_cfg2, 4),
++	CF_TAB("compatibility_cfg0", coex_config.compatibility_cfg0, 4),
++	CF_TAB("compatibility_cfg1", coex_config.compatibility_cfg1, 4),
++	CF_TAB("ant_cfg0", coex_config.ant_cfg0, 4),
++	CF_TAB("ant_cfg1", coex_config.ant_cfg1, 4),
++	CF_TAB("isolation_cfg0", coex_config.isolation_cfg0, 4),
++	CF_TAB("isolation_cfg1", coex_config.isolation_cfg1, 4),
++	CF_TAB("reserved_cfg0", coex_config.reserved_cfg0, 4),
++	CF_TAB("reserved_cfg1", coex_config.reserved_cfg1, 4),
++	CF_TAB("reserved_cfg2", coex_config.reserved_cfg2, 4),
++	CF_TAB("reserved_cfg3", coex_config.reserved_cfg3, 4),
++	CF_TAB("reserved_cfg4", coex_config.reserved_cfg4, 4),
++	CF_TAB("reserved_cfg5", coex_config.reserved_cfg5, 4),
++	CF_TAB("reserved_cfg6", coex_config.reserved_cfg6, 4),
++	CF_TAB("reserved_cfg7", coex_config.reserved_cfg7, 4),
++
++	/* [Section 14] rf_config */
++	CF_TAB("rf_config", rf_config.rf_data, 1),
++
++	/* [Section 15] wifi_param */
++	CF_TAB("roaming_trigger", wifi_param.roaming_param.trigger, 1),
++	CF_TAB("roaming_delta", wifi_param.roaming_param.delta, 1),
++	CF_TAB("roaming_5g_prefer", wifi_param.roaming_param.band_5g_prefer, 1),
++};
++
++/*
++ * Classify a character while tokenising an INI line:
++ *   1 = identifier char, 2 = decimal digit / '-', 3 = hex marker ('x'/'X'/'.'),
++ *   4 = line/comment terminator, 0 = separator.
++ */
++static int hw_param_nvm_find_type(char key)
++{
++	if ((key >= 'a' && key <= 'w') ||
++	    (key >= 'y' && key <= 'z') ||
++	    (key >= 'A' && key <= 'W') ||
++	    (key >= 'Y' && key <= 'Z') ||
++	    key == '_')
++		return 1;
++	if ((key >= '0' && key <= '9') || key == '-')
++		return 2;
++	if (key == 'x' || key == 'X' || key == '.')
++		return 3;
++	if (key == '\0' || key == '\r' || key == '\n' || key == '#')
++		return 4;
++	return 0;
++}
++
++/* Store the parsed values for one key into the wifi_conf_t at the table offset. */
++static int hw_param_nvm_set_cmd(const struct nvm_name_table *ptable,
++				struct nvm_cali_cmd *cmd, void *p_data)
++{
++	int i;
++	unsigned char *p;
++
++	if (ptable->type != 1 && ptable->type != 2 && ptable->type != 4)
++		return -1;
++
++	p = (unsigned char *)(p_data) + ptable->mem_offset;
++
++	for (i = 0; i < cmd->num; i++) {
++		if (ptable->type == 1)
++			*((unsigned char *)p + i) = (unsigned char)(cmd->par[i]);
++		else if (ptable->type == 2)
++			*((unsigned short *)p + i) = (unsigned short)(cmd->par[i]);
++		else if (ptable->type == 4)
++			*((unsigned int *)p + i) = (unsigned int)(cmd->par[i]);
++	}
++	return 0;
++}
++
++/* Split one INI line into a key (cmd->itm) and its integer values (cmd->par). */
++static void hw_param_nvm_get_cmd_par(char *str, struct nvm_cali_cmd *cmd)
++{
++	int i, j, buftype, ctype, flag;
++	unsigned int m_cmd_num = ARRAY_SIZE(cmd->par);
++	char tmp[64];
++	char c;
++	long val;
++
++	buftype = -1;
++	ctype = 0;
++	flag = 0;
++	memset(cmd, 0, sizeof(struct nvm_cali_cmd));
++
++	for (i = 0, j = 0; j < sizeof(tmp); i++) {
++		c = str[i];
++		ctype = hw_param_nvm_find_type(c);
++		if (ctype == 1 || ctype == 2 || ctype == 3) {
++			tmp[j] = c;
++			j++;
++			if (buftype == -1) {
++				if (ctype == 2)
++					buftype = 2;
++				else
++					buftype = 1;
++			} else if (buftype == 2) {
++				if (ctype == 1)
++					buftype = 1;
++			}
++			continue;
++		}
++		if (buftype != -1) {
++			tmp[j] = '\0';
++
++			if (buftype == 1 && !flag) {
++				strcpy(cmd->itm, tmp);
++				flag = 1;
++			} else {
++				if (kstrtol(tmp, 0, &val))
++					val = 0;
++				if (cmd->num >= m_cmd_num)
++					return;
++				cmd->par[cmd->num] = val & 0xFFFFFFFF;
++				cmd->num++;
++			}
++			buftype = -1;
++			j = 0;
++		}
++		if (!ctype)
++			continue;
++		if (ctype == 4)
++			return;
++	}
++}
++
++static const struct nvm_name_table *
++hw_param_nvm_cf_table_match(struct nvm_cali_cmd *cmd)
++{
++	int i;
++	int len = ARRAY_SIZE(sc2355_nvm_table);
++
++	if (!cmd)
++		return NULL;
++	for (i = 0; i < len; i++) {
++		if (!sc2355_nvm_table[i].itm)
++			continue;
++		if (strcmp(sc2355_nvm_table[i].itm, cmd->itm))
++			continue;
++		return &sc2355_nvm_table[i];
++	}
++	return NULL;
++}
++
++/* Walk the INI buffer line by line, marshalling each recognised key. */
++static int hw_param_nvm_buf_operate(char *pbuf, int file_len, void *p_data)
++{
++	int i, p;
++	struct nvm_cali_cmd *cmd;
++	struct wifi_conf_t *conf;
++	const struct nvm_name_table *ptable;
++
++	if (!pbuf || !file_len)
++		return -1;
++
++	cmd = kzalloc(sizeof(*cmd), GFP_KERNEL);
++	if (!cmd)
++		return -ENOMEM;
++
++	for (i = 0, p = 0; i < file_len; i++) {
++		if (pbuf[i] != '\n' && pbuf[i] != '\r' && pbuf[i] != '\0')
++			continue;
++
++		if ((i - p) >= 5) {
++			hw_param_nvm_get_cmd_par(pbuf + p, cmd);
++			ptable = hw_param_nvm_cf_table_match(cmd);
++			if (ptable) {
++				hw_param_nvm_set_cmd(ptable, cmd, p_data);
++				if (strcmp(ptable->itm, "rf_config") == 0) {
++					conf = (struct wifi_conf_t *)p_data;
++					conf->rf_config.rf_data_len = cmd->num;
++				}
++			}
++		}
++		p = i + 1;
++	}
++
++	kfree(cmd);
++	return 0;
++}
++
++static int sc23xx_parse_hw_param(struct sc23xx_dev *sdev, const char *fw_name,
++				 struct wifi_conf_t *conf)
++{
++	const struct firmware *fw;
++	char *buffer;
++	int ret;
++
++	ret = request_firmware(&fw, fw_name, wiphy_dev(sdev->wiphy));
++	if (ret) {
++		wiphy_err(sdev->wiphy, "failed to load board config %s (%d)\n",
++			  fw_name, ret);
++		return ret;
++	}
++
++	if (!fw->data || !fw->size) {
++		release_firmware(fw);
++		return -EINVAL;
++	}
++
++	/* Parser walks a NUL/newline-delimited copy; keep the fw buffer const. */
++	buffer = vmalloc(fw->size);
++	if (!buffer) {
++		release_firmware(fw);
++		return -ENOMEM;
++	}
++	memcpy(buffer, fw->data, fw->size);
++	ret = hw_param_nvm_buf_operate(buffer, fw->size, conf);
++	vfree(buffer);
++	release_firmware(fw);
++
++	return ret;
++}
++
++int sc23xx_load_hw_param(struct sc23xx_dev *sdev, const char *fw_name)
++{
++	struct wifi_conf_t *conf;
++	struct wifi_conf_sec1_t *sec1;
++	struct wifi_conf_sec2_t *sec2;
++	struct wifi_config_param_t *wifi_param;
++	int ret;
++
++	conf = kzalloc(sizeof(*conf), GFP_KERNEL);
++	if (!conf)
++		return -ENOMEM;
++
++	ret = sc23xx_parse_hw_param(sdev, fw_name, conf);
++	if (ret)
++		goto out;
++
++	/* sec1/sec2 alias the head of wifi_conf_t; rf/param are separate. */
++	sec1 = (struct wifi_conf_sec1_t *)conf;
++	sec2 = (struct wifi_conf_sec2_t *)((char *)conf +
++					   sizeof(struct wifi_conf_sec1_t));
++	wifi_param = &conf->wifi_param;
++
++	ret = sc23xx_download_ini_section(sdev, SEC1, sec1, sizeof(*sec1));
++	if (ret)
++		goto out;
++
++	ret = sc23xx_download_ini_section(sdev, SEC2, sec2, sizeof(*sec2));
++	if (ret)
++		goto out;
++
++	if (conf->rf_config.rf_data_len) {
++		ret = sc23xx_download_ini_section(sdev, SEC3,
++						  conf->rf_config.rf_data,
++						  conf->rf_config.rf_data_len);
++		if (ret)
++			goto out;
++	}
++
++	ret = sc23xx_download_ini_section(sdev, SEC4, wifi_param,
++					  sizeof(*wifi_param));
++
++out:
++	kfree(conf);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(sc23xx_load_hw_param);
+diff --git a/drivers/net/wireless/unisoc/hw_param.h b/drivers/net/wireless/unisoc/hw_param.h
+new file mode 100644
+index 000000000..a332a2dc1
+--- /dev/null
++++ b/drivers/net/wireless/unisoc/hw_param.h
+@@ -0,0 +1,213 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Board-config ("INI") parsing and download for the external Marlin3-Lite
++ * (SC2355) WCN combo. Ported from the Unisoc 5.4 vendor sc2355 driver
++ * (hw_param.{c,h}, cmdevt.c). The struct layouts below are ABI: the firmware
++ * consumes them byte-for-byte, so field types/order/padding must not change.
++ *
++ * Copyright 2021-2022 Unisoc (Shanghai) Technologies Co., Ltd
++ */
++
++#ifndef __SC23XX_HW_PARAM_H__
++#define __SC23XX_HW_PARAM_H__
++
++#include <linux/types.h>
++
++struct sc23xx_dev;
++
++/* Parser working state (not part of the firmware ABI). */
++struct nvm_cali_cmd {
++	s8 itm[64];
++	s32 par[512];
++	s32 num;
++};
++
++struct nvm_name_table {
++	s8 *itm;
++	u32 mem_offset;
++	s32 type;
++};
++
++/* [Section 1: Version] */
++struct version_t {
++	u16 major;
++	u16 minor;
++};
++
++/* [Section 2: Board Config] */
++struct board_config_t {
++	u16 calib_bypass;
++	u8 txchain_mask;
++	u8 rxchain_mask;
++};
++
++/* [Section 3: Board Config TPC] */
++struct board_config_tpc_t {
++	u8 dpd_lut_idx[8];
++	u16 tpc_goal_chain0[8];
++	u16 tpc_goal_chain1[8];
++};
++
++struct tpc_element_lut_t {
++	u8 rf_gain_idx;
++	u8 pa_bias_idx;
++	s8 dvga_offset;
++	s8 residual_error;
++};
++
++/* [Section 4: TPC-LUT] */
++struct tpc_lut_t {
++	struct tpc_element_lut_t chain0_lut[8];
++	struct tpc_element_lut_t chain1_lut[8];
++};
++
++/* [Section 5: Board Config Frequency Compensation] */
++struct board_conf_freq_comp_t {
++	s8 channel_2g_chain0[14];
++	s8 channel_2g_chain1[14];
++	s8 channel_5g_chain0[25];
++	s8 channel_5g_chain1[25];
++	s8 reserved[2];
++};
++
++/* [Section 6: Rate To Power with BW 20M] */
++struct power_20m_t {
++	s8 power_11b[4];
++	s8 power_11ag[8];
++	s8 power_11n[17];
++	s8 power_11ac[20];
++	s8 reserved[3];
++};
++
++/* [Section 7: Power Backoff] */
++struct power_backoff_t {
++	s8 green_wifi_offset;
++	s8 ht40_power_offset;
++	s8 vht40_power_offset;
++	s8 vht80_power_offset;
++	s8 sar_power_offset;
++	s8 mean_power_offset;
++	s8 reserved[2];
++};
++
++/* [Section 8: Reg Domain] */
++struct reg_domain_t {
++	u32 reg_domain1;
++	u32 reg_domain2;
++};
++
++/* [Section 9: Band Edge Power offset (MKK, FCC, ETSI)] */
++struct band_edge_power_offset_t {
++	u8 bw20m[39];
++	u8 bw40m[21];
++	u8 bw80m[6];
++	u8 reserved[2];
++};
++
++/* [Section 10: TX Scale] */
++struct tx_scale_t {
++	s8 chain0[39][16];
++	s8 chain1[39][16];
++};
++
++/* [Section 11: misc] */
++struct misc_t {
++	s8 dfs_switch;
++	s8 power_save_switch;
++	s8 fem_lan_param_setup;
++	s8 rssi_report_diff;
++};
++
++/* [Section 12: debug reg] */
++struct debug_reg_t {
++	u32 address[16];
++	u32 value[16];
++};
++
++/* [Section 13: coex_config] */
++struct coex_config_t {
++	u32 bt_performance_cfg0;
++	u32 bt_performance_cfg1;
++	u32 wifi_performance_cfg0;
++	u32 wifi_performance_cfg2;
++	u32 strategy_cfg0;
++	u32 strategy_cfg1;
++	u32 strategy_cfg2;
++	u32 compatibility_cfg0;
++	u32 compatibility_cfg1;
++	u32 ant_cfg0;
++	u32 ant_cfg1;
++	u32 isolation_cfg0;
++	u32 isolation_cfg1;
++	u32 reserved_cfg0;
++	u32 reserved_cfg1;
++	u32 reserved_cfg2;
++	u32 reserved_cfg3;
++	u32 reserved_cfg4;
++	u32 reserved_cfg5;
++	u32 reserved_cfg6;
++	u32 reserved_cfg7;
++};
++
++struct rf_config_t {
++	int rf_data_len;
++	u8 rf_data[1500];
++};
++
++/* wifi config section 1 struct */
++struct wifi_conf_sec1_t {
++	struct version_t version;
++	struct board_config_t board_config;
++	struct board_config_tpc_t board_config_tpc;
++	struct tpc_lut_t tpc_lut;
++	struct board_conf_freq_comp_t board_conf_freq_comp;
++	struct power_20m_t power_20m;
++	struct power_backoff_t power_backoff;
++	struct reg_domain_t reg_domain;
++	struct band_edge_power_offset_t band_edge_power_offset;
++};
++
++/* wifi config section 2 struct */
++struct wifi_conf_sec2_t {
++	struct tx_scale_t tx_scale;
++	struct misc_t misc;
++	struct debug_reg_t debug_reg;
++	struct coex_config_t coex_config;
++};
++
++struct roaming_param_t {
++	u8 trigger;
++	u8 delta;
++	u8 band_5g_prefer;
++};
++
++struct wifi_config_param_t {
++	struct roaming_param_t roaming_param;
++};
++
++/* full wifi config struct (parse target; sec1/sec2 alias its head) */
++struct wifi_conf_t {
++	struct version_t version;
++	struct board_config_t board_config;
++	struct board_config_tpc_t board_config_tpc;
++	struct tpc_lut_t tpc_lut;
++	struct board_conf_freq_comp_t board_conf_freq_comp;
++	struct power_20m_t power_20m;
++	struct power_backoff_t power_backoff;
++	struct reg_domain_t reg_domain;
++	struct band_edge_power_offset_t band_edge_power_offset;
++	struct tx_scale_t tx_scale;
++	struct misc_t misc;
++	struct debug_reg_t debug_reg;
++	struct coex_config_t coex_config;
++	struct rf_config_t rf_config;
++	struct wifi_config_param_t wifi_param;
++};
++
++/*
++ * Parse the board-config INI named @fw_name and download it to the chip as
++ * CRC'd INI sections. Caller (transport) picks @fw_name for the chip variant.
++ */
++int sc23xx_load_hw_param(struct sc23xx_dev *sdev, const char *fw_name);
++
++#endif /* __SC23XX_HW_PARAM_H__ */
+diff --git a/drivers/net/wireless/unisoc/main.c b/drivers/net/wireless/unisoc/main.c
+new file mode 100644
+index 000000000..f14e46b13
+--- /dev/null
++++ b/drivers/net/wireless/unisoc/main.c
+@@ -0,0 +1,730 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Copyright (C) 2025 Otto Pflüger
++ */
++
++#include <linux/firmware.h>
++#include <linux/nvmem-consumer.h>
++#include <linux/rtnetlink.h>
++
++#include "sc23xx.h"
++
++#include "cmd.h"
++#include "txrx.h"
++#include "vif.h"
++
++#define SC23XX_CONFIG_MAGIC 0x4353	/* "SC" (little-endian) */
++
++#define CHAN2G(_idx, _freq) { \
++	.band = NL80211_BAND_2GHZ, \
++	.center_freq = (_freq), \
++	.hw_value = (_idx), \
++	.max_power = 30, \
++}
++
++#define CHAN5G(_idx, _freq) { \
++	.band = NL80211_BAND_5GHZ, \
++	.center_freq = (_freq), \
++	.hw_value = (_idx), \
++	.max_power = 30, \
++}
++
++#define RATE(_bitrate) { \
++	.bitrate = (_bitrate), \
++	.hw_value = (_bitrate / 10), \
++}
++
++#define RATE_EXT(_idx, _bitrate) { \
++	.bitrate = (_bitrate), \
++	.hw_value = 0x80 + (_idx), \
++}
++
++static struct ieee80211_channel sc23xx_2ghz_channels[] = {
++	CHAN2G(1, 2412), CHAN2G(2, 2417), CHAN2G(3, 2422),
++	CHAN2G(4, 2427), CHAN2G(5, 2432), CHAN2G(6, 2437),
++	CHAN2G(7, 2442), CHAN2G(8, 2447), CHAN2G(9, 2452),
++	CHAN2G(10, 2457), CHAN2G(11, 2462), CHAN2G(12, 2467),
++	CHAN2G(13, 2472), CHAN2G(14, 2484),
++};
++
++static struct ieee80211_rate sc23xx_rates[] = {
++	RATE(10), RATE(20), RATE(55), RATE(110),
++	RATE(60), RATE(90), RATE(120), RATE(180),
++	RATE(240), RATE(360), RATE(480), RATE(540),
++
++	RATE_EXT(0, 65), RATE_EXT(1, 130),
++	RATE_EXT(2, 195), RATE_EXT(3, 260),
++	RATE_EXT(4, 390), RATE_EXT(5, 520),
++	RATE_EXT(6, 585), RATE_EXT(7, 650),
++
++	RATE_EXT(8, 130), RATE_EXT(9, 260),
++	RATE_EXT(10, 390), RATE_EXT(11, 520),
++	RATE_EXT(12, 780), RATE_EXT(13, 1040),
++	RATE_EXT(14, 1170), RATE_EXT(15, 1300),
++};
++
++static struct ieee80211_channel sc23xx_5ghz_channels[] = {
++	CHAN5G(36, 5180), CHAN5G(40, 5200), CHAN5G(44, 5220),
++	CHAN5G(48, 5240), CHAN5G(52, 5260), CHAN5G(56, 5280),
++	CHAN5G(60, 5300), CHAN5G(64, 5320), CHAN5G(100, 5500),
++	CHAN5G(104, 5520), CHAN5G(108, 5540), CHAN5G(112, 5560),
++	CHAN5G(116, 5580), CHAN5G(120, 5600), CHAN5G(124, 5620),
++	CHAN5G(128, 5640), CHAN5G(132, 5660), CHAN5G(136, 5680),
++	CHAN5G(140, 5700), CHAN5G(144, 5720), CHAN5G(149, 5745),
++	CHAN5G(153, 5765), CHAN5G(157, 5785), CHAN5G(161, 5805),
++	CHAN5G(165, 5825),
++};
++
++static const u32 sc23xx_cipher_suites[] = {
++	WLAN_CIPHER_SUITE_WEP40,
++	WLAN_CIPHER_SUITE_WEP104,
++	WLAN_CIPHER_SUITE_TKIP,
++	WLAN_CIPHER_SUITE_CCMP,
++	WLAN_CIPHER_SUITE_SMS4,
++	WLAN_CIPHER_SUITE_AES_CMAC,
++	WLAN_CIPHER_SUITE_GCMP_256,
++	WLAN_CIPHER_SUITE_BIP_GMAC_256,
++};
++
++static const struct ieee80211_txrx_stypes sc23xx_mgmt_stypes[NUM_NL80211_IFTYPES] = {
++	[NL80211_IFTYPE_STATION] = {
++		.tx = 0xffff,
++		.rx = BIT(IEEE80211_STYPE_ACTION >> 4) |
++		BIT(IEEE80211_STYPE_PROBE_REQ >> 4)
++	},
++	[NL80211_IFTYPE_AP] = {
++		.tx = 0xffff,
++		.rx = BIT(IEEE80211_STYPE_ASSOC_REQ >> 4) |
++		BIT(IEEE80211_STYPE_REASSOC_REQ >> 4) |
++		BIT(IEEE80211_STYPE_PROBE_REQ >> 4) |
++		BIT(IEEE80211_STYPE_DISASSOC >> 4) |
++		BIT(IEEE80211_STYPE_AUTH >> 4) |
++		BIT(IEEE80211_STYPE_DEAUTH >> 4) |
++		BIT(IEEE80211_STYPE_ACTION >> 4)
++	},
++};
++
++/*
++ * System suspend/resume for WiFi is NOT driven through cfg80211's wiphy
++ * .suspend/.resume. The wiphy's parent is a platform_device, while the SDIO
++ * bus (sdiohal) hangs off an sdio_func under the mmc host, so the two are
++ * unordered in the dpm list: cfg80211 would try to send the suspend command
++ * *after* sdiohal has already quiesced the bus, and it times out (-110).
++ *
++ * Instead the suspend/resume handshake is issued from the sdiohal
++ * power_notify callback (see sc23xx_sdio_power_notify in sdio.c), which runs
++ * inside sdiohal_suspend() while the bus is still up.
++ */
++int sc23xx_set_suspend(struct sc23xx_dev *sdev, bool suspend)
++{
++	struct sc23xx_vif *vif;
++	int ret = 0, srcu_idx, i;
++
++	srcu_idx = srcu_read_lock(&sdev->vif_srcu);
++	for (i = 0; i < SC23XX_VIF_NUM; i++) {
++		vif = srcu_dereference(sdev->vif[i], &sdev->vif_srcu);
++		if (vif && test_bit(SC23XX_FLAG_OPENED, &vif->flags)) {
++			ret = sc23xx_cmd_set_suspend(vif, suspend);
++			break;
++		}
++	}
++	srcu_read_unlock(&sdev->vif_srcu, srcu_idx);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(sc23xx_set_suspend);
++
++static int sc23xx_scan(struct wiphy *wiphy, struct cfg80211_scan_request *request)
++{
++	struct sc23xx_vif *vif = netdev_priv(request->wdev->netdev);
++	int ret;
++
++	mutex_lock(&vif->scan_lock);
++	if (vif->scan_req) {
++		mutex_unlock(&vif->scan_lock);
++		return -EBUSY;
++	}
++
++	vif->scan_req = request;
++	mutex_unlock(&vif->scan_lock);
++
++	if (request->ie_len > 0) {
++		ret = sc23xx_cmd_set_probe_req_ie(vif, request->ie,
++						  request->ie_len);
++		if (ret)
++			goto err_drop;
++	}
++
++	ret = sc23xx_cmd_scan(vif, request);
++	if (ret)
++		goto err_drop;
++
++	return 0;
++
++err_drop:
++	/*
++	 * cfg80211 owns the request again the moment ->scan() returns an
++	 * error, so drop our pointer rather than handing it back later
++	 * through cfg80211_scan_done().
++	 */
++	mutex_lock(&vif->scan_lock);
++	vif->scan_req = NULL;
++	mutex_unlock(&vif->scan_lock);
++	return ret;
++}
++
++static void sc23xx_abort_scan(struct wiphy *wiphy, struct wireless_dev *wdev)
++{
++	struct sc23xx_vif *vif = netdev_priv(wdev->netdev);
++
++	sc23xx_cmd_abort_scan(vif);
++}
++
++static int sc23xx_connect(struct wiphy *wiphy, struct net_device *netdev,
++			  struct cfg80211_connect_params *sme)
++{
++	struct sc23xx_vif *vif = netdev_priv(netdev);
++
++	return sc23xx_cmd_connect(vif, sme);
++}
++
++static int sc23xx_disconnect(struct wiphy *wiphy, struct net_device *netdev,
++			     u16 reason_code)
++{
++	struct sc23xx_vif *vif = netdev_priv(netdev);
++
++	return sc23xx_cmd_disconnect(vif, reason_code);
++}
++
++static int sc23xx_add_key(struct wiphy *wiphy, struct wireless_dev *wdev, int link_id,
++			  u8 key_index, bool pairwise, const u8 *mac_addr,
++			  struct key_params *params)
++{
++	struct sc23xx_vif *vif = netdev_priv(wdev->netdev);
++
++	return sc23xx_cmd_add_key(vif, key_index, pairwise, mac_addr, params);
++}
++
++static int sc23xx_del_key(struct wiphy *wiphy, struct wireless_dev *wdev, int link_id,
++			  u8 key_index, bool pairwise, const u8 *mac_addr)
++{
++	struct sc23xx_vif *vif = netdev_priv(wdev->netdev);
++
++	if (!test_bit(SC23XX_FLAG_OPENED, &vif->flags))
++		return 0;
++
++	return sc23xx_cmd_del_key(vif, key_index, pairwise, mac_addr);
++}
++
++static int sc23xx_set_default_key(struct wiphy *wiphy, struct net_device *netdev,
++				  int link_id, u8 key_index, bool unicast,
++				  bool multicast)
++{
++	struct sc23xx_vif *vif = netdev_priv(netdev);
++
++	return sc23xx_cmd_set_def_key(vif, key_index);
++}
++
++static struct wireless_dev *sc23xx_add_virtual_intf(struct wiphy *wiphy,
++						    const char *name,
++						    unsigned char name_assign_type,
++						    enum nl80211_iftype type,
++						    struct vif_params *params)
++{
++	struct sc23xx_dev *sdev = wiphy_priv(wiphy);
++	struct sc23xx_vif *vif;
++
++	vif = sc23xx_vif_new(sdev, name, type);
++	if (IS_ERR(vif))
++		return ERR_CAST(vif);
++
++	return &vif->wdev;
++}
++
++static int sc23xx_del_virtual_intf(struct wiphy *wiphy, struct wireless_dev *wdev)
++{
++	struct sc23xx_vif *vif = netdev_priv(wdev->netdev);
++	struct sc23xx_dev *sdev = wiphy_priv(wiphy);
++
++	mutex_lock(&sdev->vif_lock);
++	rcu_assign_pointer(sdev->vif[vif->idx], NULL);
++	mutex_unlock(&sdev->vif_lock);
++	synchronize_srcu(&sdev->vif_srcu);
++
++	cancel_work_sync(&vif->mc_work);
++	cancel_delayed_work_sync(&vif->reset_work);
++
++	cfg80211_unregister_wdev(wdev);
++
++	return 0;
++}
++
++static int sc23xx_change_virtual_intf(struct wiphy *wiphy, struct net_device *ndev,
++				      enum nl80211_iftype type,
++				      struct vif_params *params)
++{
++	struct sc23xx_vif *vif = netdev_priv(ndev);
++
++	return sc23xx_vif_reopen(vif, type);
++}
++
++static int sc23xx_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
++			  struct cfg80211_mgmt_tx_params *params, u64 *cookie)
++{
++	struct sc23xx_vif *vif = netdev_priv(wdev->netdev);
++
++	return sc23xx_cmd_mgmt_tx(vif, params, cookie);
++}
++
++static int sc23xx_set_power_mgmt(struct wiphy *wiphy, struct net_device *ndev,
++				 bool enabled, int timeout)
++{
++	struct sc23xx_vif *vif = netdev_priv(ndev);
++
++	return sc23xx_cmd_set_power_save(vif, enabled);
++}
++
++static int sc23xx_sched_scan_start(struct wiphy *wiphy, struct net_device *ndev,
++				   struct cfg80211_sched_scan_request *request)
++{
++	struct sc23xx_vif *vif = netdev_priv(ndev);
++	int ret;
++
++	if (test_and_set_bit(SC23XX_FLAG_SCHED_SCAN, &vif->flags))
++		return -EBUSY;
++
++	ret = sc23xx_cmd_sched_scan_start(vif, request);
++	if (ret) {
++		clear_bit(SC23XX_FLAG_SCHED_SCAN, &vif->flags);
++		return ret;
++	}
++
++	return 0;
++}
++
++static int sc23xx_sched_scan_stop(struct wiphy *wiphy, struct net_device *ndev,
++				  u64 reqid)
++{
++	struct sc23xx_vif *vif = netdev_priv(ndev);
++	int ret;
++
++	ret = sc23xx_cmd_sched_scan_stop(vif);
++	if (ret)
++		return ret;
++
++	clear_bit(SC23XX_FLAG_SCHED_SCAN, &vif->flags);
++
++	return 0;
++}
++
++static const struct cfg80211_ops sc23xx_ops = {
++	/*
++	 * No .suspend/.resume: system suspend is handled via the sdiohal
++	 * power_notify callback instead (see sc23xx_set_suspend).
++	 */
++	.scan = sc23xx_scan,
++	.abort_scan = sc23xx_abort_scan,
++	.connect = sc23xx_connect,
++	.disconnect = sc23xx_disconnect,
++	.add_key = sc23xx_add_key,
++	.del_key = sc23xx_del_key,
++	.set_default_key = sc23xx_set_default_key,
++	.add_virtual_intf = sc23xx_add_virtual_intf,
++	.del_virtual_intf = sc23xx_del_virtual_intf,
++	.change_virtual_intf = sc23xx_change_virtual_intf,
++	.mgmt_tx = sc23xx_mgmt_tx,
++	.set_power_mgmt = sc23xx_set_power_mgmt,
++	.sched_scan_start = sc23xx_sched_scan_start,
++	.sched_scan_stop = sc23xx_sched_scan_stop,
++	/*
++	 * GTK rekey offload (.set_rekey_data) is deliberately not advertised:
++	 * the marlin3_lite firmware asserts on CMD_KEY/SUBCMD_REKEY (resets CP2
++	 * right after the 4-way handshake). Rekeying is handled in-host instead.
++	 */
++};
++
++static void sc23xx_reg_notify(struct wiphy *wiphy,
++			      struct regulatory_request *request)
++{
++	struct sc23xx_dev *sdev = wiphy_priv(wiphy);
++	struct sc23xx_vif *vif;
++	int ret = 0, srcu_idx, i;
++
++	memcpy(sdev->country_code, request->alpha2, 2);
++
++	srcu_idx = srcu_read_lock(&sdev->vif_srcu);
++	for (i = 0; i < SC23XX_VIF_NUM; i++) {
++		vif = srcu_dereference(sdev->vif[i], &sdev->vif_srcu);
++		if (vif && test_bit(SC23XX_FLAG_OPENED, &vif->flags)) {
++			ret = sc23xx_cmd_set_regdom(sdev);
++			break;
++		}
++	}
++	srcu_read_unlock(&sdev->vif_srcu, srcu_idx);
++
++	if (ret)
++		wiphy_err(wiphy,
++			  "failed to send new regdomain to firmware: %d\n",
++			  ret);
++}
++
++void sc23xx_wakeup_fw(struct sc23xx_dev *sdev)
++{
++	struct sc23xx_vif *vif;
++	int ret = 0, srcu_idx, i;
++
++	srcu_idx = srcu_read_lock(&sdev->vif_srcu);
++	for (i = 0; i < SC23XX_VIF_NUM; i++) {
++		vif = srcu_dereference(sdev->vif[i], &sdev->vif_srcu);
++		if (vif && test_bit(SC23XX_FLAG_OPENED, &vif->flags)) {
++			ret = sc23xx_cmd_wakeup_fw(vif);
++			break;
++		}
++	}
++	srcu_read_unlock(&sdev->vif_srcu, srcu_idx);
++
++	if (ret)
++		wiphy_err(sdev->wiphy, "failed to wake up firmware\n");
++}
++EXPORT_SYMBOL_GPL(sc23xx_wakeup_fw);
++
++/* Read the SoC's 64-bit die UID from the two efuse nvmem cells (uid-end@58
++ * and uid-start@5c, contiguous) - the same pair btsprd_hci uses to derive the
++ * Bluetooth address. Propagates -EPROBE_DEFER if the nvmem provider isn't
++ * ready yet.
++ */
++static int sc23xx_read_uid(struct device *dev, u8 uid[8])
++{
++	static const char * const names[2] = { "uid-end", "uid-start" };
++	struct nvmem_cell *cell;
++	size_t len;
++	void *buf;
++	int i;
++
++	for (i = 0; i < 2; i++) {
++		cell = nvmem_cell_get(dev, names[i]);
++		if (IS_ERR(cell))
++			return PTR_ERR(cell);
++
++		buf = nvmem_cell_read(cell, &len);
++		nvmem_cell_put(cell);
++		if (IS_ERR(buf))
++			return PTR_ERR(buf);
++		if (len < 4) {
++			kfree(buf);
++			return -EINVAL;
++		}
++
++		memcpy(uid + i * 4, buf, 4);
++		kfree(buf);
++	}
++
++	return 0;
++}
++
++/* Derive a stable per-unit address from the die UID, so the interface keeps
++ * the same MAC across reboots instead of being randomised on every probe.
++ *
++ * The fold mirrors btsprdsdio_setup_bdaddr(), but XORs the last byte so the
++ * Wi-Fi and Bluetooth addresses differ despite sharing a UID. 0x70 is
++ * deliberately avoided there: vif.c already uses it to spin the secondary
++ * interface's address off this one.
++ */
++static int sc23xx_mac_addr_from_uid(struct device *dev, u8 *addr)
++{
++	u8 uid[8];
++	int ret;
++
++	ret = sc23xx_read_uid(dev, uid);
++	if (ret)
++		return ret;
++
++	/* fold all 8 UID bytes into the 6-byte address */
++	addr[0] = uid[0] ^ uid[6];
++	addr[1] = uid[1] ^ uid[7];
++	addr[2] = uid[2];
++	addr[3] = uid[3];
++	addr[4] = uid[4];
++	addr[5] = uid[5] ^ 0x0f;
++
++	/* Unlike bdaddr_t, a MAC is big-endian: addr[0] is the MSB. Force a
++	 * locally-administered unicast address (bit1 = 1, bit0 = 0), which also
++	 * guarantees the result passes is_valid_ether_addr().
++	 */
++	addr[0] = (addr[0] & 0xfe) | 0x02;
++
++	return 0;
++}
++
++void *sc23xx_alloc_device(struct device *dev, size_t size,
++			  const struct sc23xx_bus_ops *bus_ops)
++{
++	struct sc23xx_dev *sdev;
++	struct wiphy *wiphy;
++	int ret;
++	int i;
++
++	wiphy = wiphy_new(&sc23xx_ops, size);
++	if (!wiphy) {
++		dev_err(dev, "failed to allocate wiphy\n");
++		return ERR_PTR(-ENOMEM);
++	}
++
++	set_wiphy_dev(wiphy, dev);
++
++	sdev = wiphy_priv(wiphy);
++	sdev->wiphy = wiphy;
++	sdev->bus_ops = bus_ops;
++	device_get_mac_address(dev, sdev->mac_addr);
++	if (is_zero_ether_addr(sdev->mac_addr)) {
++		ret = sc23xx_mac_addr_from_uid(dev, sdev->mac_addr);
++		if (ret == -EPROBE_DEFER) {
++			wiphy_free(wiphy);
++			return ERR_PTR(ret);
++		}
++		if (ret)
++			dev_warn(dev, "no chip UID for MAC derivation (%d)\n",
++				 ret);
++	}
++
++	sdev->evt_wq = alloc_ordered_workqueue("%s-events", 0,
++					       wiphy_name(wiphy));
++	if (!sdev->evt_wq) {
++		wiphy_err(sdev->wiphy, "failed to allocate event workqueue\n");
++		wiphy_free(sdev->wiphy);
++		return ERR_PTR(-ENOMEM);
++	}
++
++	mutex_init(&sdev->pwr_state_lock);
++	mutex_init(&sdev->cmd_lock);
++	mutex_init(&sdev->vif_lock);
++	init_srcu_struct(&sdev->vif_srcu);
++	spin_lock_init(&sdev->sta_lock);
++	spin_lock_init(&sdev->tx_queue_lock);
++	spin_lock_init(&sdev->tx_buf_lock);
++	spin_lock_init(&sdev->rx_buf_lock);
++	init_waitqueue_head(&sdev->rsp_wait);
++	init_waitqueue_head(&sdev->tx_wait);
++	skb_queue_head_init(&sdev->rsp_q);
++	INIT_LIST_HEAD(&sdev->tx_queue);
++	INIT_LIST_HEAD(&sdev->tx_buf_cache);
++	hash_init(sdev->tx_buf_table);
++	hash_init(sdev->rx_buf_table);
++
++	memcpy(sdev->country_code, "00", 2);
++
++	atomic_set(&sdev->tx_seq, 0);
++	for (i = 0; i < SC23XX_TX_COLORS; i++)
++		atomic_set(&sdev->tx_credit[i], 0);
++
++	for (i = 0; i < SC23XX_STA_IDX_NUM; i++) {
++		sdev->sta[i].sdev = sdev;
++		INIT_DELAYED_WORK(&sdev->sta[i].tx_ba_setup,
++				  sc23xx_cmd_tx_addba_req);
++	}
++
++	wiphy->flags |= WIPHY_FLAG_HAS_REMAIN_ON_CHANNEL;
++	wiphy->max_remain_on_channel_duration = 5000;
++	wiphy->max_num_pmkids = SC23XX_MAX_NUM_PMKIDS;
++	wiphy->max_scan_ssids = SC23XX_MAX_SCAN_SSIDS;
++	wiphy->max_scan_ie_len = SC23XX_MAX_SCAN_IE_LEN;
++	wiphy->cipher_suites = sc23xx_cipher_suites;
++	wiphy->n_cipher_suites = ARRAY_SIZE(sc23xx_cipher_suites);
++	wiphy->signal_type = CFG80211_SIGNAL_TYPE_MBM;
++	wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION) | BIT(NL80211_IFTYPE_AP);
++	wiphy->mgmt_stypes = sc23xx_mgmt_stypes;
++	wiphy->reg_notifier = sc23xx_reg_notify;
++	wiphy->regulatory_flags |= REGULATORY_DISABLE_BEACON_HINTS;
++
++	sdev->band_2ghz.channels = sc23xx_2ghz_channels;
++	sdev->band_2ghz.n_channels = ARRAY_SIZE(sc23xx_2ghz_channels);
++	sdev->band_2ghz.bitrates = sc23xx_rates;
++	sdev->band_2ghz.n_bitrates = ARRAY_SIZE(sc23xx_rates);
++	sdev->band_2ghz.ht_cap.ht_supported = true;
++	sdev->band_2ghz.ht_cap.cap =
++		IEEE80211_HT_CAP_SUP_WIDTH_20_40 |
++		IEEE80211_HT_CAP_SGI_20 |
++		IEEE80211_HT_CAP_SGI_40;
++
++	sdev->band_5ghz.channels = sc23xx_5ghz_channels;
++	sdev->band_5ghz.n_channels = ARRAY_SIZE(sc23xx_5ghz_channels);
++	sdev->band_5ghz.bitrates = sc23xx_rates + 4;
++	sdev->band_5ghz.n_bitrates = ARRAY_SIZE(sc23xx_rates) - 4;
++	sdev->band_5ghz.ht_cap.ht_supported = true;
++	sdev->band_5ghz.ht_cap.cap =
++		IEEE80211_HT_CAP_SUP_WIDTH_20_40 |
++		IEEE80211_HT_CAP_SM_PS |
++		IEEE80211_HT_CAP_SGI_20 |
++		IEEE80211_HT_CAP_SGI_40;
++	sdev->band_5ghz.vht_cap.vht_supported = true;
++	sdev->band_5ghz.vht_cap.cap =
++		IEEE80211_VHT_CAP_MAX_MPDU_LENGTH_7991 |
++		IEEE80211_VHT_CAP_SU_BEAMFORMEE_CAPABLE |
++		IEEE80211_VHT_CAP_BEAMFORMEE_STS_SHIFT |
++		IEEE80211_VHT_CAP_MU_BEAMFORMEE_CAPABLE |
++		IEEE80211_VHT_CAP_MAX_A_MPDU_LENGTH_EXPONENT_SHIFT |
++		IEEE80211_VHT_CAP_VHT_TXOP_PS;
++	sdev->band_5ghz.vht_cap.vht_mcs.rx_mcs_map = 0xfff0;
++	sdev->band_5ghz.vht_cap.vht_mcs.tx_mcs_map = 0xfff0;
++
++	return sdev;
++}
++EXPORT_SYMBOL_GPL(sc23xx_alloc_device);
++
++void sc23xx_free_device(struct sc23xx_dev *sdev)
++{
++	destroy_workqueue(sdev->evt_wq);
++	mutex_destroy(&sdev->cmd_lock);
++	mutex_destroy(&sdev->vif_lock);
++	cleanup_srcu_struct(&sdev->vif_srcu);
++	wiphy_free(sdev->wiphy);
++}
++EXPORT_SYMBOL_GPL(sc23xx_free_device);
++
++int sc23xx_load_config(struct sc23xx_dev *sdev, const char *fw_name)
++{
++	const struct firmware *fw;
++	const u8 *data;
++	size_t len;
++	int ret;
++	u32 i = 1;
++
++	ret = request_firmware(&fw, fw_name, wiphy_dev(sdev->wiphy));
++	if (ret)
++		return ret;
++
++	data = fw->data;
++	len = fw->size;
++
++	while (len) {
++		u16 section_size;
++
++		if (len < 4) {
++			wiphy_err(sdev->wiphy, "config section header is incomplete\n");
++			ret = -EINVAL;
++			break;
++		}
++
++		if (get_unaligned_le16(data) != SC23XX_CONFIG_MAGIC) {
++			wiphy_err(sdev->wiphy, "config header has invalid magic\n");
++			ret = -EINVAL;
++			break;
++		}
++
++		section_size = get_unaligned_le16(data + 2);
++		data += 4;
++		len -= 4;
++
++		if (section_size == 0) {
++			i++;
++			continue;
++		}
++
++		if (len < section_size) {
++			wiphy_err(sdev->wiphy, "config section %d incomplete\n", i);
++			ret = -EINVAL;
++			break;
++		}
++
++		wiphy_dbg(sdev->wiphy, "downloading section %d (%d bytes)\n", i, section_size);
++
++		ret = sc23xx_download_config_section(sdev, i, data, section_size);
++		if (ret) {
++			wiphy_err(sdev->wiphy, "failed to download config section %d\n", i);
++			break;
++		}
++
++		data += section_size;
++		len -= section_size;
++		i++;
++	}
++
++	release_firmware(fw);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(sc23xx_load_config);
++
++int sc23xx_register_device(struct sc23xx_dev *sdev)
++{
++	struct sc23xx_vif *vif;
++	int ret;
++
++	ret = sc23xx_get_fw_info(sdev);
++	if (ret) {
++		wiphy_err(sdev->wiphy, "failed to get firmware info\n");
++		return ret;
++	}
++
++	/* Neither the platform (DT), the die UID, nor the firmware provided a
++	 * MAC (SC2355 keeps it in a per-unit vendor file we don't read); fall
++	 * back to a random locally-administered address so the interface is
++	 * usable. Note this one changes on every boot.
++	 */
++	if (is_zero_ether_addr(sdev->mac_addr)) {
++		eth_random_addr(sdev->mac_addr);
++		sdev->mac_addr_random = true;
++		wiphy_info(sdev->wiphy, "using random MAC address %pM\n",
++			   sdev->mac_addr);
++	}
++
++	ret = wiphy_register(sdev->wiphy);
++	if (ret) {
++		wiphy_err(sdev->wiphy, "failed to register wiphy\n");
++		return ret;
++	}
++
++	rtnl_lock();
++	vif = sc23xx_vif_new(sdev, "wlan%d", NL80211_IFTYPE_STATION);
++	rtnl_unlock();
++	if (IS_ERR(vif)) {
++		wiphy_err(sdev->wiphy, "failed to create initial interface\n");
++		wiphy_unregister(sdev->wiphy);
++		return PTR_ERR(vif);
++	}
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(sc23xx_register_device);
++
++void sc23xx_unregister_device(struct sc23xx_dev *sdev)
++{
++	struct sc23xx_vif *vif;
++	struct sc23xx_sta *sta;
++	int i, tid;
++
++	rtnl_lock();
++	for (i = 0; i < SC23XX_VIF_NUM; i++) {
++		mutex_lock(&sdev->vif_lock);
++		vif = rcu_replace_pointer(sdev->vif[i], NULL,
++					  lockdep_is_held(&sdev->vif_lock));
++		mutex_unlock(&sdev->vif_lock);
++		if (vif) {
++			synchronize_srcu(&sdev->vif_srcu);
++			cancel_delayed_work_sync(&vif->reset_work);
++			cfg80211_unregister_wdev(&vif->wdev);
++		}
++	}
++	rtnl_unlock();
++
++	drain_workqueue(sdev->evt_wq);
++
++	spin_lock_irq(&sdev->sta_lock);
++	for (i = 0; i < SC23XX_STA_IDX_NUM; i++) {
++		sta = &sdev->sta[i];
++		for (tid = 0; tid < SC23XX_MAX_TID_NUM; tid++) {
++			kfree(sta->r[tid].buf);
++			sta->r[tid].buf = NULL;
++			timer_shutdown(&sta->r[tid].timer);
++		}
++	}
++	spin_unlock_irq(&sdev->sta_lock);
++
++	wiphy_unregister(sdev->wiphy);
++	sc23xx_free_txrx_buffers(sdev);
++}
++EXPORT_SYMBOL_GPL(sc23xx_unregister_device);
++
++MODULE_AUTHOR("Otto Pflüger");
++MODULE_DESCRIPTION("Unisoc SC23xx wireless driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/net/wireless/unisoc/protocol.h b/drivers/net/wireless/unisoc/protocol.h
+new file mode 100644
+index 000000000..472e8f11f
+--- /dev/null
++++ b/drivers/net/wireless/unisoc/protocol.h
+@@ -0,0 +1,540 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Copyright (C) 2025 Otto Pflüger
++ *
++ * The definitions in this file are mostly based on headers from the
++ * Unisoc BSP WLAN module (modules/wcn/wlan/wlan_combo).
++ * Copyright (C) 2021-2023 Unisoc (Shanghai) Technologies Co. Ltd
++ */
++
++#ifndef __SC23XX_PROTOCOL_H
++#define __SC23XX_PROTOCOL_H
++
++enum sc23xx_hdr_type {
++	SC23XX_HDR_TYPE_CMD = 0,
++	SC23XX_HDR_TYPE_EVENT,
++	SC23XX_HDR_TYPE_DATA,
++	SC23XX_HDR_TYPE_SPECIAL_DATA,
++	SC23XX_HDR_TYPE_ADDR_LIST,
++};
++
++struct sc23xx_hdr {
++#ifdef __LITTLE_ENDIAN_BITFIELD
++	u8 type:3;
++	u8 data_dir:1;
++	u8 need_rsp:1;
++	u8 ctx_id:3;
++#else
++	u8 ctx_id:3;
++	u8 need_rsp:1;
++	u8 data_dir:1;
++	u8 type:3;
++#endif
++} __packed;
++
++/*
++ * sc23xx_rx_data_hdr.flags_0. Bit layout matches the firmware's rx_msdu_desc:
++ *   bit0 first_msdu_of_buff   bit1 last_msdu_of_buff
++ *   bit4 first_msdu_of_mpdu   bit5 last_msdu_of_mpdu
++ *   bits 11-15 sta_lut_index
++ * The reorder window must advance on the last MSDU of the *MPDU* (bit5): for an
++ * A-MSDU every subframe shares one sequence number, and only the final subframe
++ * ends the MPDU. bit1 (last_msdu_of_buff) is set on essentially every frame
++ * (including each A-MSDU subframe), so using it advances the window on the
++ * first subframe and drops the rest as "old"/"duplicate" — ~loss per A-MSDU.
++ */
++#define SC23XX_RX_LAST_MSDU	BIT(5)
++#define SC23XX_RX_STA_LUT_IDX	GENMASK(15, 11)
++/* sc23xx_rx_data_hdr.flags_1 */
++#define SC23XX_RX_BROADCAST	BIT(4)
++#define SC23XX_RX_QOS_FLAG	BIT(13)
++/* sc23xx_rx_data_hdr.seq_info */
++#define SC23XX_RX_TID		GENMASK(3, 0)
++#define SC23XX_RX_SEQ_NUM	GENMASK(15, 4)
++
++struct sc23xx_rx_data_hdr {
++	struct sc23xx_hdr common;
++	u8 offset;
++	__le16 pkt_len;
++	__le32 buf_addr_l;
++	u8 buf_addr_h;
++	u8 mpdu_index;
++	__le16 flags_0;
++	__le16 flags_1;
++	__le16 seq_info;
++	__le32 pn_l;
++	__le16 pn_h;
++} __packed;
++
++enum {
++	SC23XX_TX_CHECKSUM_OFFLOAD = BIT(0),
++	SC23XX_TX_CHECKSUM_TCP = BIT(1),
++	SC23XX_TX_NO_AGGREGATION = BIT(2),
++};
++
++struct sc23xx_tx_data_hdr {
++	struct sc23xx_hdr common;
++	u8 offset;
++	u8 tx_flags;
++	__le16 pkt_len;
++#ifdef __LITTLE_ENDIAN_BITFIELD
++	u8 msdu_tid:4;
++	u8 mac_data_offset:4;
++#else
++	u8 mac_data_offset:4;
++	u8 msdu_tid:4;
++#endif
++	u8 sta_lut_index;
++	__le16 seq_info;
++	__le16 tcp_udp_header_offset;
++} __packed;
++
++#define SC23XX_DMA_TXC_OFFSET		0x10
++#define SC23XX_RX_DMA_HEADER_SIZE	0x1c
++
++/* Byte offset of the TX credit grant (rsvd5 in the firmware's rx_msdu_desc)
++ * within a special-data RX frame. The firmware descriptor is 28 bytes; the
++ * header mainline parses (sc23xx_rx_data_hdr) is only 22, so this is not its
++ * sizeof.
++ */
++#define SC23XX_RX_CREDIT_OFFSET		24
++
++struct sc23xx_addr {
++	__le32 l;
++	u8 h;
++} __packed;
++
++struct sc23xx_rx_addr_tlv {
++	u8 type;
++	u8 addr_count;
++	struct sc23xx_addr addr[];
++} __packed;
++
++struct sc23xx_rx_addr_free_list {
++	struct sc23xx_hdr hdr;
++	struct sc23xx_rx_addr_tlv data;
++} __packed;
++
++struct sc23xx_rx_addr_hdr {
++	struct sc23xx_hdr common;
++	__le32 timestamp;
++	__le16 seq_num;
++	u8 tlv_count;
++} __packed;
++
++#define SC23XX_TX_BUF_IN_USE BIT(7)
++
++struct sc23xx_tx_addr_list {
++	struct sc23xx_hdr hdr;
++	u8 offset;
++	u8 flags;
++	__le16 count;
++	__le16 reserved;
++	struct sc23xx_addr addr[];
++} __packed;
++
++enum {
++	SC23XX_CMD_STATUS_ARG_ERROR = -1,
++	SC23XX_CMD_STATUS_GET_RESULT_ERROR = -2,
++	SC23XX_CMD_STATUS_EXEC_ERROR = -3,
++	SC23XX_CMD_STATUS_MALLOC_ERROR = -4,
++	SC23XX_CMD_STATUS_WIFIMODE_ERROR = -5,
++	SC23XX_CMD_STATUS_ERROR = -6,
++	SC23XX_CMD_STATUS_CANNOT_EXEC_ERROR = -7,
++	SC23XX_CMD_STATUS_NOT_SUPPORT_ERROR = -8,
++	SC23XX_CMD_STATUS_CRC_ERROR = -9,
++	SC23XX_CMD_STATUS_INI_INDEX_ERROR = -10,
++	SC23XX_CMD_STATUS_LENGTH_ERROR = -11,
++	SC23XX_CMD_STATUS_OTHER_ERROR = -127,
++};
++
++struct sc23xx_cmd_hdr {
++	struct sc23xx_hdr common;
++	u8 cmd;
++	__le16 len; /* includes header size */
++	__le32 timestamp;
++	s8 status;
++	u8 rsp_cnt;
++	u8 reserved[2];
++} __packed;
++
++enum {
++	CMD_GET_INFO = 0x01,
++	CMD_SET_REGDOM = 0x02,
++	CMD_OPEN = 0x03,
++	CMD_CLOSE = 0x04,
++	CMD_POWER_SAVE = 0x05,
++	CMD_SYNC_VERSION = 0x09,
++	CMD_CONNECT = 0x0a,
++	CMD_SCAN = 0x0b,
++	CMD_SCHED_SCAN = 0x0c,
++	CMD_DISCONNECT = 0x0d,
++	CMD_KEY = 0x0e,
++	CMD_TX_MGMT = 0x15,
++	CMD_SET_IE = 0x19,
++	CMD_NOTIFY_IP_ACQUIRED = 0x1a,
++	CMD_MULTICAST_FILTER = 0x27,
++	CMD_ADDBA_REQ = 0x28,
++	CMD_SET_MAC = 0x40,
++	CMD_BA = 0x44,
++	CMD_TX_DATA = 0x48,
++	CMD_DOWNLOAD_INI = 0x4c,
++
++	EVT_CONNECT = 0x80,
++	EVT_DISCONNECT = 0x81,
++	EVT_SCAN_DONE = 0x82,
++	EVT_MGMT_FRAME = 0x83,
++	EVT_MGMT_TX_STATUS = 0x84,
++	EVT_MAC_POWER = 0xa2,
++	EVT_SDIO_FLOWCON = 0xb3,
++	EVT_BA = 0xf3,
++	EVT_STA_LUT_INDEX = 0xf5,
++	EVT_FW_PWR_DOWN = 0xfa,
++};
++
++enum {
++	SUBCMD_GET = 1,
++	SUBCMD_SET,
++	SUBCMD_ADD,
++	SUBCMD_DEL,
++	SUBCMD_FLUSH,
++	SUBCMD_UPDATE,
++	SUBCMD_ENABLE,
++	SUBCMD_DISABLE,
++	SUBCMD_REKEY,
++};
++
++struct sc23xx_reg_rule {
++	__le32 start_freq_khz;
++	__le32 end_freq_khz;
++	__le32 max_bandwidth_khz;
++	__le32 max_antenna_gain;
++	__le32 max_eirp;
++	__le32 flags;
++	__le32 dfs_cac_ms;
++} __packed;
++
++struct sc23xx_req_open {
++	u8 mode;
++	u8 reserved;
++	u8 mac[ETH_ALEN];
++} __packed;
++
++struct sc23xx_req_close {
++	u8 mode;
++} __packed;
++
++enum {
++	SC23XX_POWER_SAVE_PS_STATE = 4,
++	SC23XX_POWER_SAVE_SUSPEND_RESUME = 5,
++	SC23XX_POWER_SAVE_FW_PWR_DOWN_ACK = 6,
++	SC23XX_POWER_SAVE_HOST_WAKEUP_FW = 7,
++};
++
++struct sc23xx_req_scan {
++	__le32 channel_mask;
++	__le32 abort;
++	__le16 ssids_len;
++} __packed;
++
++struct sc23xx_req_sched_scan {
++	__le16 start;
++	__le16 buf_flags;
++} __packed;
++
++enum {
++	SC23XX_SCHED_SCAN_IFRC = BIT(0),
++	SC23XX_SCHED_SCAN_SSID = BIT(1),
++	SC23XX_SCHED_SCAN_MATCH_SSID = BIT(2),
++	SC23XX_SCHED_SCAN_IE = BIT(4),
++};
++
++struct sc23xx_sched_scan_ie_hdr {
++	__le16 type;
++	__le16 len;
++} __packed;
++
++struct sc23xx_sched_scan_ifrc_ie {
++	__le32 interval;
++	__le32 flags;
++	__le32 rssi_thold;
++	u8 n_channels;
++	u8 channels[38];
++} __packed;
++
++enum {
++	SC23XX_AUTH_OPEN = 0,
++	SC23XX_AUTH_SHARED = 1,
++	SC23XX_AUTH_SAE = 4,
++};
++
++struct sc23xx_req_connect {
++	__le32 wpa_versions;
++	u8 bssid[ETH_ALEN];
++	u8 channel;
++	u8 auth_type;
++	u8 pairwise_cipher;
++	u8 group_cipher;
++	u8 key_mgmt;
++	u8 mfp_enable;
++	u8 psk_len;
++	u8 ssid_len;
++	u8 psk[WLAN_MAX_KEY_LEN];
++	u8 ssid[IEEE80211_MAX_SSID_LEN];
++} __packed;
++
++struct sc23xx_req_disconnect {
++	__le16 reason_code;
++} __packed;
++
++struct sc23xx_req_add_key {
++	u8 subcmd; /* SUBCMD_ADD */
++	u8 key_index;
++	u8 pairwise;
++	u8 mac[ETH_ALEN];
++	u8 key_seq[16];
++	u8 cipher_type;
++	u8 key_len;
++} __packed;
++
++struct sc23xx_req_del_key {
++	u8 subcmd; /* SUBCMD_DEL */
++	u8 key_index;
++	u8 pairwise;
++	u8 mac[ETH_ALEN];
++} __packed;
++
++struct sc23xx_req_set_def_key {
++	u8 subcmd; /* SUBCMD_SET */
++	u8 key_index;
++} __packed;
++
++struct sc23xx_req_set_rekey_data {
++	u8 subcmd; /* SUBCMD_REKEY */
++	u8 kek[NL80211_KEK_LEN];
++	u8 kck[NL80211_KCK_LEN];
++	u8 replay_ctr[NL80211_REPLAY_CTR_LEN];
++} __packed;
++
++struct sc23xx_req_mgmt_tx {
++	u8 chan;
++	u8 dont_wait_for_ack;
++	__le32 wait;
++	__le64 cookie;
++	__le16 len;
++} __packed;
++
++enum {
++	SC23XX_IE_BEACON = 0,
++	SC23XX_IE_PROBE_REQ,
++	SC23XX_IE_PROBE_RESP,
++	SC23XX_IE_ASSOC_REQ,
++	SC23XX_IE_ASSOC_RESP,
++	SC23XX_IE_BEACON_HEAD,
++	SC23XX_IE_BEACON_TAIL,
++	SC23XX_IE_SAE,
++};
++
++struct sc23xx_req_tx_addba {
++	u8 sta_lut_index;
++	u8 addr[ETH_ALEN];
++	u8 dialog_token;
++	__le16 addba_param;
++	__le16 timeout;
++} __packed;
++
++enum {
++	SC23XX_DISABLE_SCAN_RANDOM_ADDR = 0,
++	SC23XX_ENABLE_SCAN_RANDOM_ADDR,
++	SC23XX_CONNECT_RANDOM_ADDR,
++};
++
++struct sc23xx_req_set_mac_addr {
++	u8 mode;
++	u8 mac_addr[ETH_ALEN];
++} __packed;
++
++enum {
++	SC23XX_ADDBA_REQ = 0,
++	SC23XX_ADDBA_RSP,
++	SC23XX_DELBA_REQ,
++	SC23XX_BAR,
++	SC23XX_FILTER,
++	SC23XX_DELBA_ALL,
++	SC23XX_DELTXBA,
++};
++
++struct sc23xx_req_ba {
++	u8 type;
++	u8 tid;
++	u8 addr[ETH_ALEN];
++	u8 success;
++} __packed;
++
++struct sc23xx_rsp_fw_info_1 {
++	__le32 chip_model;
++	__le32 chip_version;
++	__le32 fw_version;
++	__le32 fw_std;
++	__le32 fw_capa;
++	u8 max_ap_assoc_sta;
++	u8 max_acl_mac_addrs;
++	u8 max_mc_mac_addrs;
++	u8 wnm_ft_support;
++} __packed;
++
++struct sc23xx_rsp_fw_info_2 {
++	__le16 ht_cap_info;
++	__le16 ampdu_params;
++	struct ieee80211_mcs_info ht_mcs;
++	__le32 vht_cap_info;
++	struct ieee80211_vht_mcs_info vht_mcs;
++	__le32 antenna_tx;
++	__le32 antenna_rx;
++	u8 retry_short;
++	u8 retry_long;
++	u8 reserved[2];
++	__le32 frag_threshold;
++	__le32 rts_threshold;
++} __packed;
++
++enum {
++	SC23XX_NORMAL_SCAN_DONE = 1,
++	SC23XX_SCHED_SCAN_DONE,
++	SC23XX_SCAN_ERROR,
++	SC23XX_GSCAN_DONE,
++	SC23XX_SCAN_ABORT_DONE,
++};
++
++enum {
++	SC23XX_CONNECT_DONE = 0,
++	SC23XX_ROAM_DONE = 2,
++};
++
++struct sc23xx_evt_connect {
++	u8 type;
++	u8 bssid[ETH_ALEN];
++	u8 channel;
++	s8 signal;
++} __packed;
++
++enum {
++	SC23XX_MGMT_TYPE_NORMAL = 1,
++	SC23XX_MGMT_TYPE_DEAUTH,
++	SC23XX_MGMT_TYPE_DISASSOC,
++	SC23XX_MGMT_TYPE_SCAN,
++};
++
++struct sc23xx_evt_mgmt_frame {
++	u8 type;
++	u8 channel;
++	s8 signal;
++	u8 reserved;
++	u8 bssid[ETH_ALEN];
++	__le16 len;
++} __packed;
++
++struct sc23xx_evt_mgmt_tx_status {
++	__le64 cookie;
++	u8 ack;
++	__le16 len;
++} __packed;
++
++struct sc23xx_evt_ba {
++	u8 type;
++	u8 tid;
++	u8 sta_lut_index;
++	u8 reserved;
++	union {
++		struct {
++			__le16 start;
++			__le16 size;
++		} win;
++		struct {
++			__le16 seq_num;
++		} msdu;
++	} __packed;
++} __packed;
++
++enum {
++	SC23XX_DEL_LUT_IDX = 0,
++	SC23XX_ADD_LUT_IDX,
++	SC23XX_UPD_LUT_IDX,
++};
++
++struct sc23xx_evt_sta_lut_ind {
++	u8 ctx_id;
++	u8 action;
++	u8 sta_lut_index;
++	u8 addr[ETH_ALEN];
++	u8 ht_enabled;
++	u8 vht_enabled;
++} __packed;
++
++static inline u32 sc23xx_convert_wpa(enum nl80211_wpa_versions versions)
++{
++	u32 ret = 0;
++
++	if (versions & NL80211_WPA_VERSION_1)
++		ret |= BIT(0);
++	if (versions & NL80211_WPA_VERSION_2)
++		ret |= BIT(1);
++	if (versions & NL80211_WPA_VERSION_3)
++		ret |= BIT(3);
++
++	return ret;
++}
++
++#define SC23XX_CRYPTO_SUITE_MASK	GENMASK(6, 0)
++#define SC23XX_CRYPTO_VALID		BIT(7)
++
++static inline u8 sc23xx_convert_cipher(u32 suite)
++{
++	u8 ret;
++
++	switch (suite) {
++	case WLAN_CIPHER_SUITE_WEP40:
++		ret = 1;
++		break;
++	case WLAN_CIPHER_SUITE_WEP104:
++		ret = 2;
++		break;
++	case WLAN_CIPHER_SUITE_TKIP:
++		ret = 3;
++		break;
++	case WLAN_CIPHER_SUITE_CCMP:
++		ret = 4;
++		break;
++	case WLAN_CIPHER_SUITE_SMS4:
++		ret = 7;
++		break;
++	case WLAN_CIPHER_SUITE_AES_CMAC:
++		ret = 8;
++		break;
++	case WLAN_CIPHER_SUITE_GCMP_256:
++		ret = 9;
++		break;
++	default:
++		return 0;
++	}
++
++	return ret | SC23XX_CRYPTO_VALID;
++}
++
++static inline u8 sc23xx_convert_akm(u32 suite)
++{
++	switch (suite) {
++	case WLAN_AKM_SUITE_8021X:
++	case WLAN_AKM_SUITE_PSK:
++	case WLAN_AKM_SUITE_FT_8021X:
++	case WLAN_AKM_SUITE_FT_PSK:
++	case WLAN_AKM_SUITE_8021X_SHA256:
++	case WLAN_AKM_SUITE_SAE:
++	case WLAN_AKM_SUITE_OWE:
++		return (suite & 0x7f) | SC23XX_CRYPTO_VALID;
++	default:
++		return 0;
++	}
++}
++
++#endif
+diff --git a/drivers/net/wireless/unisoc/reorder.c b/drivers/net/wireless/unisoc/reorder.c
+new file mode 100644
+index 000000000..532a4c5bd
+--- /dev/null
++++ b/drivers/net/wireless/unisoc/reorder.c
+@@ -0,0 +1,342 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Copyright (C) 2025 Otto Pflüger
++ */
++
++#include "cmd.h"
++#include "txrx.h"
++
++#define SC23XX_BA_TIMEOUT	(HZ / 10)
++
++#define SC23XX_SEQ_INVALID	0xffff
++#define SC23XX_SEQ_NUM_MASK	0xfff
++#define SC23XX_SEQ_HALF_RANGE	((SC23XX_SEQ_NUM_MASK + 1) >> 1)
++
++/* Upper bound on a firmware-supplied block-ack window (covers HT 64, VHT 256,
++ * HE 1024). Guards against a bogus win_size making the reorder buffer index
++ * run wild; see sc23xx_rx_addba_req(). */
++#define SC23XX_MAX_BA_WIN_SIZE	1024
++
++/*
++ * Frames released from the reorder buffer are collected onto @deliver and
++ * handed to the stack (sc23xx_rx_now) only after sta_lock is dropped by the
++ * caller. Delivering under the lock deadlocks: sc23xx_rx_now() -> netif_rx()
++ * runs the NET_RX softirq inline, which can re-enter sc23xx_start_xmit() ->
++ * sc23xx_tx_prepare() and take sta_lock again on the same thread.
++ */
++static void reorder_buf_advance(struct sc23xx_reorder_data *r,
++				unsigned int count, bool force,
++				struct sk_buff_head *deliver)
++{
++	struct list_head *head;
++	struct sk_buff *skb;
++	struct sc23xx_rx_data_hdr *hdr;
++
++	while (count--) {
++		bool last_msdu = false;
++
++		r->seq_start = (r->seq_start + 1) & SC23XX_SEQ_NUM_MASK;
++		r->buf_pos = (r->buf_pos + 1) % r->win_size;
++		head = &r->buf[r->buf_pos];
++
++		while (!list_empty(head)) {
++			skb = list_first_entry(head, struct sk_buff, list);
++			skb_list_del_init(skb);
++			if (last_msdu) {
++				wiphy_dbg(r->sdev->wiphy,
++					  "dropping duplicate frame 0x%03x\n",
++					  r->seq_start);
++				dev_kfree_skb_any(skb);
++			} else {
++				hdr = (void *)skb->data;
++				last_msdu = le16_get_bits(hdr->flags_0,
++							  SC23XX_RX_LAST_MSDU);
++				__skb_queue_tail(deliver, skb);
++			}
++		}
++
++		if (!last_msdu && !force)
++			break;
++	}
++}
++
++static void reorder_insert(struct sc23xx_reorder_data *r, struct sk_buff *skb,
++			   u16 seq_num, bool last_msdu,
++			   struct sk_buff_head *deliver)
++{
++	u16 offset;
++
++	if (r->seq_start == SC23XX_SEQ_INVALID) {
++		r->seq_start = (seq_num + !!last_msdu) & SC23XX_SEQ_NUM_MASK;
++		wiphy_dbg(r->sdev->wiphy, "receiving first frame\n");
++		__skb_queue_tail(deliver, skb);
++		return;
++	}
++
++	offset = (seq_num - r->seq_start) & SC23XX_SEQ_NUM_MASK;
++	if (offset >= SC23XX_SEQ_HALF_RANGE) {
++		wiphy_dbg(r->sdev->wiphy, "dropping old frame\n");
++		dev_kfree_skb_any(skb);
++		return;
++	}
++
++	/*
++	 * The reorder window covers offsets [0, win_size - 1]. A frame at
++	 * offset >= win_size is ahead of the window and forces it forward so
++	 * the new frame sits at the window tail: new head = seq - win_size + 1,
++	 * i.e. advance by (offset - win_size + 1), leaving offset = win_size - 1.
++	 * (The original `> win_size` / advance `offset - win_size` / clamp to
++	 * win_size under-advanced by one at the edge and then indexed
++	 * (buf_pos + win_size) % win_size == buf_pos, misfiling the frame into
++	 * the head slot and corrupting the window.)
++	 */
++	if (offset >= r->win_size) {
++		reorder_buf_advance(r, offset - r->win_size + 1, true, deliver);
++		offset = r->win_size - 1;
++	}
++
++	if (seq_num == r->seq_start) {
++		__skb_queue_tail(deliver, skb);
++		if (last_msdu)
++			reorder_buf_advance(r, r->win_size, false, deliver);
++		mod_timer(&r->timer, jiffies + SC23XX_BA_TIMEOUT);
++	} else {
++		u16 idx = (r->buf_pos + offset) % r->win_size;
++
++		INIT_LIST_HEAD(&skb->list);
++		list_add_tail(&skb->list, &r->buf[idx]);
++
++		/*
++		 * A buffered frame is a hole waiting to be filled. The timer is
++		 * the only thing that releases held frames when the missing
++		 * seq_start never arrives; arm it here too, not just on in-order
++		 * delivery. Without this, a hole that forms while no timer is
++		 * pending (e.g. right after the first frame, which delivers but
++		 * never armed a timer) strands the buffer forever -> silent RX
++		 * wedge, no "frames lost", zero throughput.
++		 */
++		mod_timer(&r->timer, jiffies + SC23XX_BA_TIMEOUT);
++	}
++}
++
++static void reorder_timeout(struct timer_list *t)
++{
++	struct sc23xx_reorder_data *r = timer_container_of(r, t, timer);
++	struct sk_buff_head deliver;
++	struct sk_buff *skb;
++	unsigned int count;
++
++	__skb_queue_head_init(&deliver);
++
++	spin_lock_irq(&r->sdev->sta_lock);
++
++	if (!r->buf)
++		goto out;
++
++	/* Drop all frames in the buffer, keeping the free space at the end. */
++	count = r->win_size;
++	while (count && list_empty(&r->buf[(r->buf_pos + count) % r->win_size]))
++		count--;
++
++	/* If the whole buffer is empty, nothing needs to be done. */
++	if (!count)
++		goto out;
++
++	/*
++	 * A frame lost on the air is ordinary, and mac80211 treats it that way:
++	 * the same event goes through ht_dbg_ratelimited() in
++	 * ieee80211_sta_reorder_release(), so it is compiled out unless
++	 * MAC80211_HT_DEBUG is set and rate-limited even then. At warn level with
++	 * no limit it buries the panel, which is this board's only console.
++	 */
++	wiphy_dbg(r->sdev->wiphy, "timeout, some RX frames lost\n");
++	reorder_buf_advance(r, count, true, &deliver);
++
++	/*
++	 * The force-advance above stops on the highest buffered frame's slot, so
++	 * seq_start ends up equal to the last delivered seq, not one past it.
++	 * Step over it into the (now empty) next slot so the next in-sequence
++	 * frame is treated as in-order. The force=false pass does exactly one
++	 * iteration here and breaks on the empty slot. Without this, seq_start
++	 * stays one behind forever: every subsequent frame lands at offset 1,
++	 * gets buffered, and is only released by the next 100ms timeout ->
++	 * permanent ~100ms RX latency and a "frames lost" warning per packet.
++	 */
++	reorder_buf_advance(r, r->win_size, false, &deliver);
++
++out:
++	spin_unlock_irq(&r->sdev->sta_lock);
++
++	while ((skb = __skb_dequeue(&deliver)))
++		sc23xx_rx_now(r->sdev, skb);
++}
++
++void sc23xx_rx_reorder(struct sc23xx_dev *sdev, struct sk_buff *skb)
++{
++	struct sc23xx_rx_data_hdr *hdr = (void *)skb->data;
++	u16 flags_0, flags_1, seq_info, sta_lut_idx;
++	struct sc23xx_reorder_data *r;
++	struct sc23xx_sta *sta;
++	struct sk_buff_head deliver;
++	unsigned long flags;
++
++	__skb_queue_head_init(&deliver);
++
++	if (skb->len < sizeof(*hdr)) {
++		wiphy_err(sdev->wiphy, "data packet too short\n");
++		goto drop;
++	}
++
++	flags_0 = le16_to_cpu(hdr->flags_0);
++	flags_1 = le16_to_cpu(hdr->flags_1);
++	seq_info = le16_to_cpu(hdr->seq_info);
++
++	wiphy_dbg(sdev->wiphy,
++		  "msdu info: tid %d seqno 0x%03x flags 0x%04x%04x\n",
++		  u16_get_bits(seq_info, SC23XX_RX_TID),
++		  u16_get_bits(seq_info, SC23XX_RX_SEQ_NUM),
++		  flags_1, flags_0);
++
++	if ((flags_1 & SC23XX_RX_BROADCAST) ||
++	    !(flags_1 & SC23XX_RX_QOS_FLAG)) {
++		wiphy_dbg(sdev->wiphy,
++			  "rx: broadcast, multicast or non-QoS frame\n");
++		goto receive;
++	}
++
++	sta_lut_idx = u16_get_bits(flags_0, SC23XX_RX_STA_LUT_IDX);
++	if (sta_lut_idx < SC23XX_STA_IDX_MIN ||
++	    sta_lut_idx > SC23XX_STA_IDX_MAX) {
++		wiphy_err(sdev->wiphy, "rx: STA index %d out of range\n",
++			  sta_lut_idx);
++		goto drop;
++	}
++
++	/*
++	 * sta_lock is also taken by the reorder timer (softirq) and other paths
++	 * with IRQs disabled; take it the same way here so the timer cannot fire
++	 * on this CPU mid-section and self-deadlock. Released frames are queued
++	 * on @deliver and pushed to the stack only after the unlock below —
++	 * sc23xx_rx_now() must never run under sta_lock (netif_rx() drains the
++	 * NET_RX softirq inline and re-enters sc23xx_tx_prepare(), which retakes
++	 * sta_lock -> recursive deadlock).
++	 */
++	spin_lock_irqsave(&sdev->sta_lock, flags);
++
++	sta = &sdev->sta[sta_lut_idx - SC23XX_STA_IDX_MIN];
++	if (!sta->valid) {
++		wiphy_dbg(sdev->wiphy, "rx: STA %d not found, dropping\n",
++			  sta_lut_idx);
++		spin_unlock_irqrestore(&sdev->sta_lock, flags);
++		goto drop;
++	}
++
++	r = &sta->r[u16_get_bits(seq_info, SC23XX_RX_TID)];
++	if (!r->buf) {
++		wiphy_dbg(sdev->wiphy, "rx: no BA session, receiving\n");
++		spin_unlock_irqrestore(&sdev->sta_lock, flags);
++		goto receive;
++	}
++
++	reorder_insert(r, skb, u16_get_bits(seq_info, SC23XX_RX_SEQ_NUM),
++		       u16_get_bits(flags_0, SC23XX_RX_LAST_MSDU), &deliver);
++
++	spin_unlock_irqrestore(&sdev->sta_lock, flags);
++
++	while ((skb = __skb_dequeue(&deliver)))
++		sc23xx_rx_now(sdev, skb);
++
++	return;
++
++receive:
++	sc23xx_rx_now(sdev, skb);
++	return;
++
++drop:
++	dev_kfree_skb_any(skb);
++}
++
++void sc23xx_rx_addba_req(struct sc23xx_dev *sdev, u8 sta_lut_idx, u8 tid,
++			 u16 win_start, u16 win_size)
++{
++	struct sc23xx_reorder_data *r;
++	struct list_head *reorder_buf;
++	struct sc23xx_sta *sta;
++	int i, ret;
++
++	wiphy_dbg(sdev->wiphy, "rx addba: sta %d tid %d: start 0x%03x size %u\n",
++		  sta_lut_idx, tid, win_start, win_size);
++
++	/*
++	 * win_size and tid come straight from the firmware event. A zero or
++	 * out-of-range win_size is fatal: reorder_buf_advance() does
++	 * `buf_pos % win_size` and indexes buf[buf_pos], so win_size == 0 makes
++	 * `% 0` (which does not trap on arm64) run the reorder loop off the end
++	 * of the buffer forever while holding sta_lock -> hard, IRQs-off, all-
++	 * CPU hang. kcalloc(0, ...) also returns ZERO_SIZE_PTR (not NULL), so
++	 * the !reorder_buf check below would not catch it. Reject bad values;
++	 * frames then take the no-BA path in sc23xx_rx_reorder.
++	 */
++	if (tid >= SC23XX_MAX_TID_NUM || win_size == 0 ||
++	    win_size > SC23XX_MAX_BA_WIN_SIZE) {
++		wiphy_err(sdev->wiphy,
++			  "rx addba: bad tid %u / win_size %u, ignoring\n",
++			  tid, win_size);
++		return;
++	}
++
++	reorder_buf = kcalloc(win_size, sizeof(struct list_head), GFP_KERNEL);
++	if (!reorder_buf)
++		return;
++
++	for (i = 0; i < win_size; i++)
++		INIT_LIST_HEAD(&reorder_buf[i]);
++
++	spin_lock_irq(&sdev->sta_lock);
++
++	sta = &sdev->sta[sta_lut_idx - SC23XX_STA_IDX_MIN];
++	if (sta->valid) {
++		r = &sta->r[tid];
++		kfree(r->buf);
++
++		/* The firmware provides a starting sequence number in
++		 * win_start, but we cannot use it because this function runs
++		 * from a delayed event handler. The starting position of the
++		 * buffer has to be initialized when the first frame arrives
++		 * after this handler is finished.
++		 */
++		r->seq_start = SC23XX_SEQ_INVALID;
++		r->win_size = win_size;
++		r->sdev = sdev;
++
++		if (!r->buf)
++			timer_setup(&r->timer, reorder_timeout, 0);
++		r->buf = reorder_buf;
++	} else {
++		wiphy_err(sdev->wiphy, "addba for unknown sta %d\n",
++			  sta_lut_idx);
++		spin_unlock_irq(&sdev->sta_lock);
++		kfree(reorder_buf);
++		return;
++	}
++
++	spin_unlock_irq(&sdev->sta_lock);
++
++	ret = sc23xx_cmd_addba_rsp(sdev, sta, tid);
++	if (ret)
++		wiphy_err(sdev->wiphy, "failed to send addba rsp: %d\n", ret);
++}
++
++void sc23xx_rx_delba_req(struct sc23xx_dev *sdev, u8 sta_lut_idx, u8 tid)
++{
++	struct sc23xx_sta *sta;
++
++	wiphy_dbg(sdev->wiphy, "rx delba: sta %d tid %d\n", sta_lut_idx, tid);
++
++	spin_lock_irq(&sdev->sta_lock);
++	sta = &sdev->sta[sta_lut_idx - SC23XX_STA_IDX_MIN];
++	kfree(sta->r[tid].buf);
++	sta->r[tid].buf = NULL;
++	timer_shutdown(&sta->r[tid].timer);
++	spin_unlock_irq(&sdev->sta_lock);
++}
+diff --git a/drivers/net/wireless/unisoc/sc23xx.h b/drivers/net/wireless/unisoc/sc23xx.h
+new file mode 100644
+index 000000000..a918f8590
+--- /dev/null
++++ b/drivers/net/wireless/unisoc/sc23xx.h
+@@ -0,0 +1,256 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Copyright (C) 2025 Otto Pflüger
++ */
++
++#ifndef __SC23XX_H
++#define __SC23XX_H
++
++#include <linux/device.h>
++#include <net/cfg80211.h>
++
++#include "protocol.h"
++
++#define SC23XX_MAX_SCAN_SSIDS		12
++#define SC23XX_MAX_SCAN_IE_LEN		2304
++#define SC23XX_MAX_PFN_LIST_COUNT	9
++#define SC23XX_MAX_NUM_PMKIDS		4
++#define SC23XX_MAX_TID_NUM		16
++#define SC23XX_TX_BA_WIN_SIZE		64
++
++/* Number of TX flow-control "colors" the firmware grants credit for.
++ * Only used on chips reporting credit_capa == SC23XX_TX_WITH_CREDIT.
++ */
++#define SC23XX_TX_COLORS		4
++#define SC23XX_TX_WITH_CREDIT		0
++
++#define SC23XX_CAPA_5G			BIT(0)
++#define SC23XX_CAPA_MCC			BIT(1)
++#define SC23XX_CAPA_ACL			BIT(2)
++#define SC23XX_CAPA_AP_SME		BIT(3)
++#define SC23XX_CAPA_PMK_OKC_OFFLOAD	BIT(4)
++#define SC23XX_CAPA_11R_ROAM_OFFLOAD	BIT(5)
++#define SC23XX_CAPA_SCHED_SCAN		BIT(6)
++#define SC23XX_CAPA_TDLS		BIT(7)
++#define SC23XX_CAPA_MC_FILTER		BIT(8)
++#define SC23XX_CAPA_NS_OFFLOAD		BIT(9)
++#define SC23XX_CAPA_RA_OFFLOAD		BIT(10)
++#define SC23XX_CAPA_LL_STATS		BIT(11)
++
++enum {
++	SC23XX_VIF_STA = 0,
++	SC23XX_VIF_AP,
++	SC23XX_VIF_P2P_DEVICE,
++	SC23XX_VIF_NUM,
++};
++
++enum {
++	SC23XX_STA_IDX_AP_MULTICAST = 4,
++	SC23XX_STA_IDX_P2P_GROUP = 5,
++	SC23XX_STA_IDX_MIN = 6,
++	SC23XX_STA_IDX_MAX = 31,
++	SC23XX_STA_IDX_NUM = SC23XX_STA_IDX_MAX - SC23XX_STA_IDX_MIN + 1,
++};
++
++enum sc23xx_msg_type {
++	SC23XX_MSG_TYPE_CMD,
++	SC23XX_MSG_TYPE_DATA,
++};
++
++struct sc23xx_dev;
++struct sc23xx_vif;
++
++struct sc23xx_bus_ops {
++	int (*tx_cmd)(struct sc23xx_dev *dev, struct sk_buff *skb);
++	void (*tx_data)(struct sc23xx_dev *dev, struct sk_buff *skb);
++	/*
++	 * Optional: nudge the transport after the core replenishes TX credit,
++	 * so a transport that parked its TX path on credit starvation can
++	 * resume. NULL for transports without credit-based flow control.
++	 */
++	void (*tx_kick)(struct sc23xx_dev *dev);
++	/*
++	 * Optional: power the chip's Wi-Fi side off while no interface is up,
++	 * and back on - with the firmware handshake probe did - before the
++	 * first one opens again. NULL keeps it powered for the device's life.
++	 */
++	int (*power_on)(struct sc23xx_dev *dev);
++	void (*power_off)(struct sc23xx_dev *dev);
++};
++
++struct sc23xx_reorder_data {
++	struct sc23xx_dev *sdev;
++	struct timer_list timer;
++	u16 win_size;
++	u16 seq_start;
++	u16 seq_last;
++	u16 buf_pos;
++	struct list_head *buf;
++};
++
++struct sc23xx_sta {
++	struct sc23xx_dev *sdev;
++	bool valid;
++	bool ht_enabled;
++	u8 addba_retries;
++	u8 ctx_id;
++	u8 addr[ETH_ALEN];
++	struct sc23xx_reorder_data r[SC23XX_MAX_TID_NUM];
++	struct delayed_work tx_ba_setup;
++};
++
++enum sc23xx_pwr_state {
++	SC23XX_PWR_HOST_IDLE,
++	SC23XX_PWR_ACTIVE,
++	SC23XX_PWR_SUSPENDED,
++};
++
++struct sc23xx_dev {
++	struct wiphy *wiphy;
++	const struct sc23xx_bus_ops *bus_ops;
++	bool use_dma;
++
++	enum sc23xx_pwr_state pwr_state;
++	struct mutex pwr_state_lock;
++
++	char country_code[2];
++
++	/* TX credit capability from firmware GET_INFO: 0 = with credit
++	 * (color/flow-control required), 1 = no credit.
++	 */
++	u8 credit_capa;
++
++	u8 mac_addr[ETH_ALEN];
++	bool mac_addr_random;
++	struct ieee80211_supported_band band_2ghz;
++	struct ieee80211_supported_band band_5ghz;
++	u8 max_mc_mac_addrs;
++
++	struct mutex cmd_lock;
++	struct sk_buff_head rsp_q;
++	wait_queue_head_t rsp_wait;
++	struct workqueue_struct *evt_wq;
++
++	spinlock_t tx_buf_lock;
++	struct list_head tx_buf_cache;
++	DECLARE_HASHTABLE(tx_buf_table, 4);
++	unsigned int tx_buf_count;
++	bool tx_blocked;
++
++	spinlock_t tx_queue_lock;
++	struct list_head tx_queue;
++	wait_queue_head_t tx_wait;
++	struct task_struct *tx_thread;
++
++	spinlock_t rx_buf_lock;
++	DECLARE_HASHTABLE(rx_buf_table, 4);
++	atomic_t rx_buf_count;
++
++	struct mutex vif_lock;
++	struct srcu_struct vif_srcu;
++	struct sc23xx_vif __rcu *vif[SC23XX_VIF_NUM];
++	atomic_t open_count;
++	bool powered_off;	/* bus_ops->power_off ran, power_on not yet */
++
++	spinlock_t sta_lock;
++	struct sc23xx_sta sta[SC23XX_STA_IDX_NUM];
++
++	/* Credit-based TX flow control (credit_capa == SC23XX_TX_WITH_CREDIT).
++	 * The firmware grants per-color credits via EVT_SDIO_FLOWCON; each data
++	 * frame consumes one credit and is stamped with its color + a running
++	 * sequence number.
++	 */
++	atomic_t tx_credit[SC23XX_TX_COLORS];
++	atomic_t tx_seq;
++};
++
++void *sc23xx_alloc_device(struct device *dev, size_t size,
++			  const struct sc23xx_bus_ops *bus_ops);
++void sc23xx_free_device(struct sc23xx_dev *sdev);
++int sc23xx_load_config(struct sc23xx_dev *sdev, const char *fw_name);
++int sc23xx_load_hw_param(struct sc23xx_dev *sdev, const char *fw_name);
++int sc23xx_sync_version(struct sc23xx_dev *sdev);
++
++/* Reserve one TX credit and return its color (0..SC23XX_TX_COLORS-1), or
++ * -EBUSY if no color has credit. Used by the credit-based (SDIO) transport.
++ */
++int sc23xx_tx_reserve_credit(struct sc23xx_dev *sdev);
++void sc23xx_tx_credit_add(struct sc23xx_dev *sdev, const u8 *flow);
++
++/* True if a data frame can be sent now: either the chip needs no credit, or at
++ * least one color has a credit to spend. Used by the credit-based transport to
++ * decide whether to drain its TX backlog or park until the next grant. */
++static inline bool sc23xx_tx_credit_ready(struct sc23xx_dev *sdev)
++{
++	int i;
++
++	if (sdev->credit_capa != SC23XX_TX_WITH_CREDIT)
++		return true;
++
++	for (i = 0; i < SC23XX_TX_COLORS; i++)
++		if (atomic_read(&sdev->tx_credit[i]) > 0)
++			return true;
++
++	return false;
++}
++
++/* Wake (or stop) the netdev TX queues of every open interface. */
++void sc23xx_netif_tx(struct sc23xx_dev *sdev, bool wake);
++
++static inline u16 sc23xx_tx_seq_info(struct sc23xx_dev *sdev, int color)
++{
++	u8 seq = atomic_inc_return(&sdev->tx_seq);
++
++	/* packs as color_bit:2, seq_num:8 in the tx_data_hdr seq_info field */
++	return (color & 0x3) | (seq << 2);
++}
++int sc23xx_register_device(struct sc23xx_dev *sdev);
++void sc23xx_unregister_device(struct sc23xx_dev *sdev);
++
++int sc23xx_set_suspend(struct sc23xx_dev *sdev, bool suspend);
++
++void sc23xx_wakeup_fw(struct sc23xx_dev *sdev);
++
++void sc23xx_rx_msg(struct sc23xx_dev *sdev, enum sc23xx_msg_type type,
++		   struct sk_buff *skb);
++
++void sc23xx_tx_data_dma(struct sc23xx_dev *sdev, struct sk_buff *skb);
++
++int sc23xx_rx_fill_addr_list(struct sc23xx_dev *sdev,
++			     struct sc23xx_rx_addr_free_list *list,
++			     unsigned int *len, unsigned int max_count);
++int sc23xx_tx_fill_addr_list(struct sc23xx_dev *sdev,
++			     struct sc23xx_tx_addr_list *list,
++			     unsigned int *len, unsigned int max_count);
++
++bool sc23xx_rx_fill_needed(struct sc23xx_dev *sdev);
++
++static inline bool sc23xx_tx_fill_needed(struct sc23xx_dev *sdev)
++{
++	return !list_empty(&sdev->tx_queue);
++}
++
++static inline int sc23xx_tx_cmd(struct sc23xx_dev *sdev, struct sk_buff *skb)
++{
++	return sdev->bus_ops->tx_cmd(sdev, skb);
++}
++
++static inline void sc23xx_tx_data(struct sc23xx_dev *sdev, struct sk_buff *skb)
++{
++	return sdev->bus_ops->tx_data(sdev, skb);
++}
++
++static inline bool sc23xx_channel_is_2ghz(int channel)
++{
++	return channel >= 1 && channel <= 14;
++}
++
++static inline int sc23xx_channel_to_freq(int chan)
++{
++	enum nl80211_band band = sc23xx_channel_is_2ghz(chan) ?
++		NL80211_BAND_2GHZ : NL80211_BAND_5GHZ;
++
++	return ieee80211_channel_to_frequency(chan, band);
++}
++
++#endif
+diff --git a/drivers/net/wireless/unisoc/sdio.c b/drivers/net/wireless/unisoc/sdio.c
+new file mode 100644
+index 000000000..7c7edf115
+--- /dev/null
++++ b/drivers/net/wireless/unisoc/sdio.c
+@@ -0,0 +1,695 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * SDIO transport for the external Unisoc SC2355 (Marlin3-Lite) WiFi/BT
++ * combo chip, on top of the BSP sprdwcn bus (sdiohal).
++ *
++ * The channel layout, 4-byte public header and power sequencing are based
++ * on the Unisoc BSP WLAN module (modules/wcn/wlan/wlan_combo/sc2355).
++ * Copyright (C) 2021-2022 Unisoc (Shanghai) Technologies Co. Ltd
++ */
++
++#include <linux/kthread.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/suspend.h>
++#include <linux/skbuff.h>
++#include <linux/slab.h>
++
++#include <misc/marlin_platform.h>
++#include <misc/wcn_bus.h>
++
++#include "sc23xx.h"
++
++/*
++ * sdiohal channel ("port") numbers. These must match the sdiohal
++ * channel<->hwtype mapping in the BSP bus layer (subtype == port).
++ *
++ *  SDIO TX (host -> CP2, WiFi type):  cmd port 8, data port 10
++ *  SDIO RX (CP2 -> host, WiFi type):  cmd port 22, log port 23, data port 24
++ */
++#define SC23XX_SDIO_TX_CMD_PORT		8
++#define SC23XX_SDIO_TX_DATA_PORT	10
++#define SC23XX_SDIO_RX_CMD_PORT		22
++#define SC23XX_SDIO_RX_PKT_LOG_PORT	23
++#define SC23XX_SDIO_RX_DATA_PORT	24
++
++/*
++ * sdiohal reserves SDIOHAL_PUB_HEAD_RSV bytes at the front of every buffer
++ * for its public header (struct bus_puh_t). It fills the header itself on
++ * TX from the channel number, and it is present in front of the payload on
++ * RX, so the driver only ever touches the payload at buf + this offset.
++ */
++#define SC23XX_SDIO_PUH_LEN		SDIOHAL_PUB_HEAD_RSV
++
++#define SC23XX_SDIO_MAX_CMD_LEN		1600
++#define SC23XX_SDIO_MAX_DATA_LEN	1676
++
++/*
++ * Bounds on the data-frame backlog queued to the TX thread. ndo_start_xmit
++ * runs in softirq and cannot do the (sleeping) direct SDIO write itself, so
++ * frames are handed to a kthread.
++ *
++ * The backlog is the backpressure signal: when it reaches the high-water mark
++ * (e.g. the thread is parked on TX-credit starvation) we stop the netdev TX
++ * queues so the stack holds off instead of us dropping frames — a drop is a
++ * TCP loss signal that collapses the connection's window. The thread wakes the
++ * queues again once it drains back below the low-water mark. MAX is a hard
++ * safety cap for the race window between stopping the queue and the stack
++ * noticing; hitting it (and dropping) should be rare.
++ */
++#define SC23XX_SDIO_DATA_TXQ_HIGH	384
++#define SC23XX_SDIO_DATA_TXQ_LOW	128
++#define SC23XX_SDIO_DATA_TXQ_MAX	512
++
++struct sc23xx_sdio {
++	struct sc23xx_dev sdev; /* must be first */
++	struct platform_device *pdev;
++
++	/*
++	 * Data TX is deferred to a kthread: the SC2355 data port must be
++	 * written with the "direct" sdiohal path (it wakes the CP before the
++	 * transfer), which sleeps and so cannot run from the softirq xmit path.
++	 */
++	struct sk_buff_head data_txq;
++	wait_queue_head_t data_tx_wait;
++	struct task_struct *data_tx_thread;
++};
++
++/*
++ * The mchn callbacks are plain C functions without a context pointer, so
++ * like the vendor driver we keep a single global back-pointer. There is
++ * only ever one WCN combo chip.
++ */
++static struct sc23xx_sdio *sc23xx_sdio_priv;
++
++/*
++ * System suspend freezes tasks before devices suspend and thaws them after
++ * devices resume, and sdiohal's TX thread is freezable: a command queued on
++ * the buffered path in that window is not written until the thaw. The
++ * power_notify suspend handshake timed out (-110), so every suspend was
++ * refused, and cfg80211's disconnect on wiphy suspend went out stale after
++ * resume and upset the firmware.
++ *
++ * pm_window (PM_SUSPEND_PREPARE .. PM_POST_SUSPEND): send commands on the
++ * direct path, which writes synchronously from the caller.
++ * bus_down (from a successful suspend handshake to the resume one): the bus
++ * is or is about to be suspended - a direct write would block in
++ * sdiohal_resume_check() until resume - so fail commands at once. It is set
++ * while sdiohal_suspend() still waits on power_notify, and commands hold
++ * cmd_lock as the handshake does, so none is in flight past that point.
++ */
++static bool sc23xx_sdio_pm_window;
++static bool sc23xx_sdio_bus_down;
++
++static int sc23xx_sdio_pm_notify(struct notifier_block *nb,
++				 unsigned long action, void *data)
++{
++	switch (action) {
++	case PM_SUSPEND_PREPARE:
++	case PM_HIBERNATION_PREPARE:
++		WRITE_ONCE(sc23xx_sdio_pm_window, true);
++		break;
++	case PM_POST_SUSPEND:
++	case PM_POST_HIBERNATION:
++		WRITE_ONCE(sc23xx_sdio_pm_window, false);
++		break;
++	}
++
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block sc23xx_sdio_pm_nb = {
++	.notifier_call = sc23xx_sdio_pm_notify,
++};
++
++static int sc23xx_sdio_tx(int chn, const void *data, u16 len, bool direct)
++{
++	struct mbuf_t *head = NULL, *tail = NULL;
++	unsigned char *buf;
++	int num = 1;
++	int ret;
++
++	buf = kmalloc(SC23XX_SDIO_PUH_LEN + len, GFP_ATOMIC);
++	if (!buf)
++		return -ENOMEM;
++
++	/*
++	 * sdiohal fills the public header (type/subtype/len/eof/pad) from the
++	 * channel, but it does NOT touch the check_sum bit, so zero the header
++	 * region first. A stray check_sum=1 makes the chip treat the last two
++	 * payload bytes as a transport checksum and silently drop the frame.
++	 */
++	memset(buf, 0, SC23XX_SDIO_PUH_LEN);
++	memcpy(buf + SC23XX_SDIO_PUH_LEN, data, len);
++
++	ret = sprdwcn_bus_list_alloc(chn, &head, &tail, &num);
++	if (ret || !head || !tail) {
++		kfree(buf);
++		return -ENOMEM;
++	}
++
++	head->buf = buf;
++	head->len = len;
++	head->next = NULL;
++
++	ret = direct ? sprdwcn_bus_push_list_direct(chn, head, tail, num) :
++		       sprdwcn_bus_push_list(chn, head, tail, num);
++
++	/*
++	 * The buffered path completes asynchronously: sdiohal returns the mbuf
++	 * via the pop_link callback (sc23xx_sdio_tx_pop), which frees buf. The
++	 * direct path is synchronous (the ADMA write has finished by the time
++	 * push_list_direct returns) and sdiohal never invokes pop_link for it,
++	 * so we must release buf and the mbuf here or the channel's mbuf pool
++	 * leaks a slot per frame and eventually drains to empty. The error path
++	 * is the same cleanup for both.
++	 */
++	if (ret || direct) {
++		head->buf = NULL;
++		kfree(buf);
++		sprdwcn_bus_list_free(chn, head, tail, num);
++	}
++
++	return ret;
++}
++
++static int sc23xx_sdio_tx_cmd(struct sc23xx_dev *sdev, struct sk_buff *skb)
++{
++	if (READ_ONCE(sc23xx_sdio_bus_down))
++		return -EBUSY;
++
++	return sc23xx_sdio_tx(SC23XX_SDIO_TX_CMD_PORT, skb->data, skb->len,
++			      READ_ONCE(sc23xx_sdio_pm_window));
++}
++
++/*
++ * Stamp and transmit one data frame. Runs in the TX-thread (process) context:
++ * the data port must be written with the "direct" sdiohal path, which wakes
++ * the CP before the transfer and sleeps, so it cannot run from softirq.
++ *
++ * Returns true if the frame was consumed (sent or freed), false if it could
++ * not be sent right now (no TX credit) and the caller should requeue it and
++ * park until the firmware grants more credit.
++ */
++static bool sc23xx_sdio_send_data_frame(struct sc23xx_dev *sdev,
++					struct sk_buff *skb)
++{
++	struct sc23xx_tx_data_hdr *hdr = (void *)skb->data;
++
++	/*
++	 * SC2355 gates data TX on per-color credits granted by the firmware
++	 * (EVT_SDIO_FLOWCON). Every frame must carry a color that has credit
++	 * plus a running sequence number in the data header's seq_info field.
++	 * Reserve a credit here and stamp the frame. If none is available,
++	 * leave the frame for the caller to requeue rather than dropping it:
++	 * dropping is a TCP loss signal that collapses throughput, so we push
++	 * back on the stack (netif queue stop) and wait for the next grant.
++	 */
++	if (sdev->credit_capa == SC23XX_TX_WITH_CREDIT) {
++		int color = sc23xx_tx_reserve_credit(sdev);
++
++		if (color < 0)
++			return false;
++
++		put_unaligned_le16(sc23xx_tx_seq_info(sdev, color),
++				   &hdr->seq_info);
++	}
++
++	wiphy_dbg(sdev->wiphy,
++		  "tx data (direct): type=%u lut=%u seq_info=0x%04x len=%u cred[%d %d %d %d]\n",
++		  hdr->common.type, hdr->sta_lut_index,
++		  get_unaligned_le16(&hdr->seq_info), skb->len,
++		  atomic_read(&sdev->tx_credit[0]),
++		  atomic_read(&sdev->tx_credit[1]),
++		  atomic_read(&sdev->tx_credit[2]),
++		  atomic_read(&sdev->tx_credit[3]));
++
++	sc23xx_sdio_tx(SC23XX_SDIO_TX_DATA_PORT, skb->data, skb->len, true);
++	dev_kfree_skb_any(skb);
++	return true;
++}
++
++static int sc23xx_sdio_data_tx_thread(void *data)
++{
++	struct sc23xx_sdio *priv = data;
++	struct sc23xx_dev *sdev = &priv->sdev;
++	struct sk_buff *skb;
++
++	while (!kthread_should_stop()) {
++		/*
++		 * Only declare the host idle when the backlog is genuinely
++		 * empty. HOST_IDLE lets the firmware power down its WiFi data
++		 * subsystem (EVT_FW_PWR_DOWN -> SUSPENDED), which tears down the
++		 * data path in BOTH directions — so going idle while frames are
++		 * still queued (e.g. parked on TX-credit starvation) would strand
++		 * that TX *and* drop inbound frames like the DHCP OFFER, which
++		 * looks like "associated but never gets an IP." So idle only with
++		 * an empty queue; otherwise fall through and stay active while we
++		 * wait for the credit to flush what we have.
++		 */
++		if (skb_queue_empty(&priv->data_txq)) {
++			mutex_lock(&sdev->pwr_state_lock);
++			sdev->pwr_state = SC23XX_PWR_HOST_IDLE;
++			mutex_unlock(&sdev->pwr_state_lock);
++
++			wait_event_interruptible(priv->data_tx_wait,
++						 !skb_queue_empty(&priv->data_txq) ||
++						 kthread_should_stop());
++			if (kthread_should_stop())
++				break;
++		}
++
++		/*
++		 * We have frames to send: bring the firmware's data subsystem
++		 * back up before touching the data port. If we acked a power-down
++		 * (pwr_state SUSPENDED), the CP has torn down its port-10 receive
++		 * path, so a data CMD53 hangs and times out (-110). HOST_WAKEUP_FW
++		 * brings it back and blocks until the CP acks. Mirrors the SIPC
++		 * transport's wake in sc23xx_sipc. Do this *before* waiting on
++		 * credit so the CP stays up (and keeps delivering RX) while we
++		 * wait for a grant.
++		 */
++		mutex_lock(&sdev->pwr_state_lock);
++		if (sdev->pwr_state == SC23XX_PWR_SUSPENDED)
++			sc23xx_wakeup_fw(sdev);
++		sdev->pwr_state = SC23XX_PWR_ACTIVE;
++		mutex_unlock(&sdev->pwr_state_lock);
++
++		/*
++		 * Wait for the credit to actually send. We stay ACTIVE here (not
++		 * idle) so a credit stall becomes netif backpressure without
++		 * suspending the CP. sc23xx_tx_credit_add() kicks us via
++		 * sc23xx_sdio_tx_kick() when the firmware grants more. The queue
++		 * is non-empty and only this thread drains it, so credit
++		 * readiness is the only thing left to wait on.
++		 */
++		wait_event_interruptible(priv->data_tx_wait,
++					 sc23xx_tx_credit_ready(sdev) ||
++					 kthread_should_stop());
++		if (kthread_should_stop())
++			break;
++
++		while ((skb = skb_dequeue(&priv->data_txq))) {
++			if (!sc23xx_sdio_send_data_frame(sdev, skb)) {
++				/*
++				 * Out of credit: put the frame back at the head
++				 * of the queue (preserving order) and stop
++				 * draining. The outer wait re-parks us until a
++				 * grant arrives; meanwhile the backlog stays up
++				 * and keeps the netdev queues stopped.
++				 */
++				skb_queue_head(&priv->data_txq, skb);
++				break;
++			}
++
++			/*
++			 * Drained back below the low-water mark: let the stack
++			 * feed us again. netif_wake_queue is idempotent, so an
++			 * extra call when already running is harmless.
++			 */
++			if (skb_queue_len(&priv->data_txq) <=
++			    SC23XX_SDIO_DATA_TXQ_LOW)
++				sc23xx_netif_tx(sdev, true);
++		}
++
++		/*
++		 * Backlog fully drained: make sure the netdev queues are running
++		 * again. This also closes the race where the enqueue side stops
++		 * the queues just as we empty them — without it they could be
++		 * left stopped with nothing queued to trigger a wake. (Skipped
++		 * on the no-credit break above, which leaves the queue
++		 * non-empty and the backpressure intentionally in place.)
++		 */
++		if (skb_queue_empty(&priv->data_txq))
++			sc23xx_netif_tx(sdev, true);
++	}
++
++	/* Drain anything still queued at teardown. */
++	while ((skb = skb_dequeue(&priv->data_txq)))
++		dev_kfree_skb_any(skb);
++
++	return 0;
++}
++
++/* Called from ndo_start_xmit (softirqs disabled): hand the frame to the TX
++ * thread, which does the sleeping direct-write. */
++static void sc23xx_sdio_tx_data(struct sc23xx_dev *sdev, struct sk_buff *skb)
++{
++	struct sc23xx_sdio *priv = container_of(sdev, struct sc23xx_sdio, sdev);
++	unsigned int qlen;
++
++	if (skb_queue_len(&priv->data_txq) >= SC23XX_SDIO_DATA_TXQ_MAX) {
++		wiphy_warn_ratelimited(sdev->wiphy,
++				       "data TX backlog full, dropping frame\n");
++		dev_kfree_skb_any(skb);
++		return;
++	}
++
++	skb_queue_tail(&priv->data_txq, skb);
++	qlen = skb_queue_len(&priv->data_txq);
++	wake_up(&priv->data_tx_wait);
++
++	/*
++	 * Backlog building up (typically the TX thread parked on credit
++	 * starvation): stop the netdev queues so the stack holds off rather
++	 * than us overrunning the backlog and dropping. The thread re-wakes
++	 * them once it drains below the low-water mark.
++	 */
++	if (qlen >= SC23XX_SDIO_DATA_TXQ_HIGH)
++		sc23xx_netif_tx(sdev, false);
++}
++
++/* Credit landed (sc23xx_tx_credit_add): unpark the TX thread so it can drain
++ * the frames it parked on credit starvation. */
++static void sc23xx_sdio_tx_kick(struct sc23xx_dev *sdev)
++{
++	struct sc23xx_sdio *priv = container_of(sdev, struct sc23xx_sdio, sdev);
++
++	wake_up(&priv->data_tx_wait);
++}
++
++/*
++ * With every interface down the chip's Wi-Fi side has nothing to do, yet
++ * MARLIN_WIFI held it powered from probe to remove: ~0.8 mA of the RG
++ * Rotate's sleep current with Bluetooth off (plorpos-3yv.74.20). Release it
++ * on the last close and redo probe's power-up on the next open: the
++ * firmware is downloaded again (~1.2 s) and has forgotten the handshake.
++ * What the firmware reported at probe (sc23xx_get_fw_info) does not change
++ * and is already in the registered wiphy, so it is not asked again.
++ */
++static int sc23xx_sdio_power_on(struct sc23xx_dev *sdev)
++{
++	int ret;
++
++	ret = start_marlin(MARLIN_WIFI);
++	if (ret)
++		return ret;
++
++	ret = sc23xx_sync_version(sdev);
++	if (!ret)
++		ret = sc23xx_load_hw_param(sdev, "sprd/wifi_board_config.ini");
++	if (ret)
++		stop_marlin(MARLIN_WIFI);
++
++	return ret;
++}
++
++static void sc23xx_sdio_power_off(struct sc23xx_dev *sdev)
++{
++	stop_marlin(MARLIN_WIFI);
++}
++
++static const struct sc23xx_bus_ops sc23xx_sdio_bus_ops = {
++	.tx_cmd = sc23xx_sdio_tx_cmd,
++	.tx_data = sc23xx_sdio_tx_data,
++	.tx_kick = sc23xx_sdio_tx_kick,
++	.power_on = sc23xx_sdio_power_on,
++	.power_off = sc23xx_sdio_power_off,
++};
++
++/* TX completion: sdiohal is done with the buffers, free them. */
++static int sc23xx_sdio_tx_pop(int chn, struct mbuf_t *head,
++			      struct mbuf_t *tail, int num)
++{
++	struct mbuf_t *pos = head;
++	int i;
++
++	for (i = 0; i < num && pos; i++, pos = pos->next) {
++		kfree(pos->buf);
++		pos->buf = NULL;
++	}
++
++	sprdwcn_bus_list_free(chn, head, tail, num);
++	return 0;
++}
++
++/*
++ * RX: sdiohal hands us a list of buffers, each holding one packet prefixed
++ * by the public header. We copy the payload into an skb, hand it to the
++ * core, then return the buffers to sdiohal.
++ */
++static int sc23xx_sdio_rx(int chn, struct mbuf_t *head,
++			  struct mbuf_t *tail, int num)
++{
++	struct sc23xx_sdio *priv = sc23xx_sdio_priv;
++	enum sc23xx_msg_type type;
++	struct mbuf_t *pos = head;
++	struct bus_puh_t *puh;
++	struct sk_buff *skb;
++	u16 len;
++	int i;
++
++	if (!priv)
++		goto out;
++
++	type = (chn == SC23XX_SDIO_RX_CMD_PORT) ? SC23XX_MSG_TYPE_CMD :
++						  SC23XX_MSG_TYPE_DATA;
++
++	for (i = 0; i < num && pos; i++, pos = pos->next) {
++		/* the packet-log channel carries firmware logs, not frames */
++		if (chn == SC23XX_SDIO_RX_PKT_LOG_PORT || !pos->buf)
++			continue;
++
++		puh = (struct bus_puh_t *)pos->buf;
++		len = puh->len;
++		/* sdiohal folds a trailing 2-byte checksum into puh->len */
++		if (puh->check_sum && len >= 2)
++			len -= 2;
++		if (!len)
++			continue;
++
++		skb = alloc_skb(len, GFP_ATOMIC);
++		if (!skb)
++			continue;
++
++		skb_put_data(skb, pos->buf + SC23XX_SDIO_PUH_LEN, len);
++		sc23xx_rx_msg(&priv->sdev, type, skb);
++	}
++
++out:
++	/* give the buffers back to sdiohal */
++	sprdwcn_bus_push_list(chn, head, tail, num);
++	return 0;
++}
++
++/*
++ * sdiohal power_notify: called from sdiohal_suspend()/sdiohal_resume() while
++ * the SDIO bus is still up. This is where we issue the firmware suspend/resume
++ * handshake, rather than from cfg80211's wiphy .suspend (which the dpm order
++ * runs only *after* the bus has been quiesced — the command then times out).
++ *
++ * sdiohal calls power_notify(chn, false) to suspend and power_notify(chn, true)
++ * to resume. A non-zero return from the suspend call aborts the suspend and
++ * makes sdiohal roll the bus back up via its power_notify: unwind path.
++ */
++static int sc23xx_sdio_power_notify(int chn, int notify)
++{
++	struct sc23xx_sdio *priv = sc23xx_sdio_priv;
++	bool suspend = !notify;
++	int ret;
++
++	if (!priv)
++		return 0;
++
++	if (!suspend)
++		WRITE_ONCE(sc23xx_sdio_bus_down, false);
++	ret = sc23xx_set_suspend(&priv->sdev, suspend);
++	if (suspend && !ret)
++		WRITE_ONCE(sc23xx_sdio_bus_down, true);
++	if (ret)
++		dev_warn(&priv->pdev->dev,
++			 "chn %d %s handshake failed: %d\n", chn,
++			 suspend ? "suspend" : "resume", ret);
++
++	return ret;
++}
++
++static struct mchn_ops_t sc23xx_sdio_chn_ops[] = {
++	{
++		.hif_type = HW_TYPE_SDIO,
++		.channel = SC23XX_SDIO_RX_CMD_PORT,
++		.inout = 0,
++		.pool_size = 1,
++		.buf_size = SC23XX_SDIO_MAX_CMD_LEN,
++		.pop_link = sc23xx_sdio_rx,
++	},
++	{
++		.hif_type = HW_TYPE_SDIO,
++		.channel = SC23XX_SDIO_RX_PKT_LOG_PORT,
++		.inout = 0,
++		.pool_size = 1,
++		.buf_size = SC23XX_SDIO_MAX_DATA_LEN,
++		.pop_link = sc23xx_sdio_rx,
++	},
++	{
++		.hif_type = HW_TYPE_SDIO,
++		.channel = SC23XX_SDIO_RX_DATA_PORT,
++		.inout = 0,
++		.pool_size = 1,
++		.buf_size = SC23XX_SDIO_MAX_DATA_LEN,
++		.pop_link = sc23xx_sdio_rx,
++	},
++	{
++		.hif_type = HW_TYPE_SDIO,
++		.channel = SC23XX_SDIO_TX_CMD_PORT,
++		.inout = 1,
++		.pool_size = 10,
++		.buf_size = SC23XX_SDIO_MAX_CMD_LEN,
++		.pop_link = sc23xx_sdio_tx_pop,
++		/*
++		 * Drive the firmware suspend/resume handshake from the TX cmd
++		 * channel: sdiohal invokes power_notify per channel, and this
++		 * is the port the CMD_POWER_SAVE command is written on anyway.
++		 */
++		.power_notify = sc23xx_sdio_power_notify,
++	},
++	{
++		.hif_type = HW_TYPE_SDIO,
++		.channel = SC23XX_SDIO_TX_DATA_PORT,
++		.inout = 1,
++		.pool_size = 600,
++		.buf_size = SC23XX_SDIO_MAX_DATA_LEN,
++		.pop_link = sc23xx_sdio_tx_pop,
++	},
++};
++
++static int sc23xx_sdio_chn_init(void)
++{
++	int i, ret;
++
++	for (i = 0; i < ARRAY_SIZE(sc23xx_sdio_chn_ops); i++) {
++		ret = sprdwcn_bus_chn_init(&sc23xx_sdio_chn_ops[i]);
++		if (ret)
++			goto err;
++	}
++
++	return 0;
++err:
++	while (--i >= 0)
++		sprdwcn_bus_chn_deinit(&sc23xx_sdio_chn_ops[i]);
++	return ret;
++}
++
++static void sc23xx_sdio_chn_deinit(void)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(sc23xx_sdio_chn_ops); i++)
++		sprdwcn_bus_chn_deinit(&sc23xx_sdio_chn_ops[i]);
++}
++
++static int sc23xx_sdio_probe(struct platform_device *pdev)
++{
++	struct sc23xx_sdio *priv;
++	int ret;
++
++	priv = sc23xx_alloc_device(&pdev->dev, sizeof(*priv),
++				   &sc23xx_sdio_bus_ops);
++	if (IS_ERR(priv))
++		return PTR_ERR(priv);
++
++	priv->pdev = pdev;
++	priv->sdev.use_dma = false;
++	platform_set_drvdata(pdev, priv);
++	sc23xx_sdio_priv = priv;
++	register_pm_notifier(&sc23xx_sdio_pm_nb);
++
++	skb_queue_head_init(&priv->data_txq);
++	init_waitqueue_head(&priv->data_tx_wait);
++	priv->data_tx_thread = kthread_run(sc23xx_sdio_data_tx_thread, priv,
++					   "sc23xx-tx");
++	if (IS_ERR(priv->data_tx_thread)) {
++		ret = PTR_ERR(priv->data_tx_thread);
++		priv->data_tx_thread = NULL;
++		dev_err(&pdev->dev, "failed to start TX thread: %d\n", ret);
++		goto err_free;
++	}
++
++	ret = sc23xx_sdio_chn_init();
++	if (ret) {
++		dev_err(&pdev->dev, "failed to init SDIO channels: %d\n", ret);
++		goto err_free;
++	}
++
++	/*
++	 * Power the chip on and download the firmware. Unlike the one-shot
++	 * WCN_AUTO cali cycle, this wlan client holds the chip powered for
++	 * its whole lifetime (marlin power_cnt stays >= 1).
++	 */
++	ret = start_marlin(MARLIN_WIFI);
++	if (ret) {
++		dev_err(&pdev->dev, "failed to power on WCN: %d\n", ret);
++		ret = -EPROBE_DEFER;
++		goto err_chn_deinit;
++	}
++
++	/*
++	 * Version-handshake first: the SC2355 firmware negotiates its API
++	 * version map before it will service any other command (mirrors the
++	 * vendor sprd_hif_power_on: sync_version -> download_hw_param).
++	 */
++	ret = sc23xx_sync_version(&priv->sdev);
++	if (ret) {
++		dev_err(&pdev->dev, "version handshake failed: %d\n", ret);
++		goto err_stop;
++	}
++
++	/* Download the board config/NVM (INI), CRC-appended per SC2355 fw. */
++	ret = sc23xx_load_hw_param(&priv->sdev, "sprd/wifi_board_config.ini");
++	if (ret) {
++		dev_err(&pdev->dev, "failed to download config: %d\n", ret);
++		goto err_stop;
++	}
++
++	ret = sc23xx_register_device(&priv->sdev);
++	if (ret)
++		goto err_stop;
++
++	return 0;
++
++err_stop:
++	stop_marlin(MARLIN_WIFI);
++err_chn_deinit:
++	sc23xx_sdio_chn_deinit();
++err_free:
++	if (priv->data_tx_thread)
++		kthread_stop(priv->data_tx_thread);
++	unregister_pm_notifier(&sc23xx_sdio_pm_nb);
++	sc23xx_sdio_priv = NULL;
++	sc23xx_free_device(&priv->sdev);
++	return ret;
++}
++
++static void sc23xx_sdio_remove(struct platform_device *pdev)
++{
++	struct sc23xx_sdio *priv = platform_get_drvdata(pdev);
++
++	sc23xx_unregister_device(&priv->sdev);
++	stop_marlin(MARLIN_WIFI);
++	sc23xx_sdio_chn_deinit();
++	kthread_stop(priv->data_tx_thread);
++	unregister_pm_notifier(&sc23xx_sdio_pm_nb);
++	sc23xx_sdio_priv = NULL;
++	sc23xx_free_device(&priv->sdev);
++}
++
++static const struct of_device_id sc23xx_sdio_of_match[] = {
++	{ .compatible = "sprd,sc2355-sdio-wifi" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, sc23xx_sdio_of_match);
++
++static struct platform_driver sc23xx_sdio_driver = {
++	.probe = sc23xx_sdio_probe,
++	.remove = sc23xx_sdio_remove,
++	.driver = {
++		.name = "sc23xx-wlan-sdio",
++		.of_match_table = sc23xx_sdio_of_match,
++	},
++};
++
++module_platform_driver(sc23xx_sdio_driver);
++
++MODULE_DESCRIPTION("Unisoc SC2355 SDIO wireless transport");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/net/wireless/unisoc/sipc.c b/drivers/net/wireless/unisoc/sipc.c
+new file mode 100644
+index 000000000..236a3703b
+--- /dev/null
++++ b/drivers/net/wireless/unisoc/sipc.c
+@@ -0,0 +1,244 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Copyright (C) 2025 Otto Pflüger
++ */
++
++#include <linux/of_device.h>
++#include <linux/rpmsg.h>
++
++#include "sc23xx.h"
++#include "txrx.h"
++
++#define SC23XX_SIPC_MAX_RX_BUF_ADDRS 52
++#define SC23XX_SIPC_MAX_TX_BUF_ADDRS 48
++
++struct sc23xx_sipc {
++	struct sc23xx_dev sdev; /* must be first */
++	struct rpmsg_endpoint *cmd, *data0, *data1;
++	bool exit;
++};
++
++static int sc23xx_sipc_callback(struct rpmsg_device *rpdev, void *buf,
++				int len, void *priv, u32 addr)
++{
++	struct sc23xx_sipc *sipc_priv = dev_get_drvdata(&rpdev->dev);
++	enum sc23xx_msg_type type = (unsigned long)priv;
++	struct sk_buff *skb;
++
++	if (sipc_priv->exit)
++		return 0;
++
++	skb = alloc_skb(len, GFP_ATOMIC);
++	if (!skb)
++		return -ENOMEM;
++
++	skb_put_data(skb, buf, len);
++
++	sc23xx_rx_msg(&sipc_priv->sdev, type, skb);
++
++	return 0;
++}
++
++static int sc23xx_sipc_tx_cmd(struct sc23xx_dev *sdev, struct sk_buff *skb)
++{
++	struct sc23xx_sipc *sipc_priv = container_of(sdev, struct sc23xx_sipc, sdev);
++
++	return rpmsg_send(sipc_priv->cmd, skb->data, skb->len);
++}
++
++static const struct sc23xx_bus_ops sc23xx_sipc_ops = {
++	.tx_cmd = sc23xx_sipc_tx_cmd,
++	.tx_data = sc23xx_tx_data_dma,
++};
++
++static int sc23xx_sipc_tx_task(void *priv)
++{
++	struct sc23xx_sipc *sipc_priv = priv;
++	struct sc23xx_dev *sdev = &sipc_priv->sdev;
++	struct sc23xx_tx_addr_list *tx_list;
++	struct sc23xx_rx_addr_free_list *rx_list;
++	unsigned int len;
++	int ret;
++
++	tx_list = kzalloc(sizeof(*tx_list) + SC23XX_SIPC_MAX_TX_BUF_ADDRS *
++			  sizeof(struct sc23xx_addr), GFP_KERNEL);
++	if (!tx_list)
++		return 0;
++
++	rx_list = kzalloc(sizeof(*rx_list) + SC23XX_SIPC_MAX_RX_BUF_ADDRS *
++			  sizeof(struct sc23xx_addr), GFP_KERNEL);
++	if (!rx_list)
++		goto free_tx_list;
++
++	while (!kthread_should_stop()) {
++		if (!sc23xx_tx_fill_needed(sdev) &&
++		    !sc23xx_rx_fill_needed(sdev)) {
++			mutex_lock(&sdev->pwr_state_lock);
++			sdev->pwr_state = SC23XX_PWR_HOST_IDLE;
++			mutex_unlock(&sdev->pwr_state_lock);
++
++			wait_event_interruptible(sdev->tx_wait,
++						 sc23xx_tx_fill_needed(sdev) ||
++						 sc23xx_rx_fill_needed(sdev) ||
++						 kthread_should_stop());
++
++			mutex_lock(&sdev->pwr_state_lock);
++			if (sdev->pwr_state == SC23XX_PWR_SUSPENDED)
++				sc23xx_wakeup_fw(sdev);
++			sdev->pwr_state = SC23XX_PWR_ACTIVE;
++			mutex_unlock(&sdev->pwr_state_lock);
++		}
++
++		if (!sc23xx_rx_fill_addr_list(sdev, rx_list, &len,
++					      SC23XX_SIPC_MAX_RX_BUF_ADDRS)) {
++			ret = rpmsg_send(sipc_priv->data0, rx_list, len);
++			if (ret)
++				wiphy_err(sdev->wiphy, "rx refill failed: %d\n",
++					  ret);
++		}
++
++		if (!sc23xx_tx_fill_addr_list(sdev, tx_list, &len,
++					      SC23XX_SIPC_MAX_TX_BUF_ADDRS)) {
++			ret = rpmsg_send(sipc_priv->data0, tx_list, len);
++			if (ret)
++				wiphy_err(sdev->wiphy, "data tx failed: %d\n",
++					  ret);
++		}
++	}
++
++	kfree(rx_list);
++free_tx_list:
++	kfree(tx_list);
++	return 0;
++}
++
++static int sc23xx_sipc_probe(struct rpmsg_device *rpdev)
++{
++	struct sc23xx_sipc *sipc_priv;
++	struct rpmsg_channel_info chinfo;
++	struct rpmsg_endpoint *ept;
++	int ret;
++
++	/* rpmsg bus does not set DMA mask, so do it here */
++	rpdev->dev.dma_mask = &rpdev->dev.coherent_dma_mask;
++
++	ret = of_dma_configure(&rpdev->dev, rpdev->dev.parent->of_node, true);
++	if (ret) {
++		dev_err(&rpdev->dev, "failed to configure DMA: %d\n", ret);
++		return ret;
++	}
++
++	sipc_priv = sc23xx_alloc_device(&rpdev->dev, sizeof(*sipc_priv),
++					&sc23xx_sipc_ops);
++	if (IS_ERR(sipc_priv))
++		return PTR_ERR(sipc_priv);
++
++	dev_set_drvdata(&rpdev->dev, sipc_priv);
++
++	sipc_priv->sdev.use_dma = true;
++
++	strscpy_pad(chinfo.name, "wcn_wifi_cmd", sizeof(chinfo.name));
++	chinfo.src = rpdev->src;
++	chinfo.dst = RPMSG_ADDR_ANY;
++	ept = rpmsg_create_ept(rpdev, sc23xx_sipc_callback,
++			       (void *)SC23XX_MSG_TYPE_CMD,
++			       chinfo);
++	if (!ept) {
++		dev_err(&rpdev->dev, "failed to create cmd endpoint\n");
++		ret = -ENODEV;
++		goto err_free;
++	}
++	sipc_priv->cmd = ept;
++
++	strscpy_pad(chinfo.name, "wcn_wifi_data0", sizeof(chinfo.name));
++	chinfo.src = RPMSG_ADDR_ANY;
++	chinfo.dst = RPMSG_ADDR_ANY;
++	ept = rpmsg_create_ept(rpdev, sc23xx_sipc_callback,
++			       (void *)SC23XX_MSG_TYPE_DATA,
++			       chinfo);
++	if (!ept) {
++		dev_err(&rpdev->dev, "failed to create data0 endpoint\n");
++		ret = -ENODEV;
++		goto err_destroy_cmd;
++	}
++	sipc_priv->data0 = ept;
++
++	strscpy_pad(chinfo.name, "wcn_wifi_data1", sizeof(chinfo.name));
++	chinfo.src = RPMSG_ADDR_ANY;
++	chinfo.dst = RPMSG_ADDR_ANY;
++	ept = rpmsg_create_ept(rpdev, sc23xx_sipc_callback,
++			       (void *)SC23XX_MSG_TYPE_DATA,
++			       chinfo);
++	if (!ept) {
++		dev_err(&rpdev->dev, "failed to create data1 endpoint\n");
++		ret = -ENODEV;
++		goto err_destroy_data0;
++	}
++	sipc_priv->data1 = ept;
++
++	ret = sc23xx_load_config(&sipc_priv->sdev, "sprd/wifi_board_config.bin");
++	if (ret)
++		goto err_destroy_data1;
++
++	ret = sc23xx_register_device(&sipc_priv->sdev);
++	if (ret)
++		goto err_destroy_data1;
++
++	sipc_priv->sdev.tx_thread = kthread_run(sc23xx_sipc_tx_task, sipc_priv,
++						"%s-tx", dev_name(&rpdev->dev));
++	if (IS_ERR(sipc_priv->sdev.tx_thread)) {
++		wiphy_err(sipc_priv->sdev.wiphy, "failed to create TX thread\n");
++		goto err_unregister;
++	}
++
++	return 0;
++
++err_unregister:
++	sc23xx_unregister_device(&sipc_priv->sdev);
++err_destroy_data1:
++	rpmsg_destroy_ept(sipc_priv->data1);
++err_destroy_data0:
++	rpmsg_destroy_ept(sipc_priv->data0);
++err_destroy_cmd:
++	rpmsg_destroy_ept(sipc_priv->cmd);
++err_free:
++	sc23xx_free_device(&sipc_priv->sdev);
++	return ret;
++}
++
++static void sc23xx_sipc_remove(struct rpmsg_device *rpdev)
++{
++	struct sc23xx_sipc *sipc_priv = dev_get_drvdata(&rpdev->dev);
++
++	sipc_priv->exit = true;
++	kthread_stop(sipc_priv->sdev.tx_thread);
++
++	sc23xx_unregister_device(&sipc_priv->sdev);
++
++	rpmsg_destroy_ept(sipc_priv->data1);
++	rpmsg_destroy_ept(sipc_priv->data0);
++	rpmsg_destroy_ept(sipc_priv->cmd);
++
++	sc23xx_free_device(&sipc_priv->sdev);
++}
++
++static const struct of_device_id sc23xx_sipc_of_match[] = {
++	{ .compatible = "sprd,umw2631-wlan" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, sc23xx_sipc_of_match);
++
++static struct rpmsg_driver sc23xx_sipc_driver = {
++	.probe = sc23xx_sipc_probe,
++	.remove = sc23xx_sipc_remove,
++	.drv = {
++		.name = "sc23xx-wlan-sipc",
++		.of_match_table = sc23xx_sipc_of_match,
++	},
++};
++
++module_rpmsg_driver(sc23xx_sipc_driver);
++
++MODULE_AUTHOR("Otto Pflüger");
++MODULE_DESCRIPTION("Unisoc SC23xx integrated wireless driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/net/wireless/unisoc/txrx.c b/drivers/net/wireless/unisoc/txrx.c
+new file mode 100644
+index 000000000..0483aa27d
+--- /dev/null
++++ b/drivers/net/wireless/unisoc/txrx.c
+@@ -0,0 +1,594 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Copyright (C) 2025 Otto Pflüger
++ */
++
++#include <linux/of_reserved_mem.h>
++#include <net/ip.h>
++
++#include "cmd.h"
++#include "txrx.h"
++#include "vif.h"
++
++#define SC23XX_MAX_DATA_RXLEN	1676
++#define SC23XX_MAX_NUM_RX_BUF	500
++
++/* The module parameters may be modified at runtime, but only
++ * increasing them is guaranteed to have the desired effect.
++ */
++
++static unsigned int max_tx_buf_param = 200;
++
++module_param_named(max_tx_buf, max_tx_buf_param, uint, 0600);
++MODULE_PARM_DESC(max_tx_buf_param, "Maximum number of TX buffers");
++
++static unsigned int num_rx_buf_param = 200;
++
++module_param_named(num_rx_buf, num_rx_buf_param, uint, 0600);
++MODULE_PARM_DESC(num_rx_buf_param, "Number of RX buffers to allocate");
++
++struct sc23xx_buf {
++	struct list_head listnode;
++	struct hlist_node hashnode;
++	struct sk_buff *skb;
++	dma_addr_t dma_addr;
++	struct sc23xx_addr addr;
++};
++
++static inline void sc23xx_buf_set_addr(struct sc23xx_buf *buf,
++				       dma_addr_t dma_addr)
++{
++	buf->dma_addr = dma_addr;
++
++	put_unaligned_le32((u32)dma_addr, &buf->addr.l);
++	buf->addr.h = (u8)(dma_addr >> 32) | 0x80;
++}
++
++static inline dma_addr_t sc23xx_addr_to_dma(struct sc23xx_addr *addr)
++{
++	return (((u64)(addr->h & 0x7f) << 32) |
++	       get_unaligned_le32(&addr->l));
++}
++
++void sc23xx_rx_now(struct sc23xx_dev *sdev, struct sk_buff *skb)
++{
++	struct sc23xx_rx_data_hdr *hdr = (void *)skb->data;
++	struct sc23xx_vif *vif;
++	struct net_device *ndev;
++	int srcu_idx;
++	u16 len;
++
++	srcu_idx = srcu_read_lock(&sdev->vif_srcu);
++
++	vif = sc23xx_get_vif(sdev, hdr->common.ctx_id);
++	if (!vif)
++		goto out_unlock;
++	ndev = vif->wdev.netdev;
++	if (!ndev) {
++		dev_kfree_skb_any(skb);
++		goto out_unlock;
++	}
++
++	len = le16_to_cpu(hdr->pkt_len);
++	if (hdr->offset < sizeof(*hdr) || skb->len < (hdr->offset + len)) {
++		netdev_err(ndev, "data packet offset/length invalid\n");
++		dev_kfree_skb_any(skb);
++		goto out_unlock;
++	}
++
++	skb_pull(skb, hdr->offset);
++	skb_trim(skb, len);
++
++	skb->dev = ndev;
++	skb->protocol = eth_type_trans(skb, ndev);
++	ndev->stats.rx_packets++;
++	ndev->stats.rx_bytes += len;
++	netif_rx(skb);
++
++out_unlock:
++	srcu_read_unlock(&sdev->vif_srcu, srcu_idx);
++}
++
++static void sc23xx_rx_single_addr(struct sc23xx_dev *sdev,
++				  struct sc23xx_addr *addr)
++{
++	struct device *dev = wiphy_dev(sdev->wiphy);
++	dma_addr_t dma_addr = sc23xx_addr_to_dma(addr);
++	struct sc23xx_buf *buf;
++	struct sc23xx_rx_data_hdr *hdr;
++
++	hash_for_each_possible(sdev->rx_buf_table, buf, hashnode, dma_addr) {
++		if (buf->dma_addr != dma_addr)
++			continue;
++
++		hash_del(&buf->hashnode);
++		dma_unmap_single(dev, dma_addr, buf->skb->len,
++				 DMA_BIDIRECTIONAL);
++		atomic_dec(&sdev->rx_buf_count);
++		wake_up(&sdev->tx_wait);
++
++		if (!WARN_ON(!skb_pull(buf->skb, SC23XX_RX_DMA_HEADER_SIZE)) &&
++		    !WARN_ON(buf->skb->len < sizeof(*hdr))) {
++			hdr = (void *)buf->skb->data;
++			hdr->offset -= SC23XX_RX_DMA_HEADER_SIZE;
++			sc23xx_rx_reorder(sdev, buf->skb);
++		}
++
++		kfree(buf);
++		return;
++	}
++
++	wiphy_err(sdev->wiphy, "RX buffer %010llx not found\n", dma_addr);
++}
++
++static void sc23xx_rx_addr_list(struct sc23xx_dev *sdev, struct sk_buff *skb)
++{
++	struct sc23xx_rx_addr_hdr *hdr;
++	u8 i, j;
++
++	hdr = skb_pull_data(skb, sizeof(*hdr));
++	if (!hdr) {
++		wiphy_err(sdev->wiphy, "RX address message too short\n");
++		return;
++	}
++
++	spin_lock(&sdev->rx_buf_lock);
++	for (i = 0; i < hdr->tlv_count; i++) {
++		struct sc23xx_rx_addr_tlv *tlv;
++
++		tlv = skb_pull_data(skb, sizeof(*tlv));
++		if (!tlv || !skb_pull(skb, tlv->addr_count *
++					sizeof(struct sc23xx_addr))) {
++			wiphy_err(sdev->wiphy, "invalid RX address TLV\n");
++			break;
++		}
++
++		if (tlv->type) {
++			wiphy_warn(sdev->wiphy,
++				   "unsupported RX address TLV type %d\n",
++				   tlv->type);
++			continue;
++		}
++
++		for (j = 0; j < tlv->addr_count; j++)
++			sc23xx_rx_single_addr(sdev, &tlv->addr[j]);
++	}
++	spin_unlock(&sdev->rx_buf_lock);
++}
++
++/* Wake (or stop) the netdev TX queues of every open interface. */
++void sc23xx_netif_tx(struct sc23xx_dev *sdev, bool wake)
++{
++	struct sc23xx_vif *vif;
++	int i, idx;
++
++	idx = srcu_read_lock(&sdev->vif_srcu);
++	for (i = 0; i < SC23XX_VIF_NUM; i++) {
++		vif = srcu_dereference(sdev->vif[i], &sdev->vif_srcu);
++		if (vif && test_bit(SC23XX_FLAG_OPENED, &vif->flags)) {
++			if (wake)
++				netif_wake_queue(vif->wdev.netdev);
++			else
++				netif_stop_queue(vif->wdev.netdev);
++		}
++	}
++	srcu_read_unlock(&sdev->vif_srcu, idx);
++}
++EXPORT_SYMBOL_GPL(sc23xx_netif_tx);
++
++/* Called with tx_buf_lock held */
++static void sc23xx_allow_tx(struct sc23xx_dev *sdev, bool allow)
++{
++	sdev->tx_blocked = !allow;
++	sc23xx_netif_tx(sdev, allow);
++}
++
++/* May be called from interrupt context */
++static void sc23xx_tx_complete(struct sc23xx_dev *sdev, struct sk_buff *skb)
++{
++	struct sc23xx_tx_addr_list *list = (void *)skb->data;
++	struct device *dev = wiphy_dev(sdev->wiphy);
++	struct sc23xx_buf *buf;
++	unsigned int i, count;
++	unsigned long flags;
++	bool found;
++
++	if (skb->len < sizeof(*list)) {
++		wiphy_err(sdev->wiphy, "TX complete message too short\n");
++		return;
++	}
++
++	count = get_unaligned_le16(&list->count);
++	if (skb->len < (sizeof(*list) + count * sizeof(struct sc23xx_addr))) {
++		wiphy_err(sdev->wiphy, "TX complete message length invalid\n");
++		return;
++	}
++
++	spin_lock_irqsave(&sdev->tx_buf_lock, flags);
++	for (i = 0; i < count; i++) {
++		struct sc23xx_addr *addr = &list->addr[i];
++		dma_addr_t dma_addr = sc23xx_addr_to_dma(addr) -
++				      SC23XX_DMA_TXC_OFFSET;
++
++		found = false;
++
++		hash_for_each_possible(sdev->tx_buf_table, buf, hashnode,
++				       dma_addr) {
++			if (buf->dma_addr != dma_addr)
++				continue;
++
++			hash_del(&buf->hashnode);
++			dma_unmap_single(dev, dma_addr, buf->skb->len,
++					 DMA_TO_DEVICE);
++			dev_kfree_skb_any(buf->skb);
++
++			sdev->tx_buf_count--;
++			if (sdev->tx_blocked &&
++			    sdev->tx_buf_count < max_tx_buf_param)
++				sc23xx_allow_tx(sdev, true);
++
++			list_add_tail(&buf->listnode, &sdev->tx_buf_cache);
++
++			found = true;
++			break;
++		}
++
++		if (!found)
++			wiphy_err(sdev->wiphy,
++				  "TX complete buffer %010llx not found\n",
++				  dma_addr);
++	}
++	spin_unlock_irqrestore(&sdev->tx_buf_lock, flags);
++}
++
++/* May be called from interrupt context */
++void sc23xx_rx_msg(struct sc23xx_dev *sdev, enum sc23xx_msg_type type,
++		   struct sk_buff *skb)
++{
++	struct sc23xx_hdr *hdr;
++
++	if (skb->len < sizeof(*hdr)) {
++		wiphy_warn(sdev->wiphy, "packet too short\n");
++		dev_kfree_skb_any(skb);
++		return;
++	}
++
++	hdr = (struct sc23xx_hdr *)skb->data;
++
++	if (type == SC23XX_MSG_TYPE_CMD) {
++		if (hdr->type == SC23XX_HDR_TYPE_CMD) {
++			skb_queue_tail(&sdev->rsp_q, skb);
++			wake_up(&sdev->rsp_wait);
++		} else if (hdr->type == SC23XX_HDR_TYPE_EVENT) {
++			struct sc23xx_event *evt;
++
++			evt = kmalloc(sizeof(*evt), GFP_ATOMIC);
++			if (evt) {
++				evt->sdev = sdev;
++				evt->skb = skb;
++				INIT_WORK(&evt->work, sc23xx_handle_event);
++				queue_work(sdev->evt_wq, &evt->work);
++			} else {
++				dev_kfree_skb_any(skb);
++			}
++		} else {
++			wiphy_warn(sdev->wiphy, "ignoring command packet with type %d\n",
++				   hdr->type);
++			dev_kfree_skb_any(skb);
++		}
++	} else if (hdr->type == SC23XX_HDR_TYPE_ADDR_LIST) {
++		if (hdr->data_dir)
++			sc23xx_rx_addr_list(sdev, skb);
++		else
++			sc23xx_tx_complete(sdev, skb);
++		dev_kfree_skb_any(skb);
++	} else if (hdr->type != SC23XX_HDR_TYPE_DATA &&
++		   hdr->type != SC23XX_HDR_TYPE_SPECIAL_DATA) {
++		wiphy_warn(sdev->wiphy, "ignoring data packet with type %d\n",
++			   hdr->type);
++		dev_kfree_skb_any(skb);
++	} else {
++		/*
++		 * Special-data frames carry a TX credit grant (flow[0..3]) in
++		 * the firmware's rx descriptor rsvd5 word at offset 24. This is
++		 * NOT sizeof(sc23xx_rx_data_hdr) (22): the CP descriptor is two
++		 * bytes longer than the header mainline parses (it drops the
++		 * upper half of WORD12). This is the main credit replenishment
++		 * path once the initial grant is spent.
++		 */
++		if (hdr->type == SC23XX_HDR_TYPE_SPECIAL_DATA &&
++		    sdev->credit_capa == SC23XX_TX_WITH_CREDIT &&
++		    skb->len >= SC23XX_RX_CREDIT_OFFSET + SC23XX_TX_COLORS) {
++			const u8 *f = skb->data + SC23XX_RX_CREDIT_OFFSET;
++
++			sc23xx_tx_credit_add(sdev, f);
++			wiphy_dbg(sdev->wiphy,
++				  "specdata len=%u off16+[%*ph]\n",
++				  skb->len, 24, skb->data + 16);
++		}
++
++		sc23xx_rx_reorder(sdev, skb);
++	}
++}
++EXPORT_SYMBOL_GPL(sc23xx_rx_msg);
++
++/* Called from ndo_start_xmit (softirqs disabled). Returns 0 if the frame is
++ * ready to transmit, or a negative errno if the caller should drop it. */
++int sc23xx_tx_prepare(struct sc23xx_vif *vif, struct sk_buff *skb)
++{
++	struct ethhdr *ethhdr = (void *)skb->data;
++	struct sc23xx_tx_data_hdr *hdr;
++	unsigned long flags;
++	u16 tx_len = skb->len;
++	u8 i, tx_flags = 0;
++
++	if (skb->ip_summed == CHECKSUM_PARTIAL) {
++		u8 protocol = 0;
++
++		if (skb->protocol == ETH_P_IPV6)
++			protocol = ipv6_hdr(skb)->nexthdr;
++		else if (skb->protocol == ETH_P_IP)
++			protocol = ip_hdr(skb)->protocol;
++
++		if (protocol == IPPROTO_TCP)
++			tx_flags |= SC23XX_TX_CHECKSUM_OFFLOAD |
++				    SC23XX_TX_CHECKSUM_TCP;
++		else if (protocol == IPPROTO_UDP)
++			tx_flags |= SC23XX_TX_CHECKSUM_OFFLOAD;
++	}
++
++	hdr = skb_push(skb, sizeof(*hdr));
++	memset(hdr, 0, sizeof(*hdr));
++
++	hdr->common.type = SC23XX_HDR_TYPE_DATA;
++	hdr->common.ctx_id = vif->idx;
++	put_unaligned_le16(tx_len, &hdr->pkt_len);
++	hdr->offset = sizeof(*hdr);
++	hdr->tx_flags = tx_flags;
++	put_unaligned_le16(skb->transport_header - skb->mac_header,
++			   &hdr->tcp_udp_header_offset);
++
++	spin_lock_irqsave(&vif->sdev->sta_lock, flags);
++	for (i = SC23XX_STA_IDX_MIN; i <= SC23XX_STA_IDX_MAX; i++) {
++		struct sc23xx_sta *sta = &vif->sdev->sta[i - SC23XX_STA_IDX_MIN];
++
++		if (!sta->valid || sta->ctx_id != vif->idx)
++			continue;
++
++		/* use first entry as fallback in STA mode */
++		if (vif->mode != SC23XX_MODE_AP && !hdr->sta_lut_index)
++			hdr->sta_lut_index = i;
++
++		if (!memcmp(sta->addr, ethhdr->h_dest, ETH_ALEN)) {
++			hdr->sta_lut_index = i;
++			break;
++		}
++	}
++	spin_unlock_irqrestore(&vif->sdev->sta_lock, flags);
++
++	if (!hdr->sta_lut_index && vif->mode == SC23XX_MODE_AP)
++		hdr->sta_lut_index = SC23XX_STA_IDX_AP_MULTICAST;
++
++	/*
++	 * The firmware asserts (module_id=7 vdev op on sta_idx=0 -> reset) if we
++	 * transmit a unicast frame with an unresolved LUT index. Group/multicast
++	 * frames legitimately use the reserved indices (< SC23XX_STA_IDX_MIN), so
++	 * only drop unresolved unicast frames rather than stamping a bogus 0.
++	 */
++	if (hdr->sta_lut_index < SC23XX_STA_IDX_MIN &&
++	    !is_multicast_ether_addr(ethhdr->h_dest)) {
++		net_dbg_ratelimited("%s: no STA LUT index for %pM, dropping\n",
++				    netdev_name(vif->wdev.netdev), ethhdr->h_dest);
++		return -ENXIO;
++	}
++
++	return 0;
++}
++
++/* Called from ndo_start_xmit (softirqs disabled) */
++void sc23xx_tx_data_dma(struct sc23xx_dev *sdev, struct sk_buff *skb)
++{
++	struct device *dev = wiphy_dev(sdev->wiphy);
++	struct sc23xx_buf *buf;
++	dma_addr_t dma_addr;
++
++	if (WARN_ON(!skb_push(skb, sizeof(struct sc23xx_addr)))) {
++		dev_kfree_skb_any(skb);
++		return;
++	}
++
++	dma_addr = dma_map_single(dev, skb->data, skb->len,
++				  DMA_TO_DEVICE);
++	if (dma_mapping_error(dev, dma_addr)) {
++		wiphy_err_ratelimited(sdev->wiphy, "tx DMA mapping error\n");
++		dev_kfree_skb_any(skb);
++		return;
++	}
++
++	spin_lock_irq(&sdev->tx_buf_lock);
++
++	if (list_empty(&sdev->tx_buf_cache)) {
++		buf = kmalloc(sizeof(*buf), GFP_ATOMIC);
++		if (!buf) {
++			dma_unmap_single(dev, dma_addr, skb->len,
++					 DMA_TO_DEVICE);
++			dev_kfree_skb_any(skb);
++			spin_unlock(&sdev->tx_buf_lock);
++			return;
++		}
++		INIT_LIST_HEAD(&buf->listnode);
++		INIT_HLIST_NODE(&buf->hashnode);
++	} else {
++		buf = list_first_entry(&sdev->tx_buf_cache, struct sc23xx_buf,
++				       listnode);
++		list_del_init(&buf->listnode);
++	}
++	buf->skb = skb;
++	sc23xx_buf_set_addr(buf, dma_addr);
++
++	hash_add(sdev->tx_buf_table, &buf->hashnode, dma_addr);
++
++	sdev->tx_buf_count++;
++	if (sdev->tx_buf_count >= max_tx_buf_param)
++		sc23xx_allow_tx(sdev, false);
++
++	spin_unlock_irq(&sdev->tx_buf_lock);
++
++	memcpy(skb->data, &buf->addr, sizeof(buf->addr));
++	dma_sync_single_range_for_device(dev, dma_addr, 0, sizeof(buf->addr),
++					 DMA_TO_DEVICE);
++
++	spin_lock(&sdev->tx_queue_lock);
++	list_add_tail(&buf->listnode, &sdev->tx_queue);
++	spin_unlock(&sdev->tx_queue_lock);
++	wake_up(&sdev->tx_wait);
++}
++EXPORT_SYMBOL_GPL(sc23xx_tx_data_dma);
++
++static struct sc23xx_buf *sc23xx_alloc_rx_buf(struct sc23xx_dev *sdev)
++{
++	struct device *dev = wiphy_dev(sdev->wiphy);
++	struct sc23xx_buf *buf;
++	dma_addr_t dma_addr;
++
++	buf = kmalloc(sizeof(*buf), GFP_KERNEL);
++	if (!buf)
++		return NULL;
++
++	INIT_HLIST_NODE(&buf->hashnode);
++
++	buf->skb = dev_alloc_skb(SC23XX_MAX_DATA_RXLEN);
++	skb_put(buf->skb, SC23XX_MAX_DATA_RXLEN);
++	dma_addr = dma_map_single(dev, buf->skb->data,
++				  SC23XX_MAX_DATA_RXLEN,
++				  DMA_BIDIRECTIONAL);
++	if (dma_mapping_error(dev, dma_addr)) {
++		dev_kfree_skb(buf->skb);
++		kfree(buf);
++		return NULL;
++	}
++
++	sc23xx_buf_set_addr(buf, dma_addr);
++
++	memcpy(buf->skb->data, &buf->addr, sizeof(buf->addr));
++	dma_sync_single_range_for_device(dev, dma_addr, 0,
++					 sizeof(buf->addr),
++					 DMA_BIDIRECTIONAL);
++
++	spin_lock_irq(&sdev->rx_buf_lock);
++	hash_add(sdev->rx_buf_table, &buf->hashnode, dma_addr);
++	spin_unlock_irq(&sdev->rx_buf_lock);
++
++	return buf;
++}
++
++bool sc23xx_rx_fill_needed(struct sc23xx_dev *sdev)
++{
++	return atomic_read(&sdev->open_count) > 0 &&
++	       atomic_read(&sdev->rx_buf_count) <
++	       min(num_rx_buf_param, SC23XX_MAX_NUM_RX_BUF);
++}
++EXPORT_SYMBOL_GPL(sc23xx_rx_fill_needed);
++
++int sc23xx_rx_fill_addr_list(struct sc23xx_dev *sdev,
++			     struct sc23xx_rx_addr_free_list *list,
++			     unsigned int *len, unsigned int max_count)
++{
++	struct sc23xx_buf *buf;
++	u16 i = 0;
++
++	while (i < max_count && sc23xx_rx_fill_needed(sdev)) {
++		atomic_inc(&sdev->rx_buf_count);
++		buf = sc23xx_alloc_rx_buf(sdev);
++		if (!buf) {
++			atomic_dec(&sdev->rx_buf_count);
++			break;
++		}
++		memcpy(&list->data.addr[i++], &buf->addr, sizeof(buf->addr));
++	}
++
++	if (i == 0)
++		return -EAGAIN;
++
++	list->hdr.type = SC23XX_HDR_TYPE_ADDR_LIST;
++	list->hdr.data_dir = 1;
++	list->hdr.need_rsp = 0;
++	list->hdr.ctx_id = 0;
++	list->data.type = 0;
++	list->data.addr_count = i;
++
++	*len = sizeof(*list) + i * sizeof(struct sc23xx_addr);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(sc23xx_rx_fill_addr_list);
++
++int sc23xx_tx_fill_addr_list(struct sc23xx_dev *sdev,
++			     struct sc23xx_tx_addr_list *list,
++			     unsigned int *len, unsigned int max_count)
++{
++	struct sc23xx_buf *buf;
++	u16 i = 0;
++
++	spin_lock_bh(&sdev->tx_queue_lock);
++	while (i < max_count && sc23xx_tx_fill_needed(sdev)) {
++		buf = list_first_entry(&sdev->tx_queue, struct sc23xx_buf,
++				       listnode);
++		list_del_init(&buf->listnode);
++		memcpy(&list->addr[i++], &buf->addr, sizeof(buf->addr));
++	}
++	spin_unlock_bh(&sdev->tx_queue_lock);
++
++	if (i == 0)
++		return -EAGAIN;
++
++	list->hdr.type = SC23XX_HDR_TYPE_ADDR_LIST;
++	list->hdr.data_dir = 0;
++	list->hdr.need_rsp = 1;
++	list->hdr.ctx_id = 0;
++	list->offset = sizeof(*list);
++	list->flags = SC23XX_TX_BUF_IN_USE;
++	put_unaligned_le16(i, &list->count);
++	put_unaligned_le16(0, &list->reserved);
++
++	*len = sizeof(*list) + i * sizeof(struct sc23xx_addr);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(sc23xx_tx_fill_addr_list);
++
++void sc23xx_free_txrx_buffers(struct sc23xx_dev *sdev)
++{
++	struct device *dev = wiphy_dev(sdev->wiphy);
++	struct sc23xx_buf *buf, *tmp;
++	struct hlist_node *htmp;
++	int bkt;
++
++	spin_lock_irq(&sdev->tx_buf_lock);
++	list_for_each_entry_safe(buf, tmp, &sdev->tx_buf_cache, listnode)
++		kfree(buf);
++	INIT_LIST_HEAD(&sdev->tx_buf_cache);
++
++	hash_for_each_safe(sdev->tx_buf_table, bkt, htmp, buf, hashnode) {
++		hash_del(&buf->hashnode);
++		dma_unmap_single(dev, buf->dma_addr, buf->skb->len,
++				 DMA_TO_DEVICE);
++		dev_kfree_skb(buf->skb);
++		kfree(buf);
++	}
++	hash_init(sdev->tx_buf_table);
++	sdev->tx_buf_count = 0;
++	spin_unlock_irq(&sdev->tx_buf_lock);
++
++	spin_lock_irq(&sdev->rx_buf_lock);
++	hash_for_each_safe(sdev->rx_buf_table, bkt, htmp, buf, hashnode) {
++		hash_del(&buf->hashnode);
++		dma_unmap_single(dev, buf->dma_addr, buf->skb->len,
++				 DMA_TO_DEVICE);
++		dev_kfree_skb(buf->skb);
++		kfree(buf);
++	}
++	hash_init(sdev->rx_buf_table);
++	atomic_set(&sdev->rx_buf_count, 0);
++	spin_unlock_irq(&sdev->rx_buf_lock);
++}
+diff --git a/drivers/net/wireless/unisoc/txrx.h b/drivers/net/wireless/unisoc/txrx.h
+new file mode 100644
+index 000000000..0444eb254
+--- /dev/null
++++ b/drivers/net/wireless/unisoc/txrx.h
+@@ -0,0 +1,19 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Copyright (C) 2025 Otto Pflüger
++ */
++
++#ifndef __SC23XX_TXRX_H
++#define __SC23XX_TXRX_H
++
++#include "sc23xx.h"
++
++void sc23xx_rx_reorder(struct sc23xx_dev *sdev, struct sk_buff *skb);
++void sc23xx_rx_addba_req(struct sc23xx_dev *sdev, u8 sta_lut_idx, u8 tid,
++			 u16 win_start, u16 win_size);
++void sc23xx_rx_delba_req(struct sc23xx_dev *sdev, u8 sta_lut_idx, u8 tid);
++void sc23xx_rx_now(struct sc23xx_dev *sdev, struct sk_buff *skb);
++int sc23xx_tx_prepare(struct sc23xx_vif *vif, struct sk_buff *skb);
++void sc23xx_free_txrx_buffers(struct sc23xx_dev *sdev);
++
++#endif
+diff --git a/drivers/net/wireless/unisoc/vif.c b/drivers/net/wireless/unisoc/vif.c
+new file mode 100644
+index 000000000..fd246f3db
+--- /dev/null
++++ b/drivers/net/wireless/unisoc/vif.c
+@@ -0,0 +1,518 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Copyright (C) 2025 Otto Pflüger
++ */
++
++#include <linux/inetdevice.h>
++#include <linux/module.h>
++
++#include "cmd.h"
++#include "txrx.h"
++#include "vif.h"
++
++static int sc23xx_iftype_to_mode(enum nl80211_iftype iftype,
++				 enum sc23xx_vif_mode *mode,
++				 u8 *idx)
++{
++	switch (iftype) {
++	case NL80211_IFTYPE_STATION:
++		*mode = SC23XX_MODE_STATION;
++		*idx = SC23XX_VIF_STA;
++		break;
++	case NL80211_IFTYPE_AP:
++		*mode = SC23XX_MODE_AP;
++		*idx = SC23XX_VIF_AP;
++		break;
++	case NL80211_IFTYPE_P2P_DEVICE:
++		*mode = SC23XX_MODE_P2P_DEVICE;
++		*idx = SC23XX_VIF_P2P_DEVICE;
++		break;
++	case NL80211_IFTYPE_P2P_CLIENT:
++		*mode = SC23XX_MODE_P2P_CLIENT;
++		*idx = SC23XX_VIF_AP;
++		break;
++	case NL80211_IFTYPE_P2P_GO:
++		*mode = SC23XX_MODE_P2P_GO;
++		*idx = SC23XX_VIF_AP;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++static const char *sc23xx_vif_idx_to_string(u8 idx)
++{
++	switch (idx) {
++	case SC23XX_VIF_STA:
++		return "STA";
++	case SC23XX_VIF_AP:
++		return "AP, P2P or 2nd STA";
++	case SC23XX_VIF_P2P_DEVICE:
++		return "P2P device";
++	default:
++		break;
++	}
++
++	return "unknown type";
++}
++
++/*
++ * Tell the firmware about the addresses the interface already has.
++ *
++ * The inetaddr notifier below only fires when an address is added or removed,
++ * and IPv4 addresses survive ndo_stop/ndo_open - so after "ip link set wlan0
++ * down; ip link set wlan0 up", or when an address was configured before the
++ * link came up, no event ever arrives and the firmware is never told. It then
++ * goes back to delivering no broadcast to the host, which is the failure this
++ * whole patch exists to fix. ndo_open runs under RTNL.
++ */
++static void sc23xx_notify_configured_ips(struct sc23xx_vif *vif,
++					 struct net_device *ndev)
++{
++	const struct in_ifaddr *ifa;
++	struct in_device *in_dev;
++	int ret;
++
++	if (vif->wdev.iftype != NL80211_IFTYPE_STATION &&
++	    vif->wdev.iftype != NL80211_IFTYPE_P2P_CLIENT)
++		return;
++
++	in_dev = __in_dev_get_rtnl(ndev);
++	if (!in_dev)
++		return;
++
++	in_dev_for_each_ifa_rtnl(ifa, in_dev) {
++		ret = sc23xx_cmd_notify_ip(vif, (const u8 *)&ifa->ifa_address,
++					   sizeof(ifa->ifa_address));
++		if (ret)
++			netdev_warn(ndev,
++				    "failed to notify firmware of %pI4: %d\n",
++				    &ifa->ifa_address, ret);
++	}
++}
++
++/* The first open after sc23xx_close() powered the chip off. */
++static int sc23xx_power_on(struct sc23xx_dev *sdev)
++{
++	int i, ret;
++
++	if (!sdev->powered_off)
++		return 0;
++
++	ret = sdev->bus_ops->power_on(sdev);
++	if (ret) {
++		wiphy_err(sdev->wiphy, "failed to power the chip on: %d\n", ret);
++		return ret;
++	}
++
++	/* A fresh firmware: no credit granted yet, sequence from zero. */
++	atomic_set(&sdev->tx_seq, 0);
++	for (i = 0; i < SC23XX_TX_COLORS; i++)
++		atomic_set(&sdev->tx_credit[i], 0);
++	sdev->powered_off = false;
++
++	return 0;
++}
++
++static int sc23xx_open(struct net_device *ndev)
++{
++	struct sc23xx_vif *vif = netdev_priv(ndev);
++	int ret;
++
++	ret = sc23xx_power_on(vif->sdev);
++	if (ret)
++		return ret;
++
++	ret = sc23xx_cmd_open(vif, ndev->dev_addr);
++	if (ret)
++		return ret;
++
++	spin_lock_irq(&vif->sdev->tx_buf_lock);
++	if (vif->sdev->tx_blocked)
++		netif_stop_queue(ndev);
++	else
++		netif_start_queue(ndev);
++	set_bit(SC23XX_FLAG_OPENED, &vif->flags);
++	spin_unlock_irq(&vif->sdev->tx_buf_lock);
++
++	atomic_inc(&vif->sdev->open_count);
++	wake_up(&vif->sdev->tx_wait);
++
++	ret = sc23xx_cmd_set_regdom(vif->sdev);
++	if (ret) {
++		wiphy_err(vif->sdev->wiphy,
++			  "failed to send initial regdomain to firmware\n");
++		return ret;
++	}
++
++	sc23xx_notify_configured_ips(vif, ndev);
++
++	return 0;
++}
++
++static int sc23xx_close(struct net_device *ndev)
++{
++	struct sc23xx_vif *vif = netdev_priv(ndev);
++	int ret;
++
++	/*
++	 * Retire any outstanding scan before cfg80211 gets NETDEV_DOWN and
++	 * finds rdev->scan_req un-notified (WARN in core.c), and before the
++	 * firmware's scan-done event can hand the stale request back.
++	 */
++	sc23xx_notify_scan_done(vif, true);
++	flush_workqueue(vif->sdev->evt_wq);
++
++	ret = sc23xx_cmd_close(vif);
++	if (ret)
++		return ret;
++
++	clear_bit(SC23XX_FLAG_OPENED, &vif->flags);
++	if (atomic_dec_return(&vif->sdev->open_count) == 0) {
++		sc23xx_free_txrx_buffers(vif->sdev);
++		if (vif->sdev->bus_ops->power_off) {
++			vif->sdev->bus_ops->power_off(vif->sdev);
++			vif->sdev->powered_off = true;
++		}
++	}
++
++	return 0;
++}
++
++/*
++ * After some failed connects the firmware keeps rejecting every new one
++ * (status 16, auth timeout) until the interface is closed and opened again,
++ * e.g. when it missed a close. Do what "ip link set wlan0 down; up" does, so
++ * the supplicant's next attempt starts from a clean firmware state.
++ * trylock: del_virtual_intf cancels this work with RTNL held.
++ */
++static void sc23xx_reset_work(struct work_struct *work)
++{
++	struct sc23xx_vif *vif = container_of(to_delayed_work(work),
++					      struct sc23xx_vif, reset_work);
++	struct net_device *ndev = vif->wdev.netdev;
++
++	if (!rtnl_trylock()) {
++		schedule_delayed_work(&vif->reset_work, msecs_to_jiffies(10));
++		return;
++	}
++
++	if (netif_running(ndev)) {
++		netdev_info(ndev, "connect rejected by firmware, reopening\n");
++		dev_close(ndev);
++		dev_open(ndev, NULL);
++	}
++
++	rtnl_unlock();
++}
++
++static void sc23xx_multicast_work(struct work_struct *work)
++{
++	struct sc23xx_vif *vif = container_of(work, struct sc23xx_vif, mc_work);
++	struct net_device *ndev = vif->wdev.netdev;
++	int ret;
++
++	if (!vif->sdev->max_mc_mac_addrs ||
++	    !test_bit(SC23XX_FLAG_OPENED, &vif->flags))
++		return;
++
++	if (ndev->mc.count > vif->sdev->max_mc_mac_addrs) {
++		netdev_err(ndev, "too many multicast addresses set\n");
++		return;
++	}
++
++	ret = sc23xx_cmd_set_multicast(vif);
++	if (ret)
++		netdev_err(ndev, "failed to set multicast list\n");
++}
++
++static void sc23xx_set_multicast(struct net_device *ndev)
++{
++	struct sc23xx_vif *vif = netdev_priv(ndev);
++
++	schedule_work(&vif->mc_work);
++}
++
++static int sc23xx_set_mac_addr(struct net_device *ndev, void *addr)
++{
++	struct sc23xx_vif *vif = netdev_priv(ndev);
++	struct sockaddr *sa = addr;
++	int ret;
++
++	if (test_bit(SC23XX_FLAG_OPENED, &vif->flags)) {
++		ret = sc23xx_cmd_set_mac_addr(vif, sa->sa_data);
++		if (ret)
++			return ret;
++	}
++
++	eth_commit_mac_addr_change(ndev, addr);
++
++	return 0;
++}
++
++static netdev_tx_t sc23xx_start_xmit(struct sk_buff *skb, struct net_device *ndev)
++{
++	struct sc23xx_vif *vif = netdev_priv(ndev);
++
++	if (vif->state != SC23XX_STATE_CONNECTED) {
++		dev_kfree_skb(skb);
++		return NETDEV_TX_OK;
++	}
++
++	ndev->stats.tx_packets++;
++	ndev->stats.tx_bytes += skb->len;
++
++	/* 802.1X (EAPOL) frames must go through the command channel: the
++	 * firmware will not transmit a handshake frame as a plain data MSDU
++	 * before the pairwise key is installed, which stalls the 4-way
++	 * handshake. */
++	if (skb->protocol == htons(ETH_P_PAE)) {
++		sc23xx_tx_data2cmd(vif, skb);
++		return NETDEV_TX_OK;
++	}
++
++	if (sc23xx_tx_prepare(vif, skb)) {
++		dev_kfree_skb(skb);
++		return NETDEV_TX_OK;
++	}
++	sc23xx_tx_data(vif->sdev, skb);
++
++	return NETDEV_TX_OK;
++}
++
++static const struct net_device_ops sc23xx_netdev_ops = {
++	.ndo_open = sc23xx_open,
++	.ndo_stop = sc23xx_close,
++	.ndo_start_xmit = sc23xx_start_xmit,
++	.ndo_set_mac_address = sc23xx_set_mac_addr,
++	.ndo_set_rx_mode = sc23xx_set_multicast,
++};
++
++struct sc23xx_vif *sc23xx_vif_new(struct sc23xx_dev *sdev, const char *name,
++				  enum nl80211_iftype iftype)
++{
++	struct wireless_dev *wdev;
++	struct net_device *ndev;
++	struct sc23xx_vif *vif;
++	u8 mac_addr[ETH_ALEN];
++	int i, ret;
++
++	ndev = alloc_netdev(sizeof(*vif), name, NET_NAME_UNKNOWN, ether_setup);
++	if (!ndev)
++		return ERR_PTR(-ENOMEM);
++
++	vif = netdev_priv(ndev);
++	mutex_init(&vif->scan_lock);
++	vif->sdev = sdev;
++
++	INIT_WORK(&vif->mc_work, sc23xx_multicast_work);
++	INIT_DELAYED_WORK(&vif->reset_work, sc23xx_reset_work);
++
++	ret = sc23xx_iftype_to_mode(iftype, &vif->mode, &vif->idx);
++	if (ret)
++		goto err_free_netdev;
++
++	mutex_lock(&sdev->vif_lock);
++	for (i = 0; i < SC23XX_VIF_NUM; i++) {
++		struct sc23xx_vif *other_vif;
++		
++		other_vif = srcu_dereference_check(sdev->vif[i],
++					&sdev->vif_srcu,
++					lockdep_is_held(&sdev->vif_lock));
++		if (other_vif && !test_bit(SC23XX_FLAG_USE_ALT_MAC,
++					   &other_vif->flags))
++			set_bit(SC23XX_FLAG_USE_ALT_MAC, &vif->flags);
++	}
++	/* AP interface may also act as second STA interface */
++	if (rcu_access_pointer(sdev->vif[vif->idx]) &&
++	    vif->idx == SC23XX_VIF_STA) {
++		vif->idx = SC23XX_VIF_AP;
++		vif->mode = SC23XX_MODE_STATION_SECOND;
++	}
++	if (rcu_access_pointer(sdev->vif[vif->idx])) {
++		wiphy_err(sdev->wiphy, "%s interface already exists\n",
++			  sc23xx_vif_idx_to_string(vif->idx));
++		mutex_unlock(&sdev->vif_lock);
++		ret = -EINVAL;
++		goto err_free_netdev;
++	}
++	rcu_assign_pointer(sdev->vif[vif->idx], vif);
++	mutex_unlock(&sdev->vif_lock);
++
++	wdev = &vif->wdev;
++	wdev->wiphy = sdev->wiphy;
++	wdev->netdev = ndev;
++	wdev->iftype = iftype;
++
++	SET_NETDEV_DEV(ndev, wiphy_dev(sdev->wiphy));
++	ndev->needs_free_netdev = true;
++	ndev->ieee80211_ptr = wdev;
++	ndev->netdev_ops = &sc23xx_netdev_ops;
++	ndev->needed_headroom = sizeof(struct sc23xx_tx_data_hdr) + ETH_HLEN;
++	if (sdev->use_dma)
++		ndev->needed_headroom += sizeof(struct sc23xx_addr);
++
++	memcpy(mac_addr, sdev->mac_addr, ETH_ALEN);
++	if (test_bit(SC23XX_FLAG_USE_ALT_MAC, &vif->flags))
++		mac_addr[5] ^= 0x70;
++	eth_hw_addr_set(ndev, mac_addr);
++	/*
++	 * A made-up address has to be reported as such, or userspace takes it
++	 * for a burned-in one and leaves it alone. With NET_ADDR_RANDOM set,
++	 * systemd's default MACAddressPolicy=persistent replaces it before the
++	 * interface comes up with one derived from the machine-id, so the
++	 * address - and with it the DHCP lease and every peer's ARP entry -
++	 * stops changing on each boot.
++	 */
++	if (sdev->mac_addr_random)
++		ndev->addr_assign_type = NET_ADDR_RANDOM;
++
++	ret = cfg80211_register_netdevice(ndev);
++	if (ret)
++		goto err_remove_vif;
++
++	return vif;
++
++err_remove_vif:
++	mutex_lock(&sdev->vif_lock);
++	sdev->vif[vif->idx] = NULL;
++	mutex_unlock(&sdev->vif_lock);
++err_free_netdev:
++	free_netdev(ndev);
++	return ERR_PTR(ret);
++}
++
++int sc23xx_vif_reopen(struct sc23xx_vif *vif, enum nl80211_iftype iftype)
++{
++	enum sc23xx_vif_mode mode;
++	struct sc23xx_vif *other;
++	int ret;
++	u8 idx;
++
++	ret = sc23xx_iftype_to_mode(iftype, &mode, &idx);
++	if (ret)
++		return ret;
++
++	mutex_lock(&vif->sdev->vif_lock);
++	/* AP interface may also act as second STA interface. Only fall back to
++	 * the second-STA context when a *different* vif holds the STA slot: on
++	 * a reopen this vif is already installed there itself, and demoting it
++	 * to STATION_SECOND lands it in a context the firmware cannot
++	 * authenticate in (connect times out with status 16). */
++	other = rcu_access_pointer(vif->sdev->vif[idx]);
++	if (other && other != vif && idx == SC23XX_VIF_STA) {
++		idx = SC23XX_VIF_AP;
++		mode = SC23XX_MODE_STATION_SECOND;
++	}
++	other = rcu_access_pointer(vif->sdev->vif[idx]);
++	if (other && other != vif) {
++		wiphy_err(vif->sdev->wiphy, "%s interface already exists\n",
++			  sc23xx_vif_idx_to_string(idx));
++		mutex_unlock(&vif->sdev->vif_lock);
++		return -EINVAL;
++	}
++
++	/* Not when the chip is off: that firmware has no interface to close. */
++	if (!test_bit(SC23XX_FLAG_OPENED, &vif->flags) &&
++	    !vif->sdev->powered_off) {
++		ret = sc23xx_cmd_close(vif);
++		if (ret) {
++			mutex_unlock(&vif->sdev->vif_lock);
++			return ret;
++		}
++	}
++
++	rcu_assign_pointer(vif->sdev->vif[vif->idx], NULL);
++	rcu_assign_pointer(vif->sdev->vif[idx], vif);
++	vif->idx = idx;
++	mutex_unlock(&vif->sdev->vif_lock);
++
++	vif->wdev.iftype = iftype;
++	vif->mode = mode;
++
++	if (test_bit(SC23XX_FLAG_OPENED, &vif->flags)) {
++		ret = sc23xx_cmd_open(vif, vif->wdev.netdev->dev_addr);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
++void sc23xx_notify_scan_done(struct sc23xx_vif *vif, bool aborted)
++{
++	struct cfg80211_scan_info scan_info = { .aborted = aborted };
++
++	mutex_lock(&vif->scan_lock);
++	if (vif->scan_req) {
++		cfg80211_scan_done(vif->scan_req, &scan_info);
++		vif->scan_req = NULL;
++	}
++	mutex_unlock(&vif->scan_lock);
++}
++
++struct sc23xx_vif *sc23xx_get_vif(struct sc23xx_dev *sdev, int idx)
++{
++	struct sc23xx_vif *vif = NULL;
++
++	if (idx < SC23XX_VIF_NUM)
++		vif = srcu_dereference(sdev->vif[idx], &sdev->vif_srcu);
++
++	if (!vif)
++		wiphy_warn(sdev->wiphy, "invalid interface index %d\n", idx);
++
++	return vif;
++}
++
++/*
++ * Hand the station's IPv4 address to the firmware once the stack configures
++ * it (CMD_NOTIFY_IP_ACQUIRED). The vendor driver does this from the same
++ * notifier; without it the firmware never learns the host's address.
++ */
++static int sc23xx_inetaddr_event(struct notifier_block *nb,
++				 unsigned long event, void *ptr)
++{
++	struct in_ifaddr *ifa = ptr;
++	struct net_device *ndev = ifa->ifa_dev->dev;
++	struct sc23xx_vif *vif;
++	int ret;
++
++	if (ndev->netdev_ops != &sc23xx_netdev_ops || event != NETDEV_UP)
++		return NOTIFY_DONE;
++
++	vif = netdev_priv(ndev);
++	if (vif->wdev.iftype != NL80211_IFTYPE_STATION &&
++	    vif->wdev.iftype != NL80211_IFTYPE_P2P_CLIENT)
++		return NOTIFY_DONE;
++	if (!test_bit(SC23XX_FLAG_OPENED, &vif->flags))
++		return NOTIFY_DONE;
++
++	ret = sc23xx_cmd_notify_ip(vif, (const u8 *)&ifa->ifa_address,
++				   sizeof(ifa->ifa_address));
++	if (ret)
++		netdev_warn(ndev, "failed to notify firmware of %pI4: %d\n",
++			    &ifa->ifa_address, ret);
++	else
++		netdev_dbg(ndev, "notified firmware of %pI4\n",
++			   &ifa->ifa_address);
++
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block sc23xx_inetaddr_nb = {
++	.notifier_call = sc23xx_inetaddr_event,
++};
++
++static int __init sc23xx_vif_init(void)
++{
++	return register_inetaddr_notifier(&sc23xx_inetaddr_nb);
++}
++module_init(sc23xx_vif_init);
++
++static void __exit sc23xx_vif_exit(void)
++{
++	unregister_inetaddr_notifier(&sc23xx_inetaddr_nb);
++}
++module_exit(sc23xx_vif_exit);
+diff --git a/drivers/net/wireless/unisoc/vif.h b/drivers/net/wireless/unisoc/vif.h
+new file mode 100644
+index 000000000..ecb6af6a8
+--- /dev/null
++++ b/drivers/net/wireless/unisoc/vif.h
+@@ -0,0 +1,61 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Copyright (C) 2025 Otto Pflüger
++ */
++
++#ifndef __SC23XX_VIF_H
++#define __SC23XX_VIF_H
++
++#include "sc23xx.h"
++
++enum sc23xx_vif_mode {
++	SC23XX_MODE_NONE = 0,
++	SC23XX_MODE_STATION = 1,
++	SC23XX_MODE_AP = 2,
++	SC23XX_MODE_NPI = 3,
++	SC23XX_MODE_P2P_DEVICE = 4,
++	SC23XX_MODE_P2P_CLIENT = 5,
++	SC23XX_MODE_P2P_GO = 6,
++	SC23XX_MODE_IBSS = 7,
++	SC23XX_MODE_NAN = 8,
++	SC23XX_MODE_AP_SECOND = 9,
++	SC23XX_MODE_STATION_SECOND = 10,
++};
++
++enum sc23xx_vif_flags {
++	SC23XX_FLAG_OPENED = 0,
++	SC23XX_FLAG_USE_ALT_MAC = 1,
++	SC23XX_FLAG_SCHED_SCAN = 2,
++};
++
++enum sc23xx_connect_state {
++	SC23XX_STATE_DISCONNECTED,
++	SC23XX_STATE_CONNECTING,
++	SC23XX_STATE_CONNECTED,
++};
++
++struct sc23xx_vif {
++	struct wireless_dev wdev;
++	struct sc23xx_dev *sdev;
++
++	enum sc23xx_vif_mode mode;
++	unsigned long flags;
++	u8 idx;
++
++	struct cfg80211_scan_request *scan_req;
++	struct mutex scan_lock;
++
++	struct work_struct mc_work;
++	struct delayed_work reset_work;
++
++	enum sc23xx_connect_state state;
++	u8 bssid[ETH_ALEN];
++};
++
++struct sc23xx_vif *sc23xx_vif_new(struct sc23xx_dev *sdev, const char *name,
++				  enum nl80211_iftype iftype);
++int sc23xx_vif_reopen(struct sc23xx_vif *vif, enum nl80211_iftype iftype);
++void sc23xx_notify_scan_done(struct sc23xx_vif *vif, bool aborted);
++struct sc23xx_vif *sc23xx_get_vif(struct sc23xx_dev *sdev, int idx);
++
++#endif
