@@ -1,0 +1,611 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 22:03:53 +0100
+Subject: [PATCH 17/81] mailbox: add Unisoc r2 mailbox (UMS9620)
+
+The UMS9620 (T820) has the r2 mailbox: inbox/outbox/common windows, one
+outbox per core 0x1000 apart and a two-cell client specifier (core id,
+out-of-band flag). Mainline sprd-mailbox only knows the older r1 block of
+SC9860/UMS512. Ported from the Unisoc 5.4 BSP
+(drivers/unisoc_platform/mailbox, GPL-2.0), matching the vendor compatible
+unisoc,mailbox so the stock RG556 DTB binds unchanged.
+
+Compiled only, not run on hardware.
+
+Origin: ported (weikaizhi4/android_kernel_ums9620 @ dfab7ff34 (Unisoc 5.4 BSP r2 mailbox))
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+
+diff --git a/drivers/mailbox/Kconfig b/drivers/mailbox/Kconfig
+index 29f16f220..9575fd0af 100644
+--- a/drivers/mailbox/Kconfig
++++ b/drivers/mailbox/Kconfig
+@@ -323,6 +323,16 @@ config SUN6I_MSGBOX
+ 	  various Allwinner SoCs. This mailbox is used for communication
+ 	  between the application CPUs and the power management coprocessor.
+ 
++config UNISOC_MBOX_R2
++	tristate "Unisoc r2 mailbox (UMS9620)"
++	depends on ARCH_SPRD || COMPILE_TEST
++	depends on OF
++	select MFD_SYSCON
++	help
++	  Mailbox controller of the Unisoc UMS9620 (T820/T760): the newer
++	  "r2" register layout with one outbox per core. It carries the IPC
++	  to the audio DSP. The older layout (SC9860, UMS512) is SPRD_MBOX.
++
+ config SPRD_MBOX
+ 	tristate "Spreadtrum Mailbox"
+ 	depends on ARCH_SPRD || COMPILE_TEST
+diff --git a/drivers/mailbox/Makefile b/drivers/mailbox/Makefile
+index 81820a4f5..a7f1bb722 100644
+--- a/drivers/mailbox/Makefile
++++ b/drivers/mailbox/Makefile
+@@ -69,6 +69,8 @@ obj-$(CONFIG_ZYNQMP_IPI_MBOX)	+= zynqmp-ipi-mailbox.o
+ 
+ obj-$(CONFIG_SUN6I_MSGBOX)	+= sun6i-msgbox.o
+ 
++obj-$(CONFIG_UNISOC_MBOX_R2)	+= unisoc-mailbox-r2.o
++
+ obj-$(CONFIG_SPRD_MBOX)		+= sprd-mailbox.o
+ 
+ obj-$(CONFIG_QCOM_CPUCP_MBOX)	+= qcom-cpucp-mbox.o
+diff --git a/drivers/mailbox/unisoc-mailbox-r2.c b/drivers/mailbox/unisoc-mailbox-r2.c
+new file mode 100644
+index 000000000..f0eacca0e
+--- /dev/null
++++ b/drivers/mailbox/unisoc-mailbox-r2.c
+@@ -0,0 +1,554 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Unisoc mailbox, register layout "r2" (UMS9620 / qogirn6pro).
++ *
++ * Ported to mainline from the Unisoc 5.4 BSP
++ * (drivers/unisoc_platform/mailbox/unisoc-mailbox-hal.c and
++ * unisoc-mailbox-phy-r2.c, Copyright (c) 2020 Spreadtrum Communications Inc.,
++ * author Magnum Shan, GPL-2.0).
++ *
++ * The UMS512 (T618) has the older r1 block, which mainline sprd-mailbox.c
++ * drives. r2 differs: three register windows (inbox, outbox, common), one
++ * outbox per core spaced 0x1000 apart, a version register, and a second
++ * cell in the client specifier that marks an out-of-band ("no wakeup")
++ * outbox. Matches the vendor compatible so the stock RG556 DTB binds as is.
++ *
++ * Message flow is unchanged from the vendor driver: clients call
++ * mbox_send_message() and then mbox_chan_txdone() themselves (that is what
++ * the Unisoc audio IPC does), so .send_data never blocks; if the target
++ * core's inbox FIFO is blocked the message goes into a small software FIFO
++ * and is pushed from a worker once the inbox reports delivery.
++ */
++
++#include <linux/bits.h>
++#include <linux/debugfs.h>
++#include <linux/delay.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/jiffies.h>
++#include <linux/mailbox_controller.h>
++#include <linux/mfd/syscon.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++#include <linux/seq_file.h>
++#include <linux/spinlock.h>
++#include <linux/workqueue.h>
++
++#define MBOX_ID			0x00
++#define MBOX_MSG_LOW		0x04
++#define MBOX_MSG_HIGH		0x08
++#define MBOX_TRIGGER		0x0c
++#define MBOX_FIFO_RST		0x10
++#define MBOX_FIFO_STS1		0x14
++#define MBOX_IRQ_STS		0x18
++#define MBOX_IRQ_MSK		0x1c
++#define INBOX_FIFO_STS2		0x24
++#define OUTBOX_FIFO_DEPTH	0x24
++#define OUTBOX_FIFO_STS2	0x28
++#define COMMON_VERSION		0x08
++
++#define INBOX_OVERFLOW_DELIVER_RST	GENMASK(31, 0)
++#define INBOX_RECV_SHIFT		16
++#define INBOX_DELIVER_MASK		GENMASK(15, 0)
++#define INBOX_BLOCK_MASK		GENMASK(15, 0)
++#define INBOX_SCR_FIFO_IRQ		BIT(0)
++#define INBOX_BLOCK_IRQ			BIT(0)
++#define INBOX_OVERFLOW_IRQ		BIT(1)
++#define INBOX_DELIVER_IRQ		BIT(2)
++#define INBOX_IRQ_MASK			GENMASK(2, 0)
++
++#define OUTBOX_FIFO_FULL		BIT(2)
++#define OUTBOX_WR_SHIFT			16
++#define OUTBOX_RD_SHIFT			24
++#define OUTBOX_POS_MASK			GENMASK(7, 0)
++#define OUTBOX_SCR_FIFO_WR_IRQ		GENMASK(16, 0)
++#define OUTBOX_NOT_EMPTY_IRQ		BIT(0)
++#define OUTBOX_IRQ_MASK			GENMASK(4, 0)
++
++#define MBOX_SPAN		0x1000
++#define MBOX_CHANS		16
++#define MBOX_RECV_TIMEOUT	1000
++#define MBOX_TX_FIFO_LEN	64
++#define MBOX_RX_FIFO_LEN	64
++
++struct unisoc_mbox_txq {
++	u64 msg[MBOX_TX_FIFO_LEN];
++	u32 wr;
++	u32 rd;
++};
++
++struct unisoc_mbox_rx_pending {
++	u32 id;
++	u64 msg;
++};
++
++struct unisoc_mbox {
++	struct mbox_controller mbox;
++	struct mbox_chan chans[MBOX_CHANS];
++	struct device *dev;
++	void __iomem *inbox;
++	void __iomem *outbox;
++	void __iomem *common;
++	void __iomem *oob_outbox;
++	unsigned long oob_id;
++	int inbox_irq, outbox_irq, oob_irq;
++	u32 outbox_depth;
++	u32 version;
++	unsigned int started;
++	bool oob_started;
++
++	spinlock_t lock;		/* tx queues */
++	spinlock_t rx_lock;		/* outbox + early rx buffer */
++	struct unisoc_mbox_txq txq[MBOX_CHANS];
++	unsigned long tx_pending;	/* bit per channel */
++	struct work_struct tx_work;
++
++	struct unisoc_mbox_rx_pending rxq[MBOX_RX_FIFO_LEN];
++	unsigned int rxq_cnt;
++
++	struct regmap *en_map;
++	u32 en_reg, en_mask;
++	struct dentry *dbg;
++};
++
++static inline struct unisoc_mbox *to_umbox(struct mbox_controller *m)
++{
++	return container_of(m, struct unisoc_mbox, mbox);
++}
++
++static inline unsigned long chan_id(struct mbox_chan *chan)
++{
++	return (unsigned long)chan->con_priv;
++}
++
++static u32 outbox_fifo_len(struct unisoc_mbox *mb, u32 sts)
++{
++	u32 wr = (sts >> OUTBOX_WR_SHIFT) & OUTBOX_POS_MASK;
++	u32 rd = (sts >> OUTBOX_RD_SHIFT) & OUTBOX_POS_MASK;
++
++	if (wr == rd)
++		return (sts & OUTBOX_FIFO_FULL) ? mb->outbox_depth : 0;
++	if (wr > rd)
++		return wr - rd;
++	return mb->outbox_depth - rd + wr;
++}
++
++static irqreturn_t unisoc_mbox_outbox_isr(int irq, void *data)
++{
++	struct unisoc_mbox *mb = data;
++	void __iomem *base = irq == mb->oob_irq ? mb->oob_outbox : mb->outbox;
++	u32 sts, irq_sts, len, msg[2], id, i;
++
++	if (!base)
++		return IRQ_NONE;
++
++	spin_lock(&mb->rx_lock);
++	sts = readl(base + MBOX_FIFO_STS1);
++	len = outbox_fifo_len(mb, sts);
++	if (!len)
++		dev_warn_ratelimited(mb->dev, "spurious outbox interrupt\n");
++
++	irq_sts = readl(base + MBOX_IRQ_STS) & OUTBOX_SCR_FIFO_WR_IRQ;
++
++	for (i = 0; i < len; i++) {
++		msg[0] = readl(base + MBOX_MSG_LOW);
++		msg[1] = readl(base + MBOX_MSG_HIGH);
++		id = irq == mb->oob_irq ? mb->oob_id : readl(base + MBOX_ID);
++
++		if (id < MBOX_CHANS && mb->chans[id].cl) {
++			mbox_chan_received_data(&mb->chans[id], msg);
++		} else if (id < MBOX_CHANS && mb->rxq_cnt < MBOX_RX_FIFO_LEN) {
++			/* client not bound yet: keep it for startup() */
++			mb->rxq[mb->rxq_cnt].id = id;
++			memcpy(&mb->rxq[mb->rxq_cnt].msg, msg, sizeof(u64));
++			mb->rxq_cnt++;
++		} else {
++			dev_err_ratelimited(mb->dev, "dropped msg from core %u\n", id);
++		}
++		/* advance the outbox read pointer */
++		writel(1, base + MBOX_TRIGGER);
++	}
++
++	writel(irq_sts, base + MBOX_IRQ_STS);
++	spin_unlock(&mb->rx_lock);
++
++	return IRQ_HANDLED;
++}
++
++static int unisoc_mbox_chan_ready(struct unisoc_mbox *mb, unsigned long id)
++{
++	u32 sts1, sts2, cnt = 0;
++
++	sts2 = readl(mb->inbox + INBOX_FIFO_STS2);
++	if (sts2 & BIT(id) & INBOX_BLOCK_MASK)
++		return -ENOBUFS;
++
++	sts1 = readl(mb->inbox + MBOX_FIFO_STS1);
++	while (sts1 & BIT(id + INBOX_RECV_SHIFT)) {
++		sts1 = readl(mb->inbox + MBOX_FIFO_STS1);
++		sts2 = readl(mb->inbox + INBOX_FIFO_STS2);
++		if (sts2 & BIT(id) & INBOX_BLOCK_MASK)
++			return -ENOBUFS;
++		if (++cnt >= MBOX_RECV_TIMEOUT)
++			return -ETIMEDOUT;
++	}
++
++	return 0;
++}
++
++/* called with mb->lock held */
++static int unisoc_mbox_hw_send(struct unisoc_mbox *mb, unsigned long id,
++			       const u32 *data)
++{
++	int ret = unisoc_mbox_chan_ready(mb, id);
++
++	if (ret)
++		return ret;
++
++	writel(data[0], mb->inbox + MBOX_MSG_LOW);
++	writel(data[1], mb->inbox + MBOX_MSG_HIGH);
++	writel(id, mb->inbox + MBOX_ID);
++	writel(1, mb->inbox + MBOX_TRIGGER);
++
++	return 0;
++}
++
++static void unisoc_mbox_queue(struct unisoc_mbox *mb, unsigned long id,
++			      const void *msg)
++{
++	struct unisoc_mbox_txq *q = &mb->txq[id];
++
++	if (q->wr - q->rd >= MBOX_TX_FIFO_LEN) {
++		dev_err_ratelimited(mb->dev, "tx queue full, core %lu\n", id);
++		return;
++	}
++	memcpy(&q->msg[q->wr % MBOX_TX_FIFO_LEN], msg, sizeof(u64));
++	q->wr++;
++}
++
++static void unisoc_mbox_tx_work(struct work_struct *work)
++{
++	struct unisoc_mbox *mb = container_of(work, struct unisoc_mbox, tx_work);
++	unsigned long flags, id;
++
++	spin_lock_irqsave(&mb->lock, flags);
++	for_each_set_bit(id, &mb->tx_pending, MBOX_CHANS) {
++		struct unisoc_mbox_txq *q = &mb->txq[id];
++
++		while (q->rd != q->wr) {
++			if (unisoc_mbox_hw_send(mb, id,
++				(u32 *)&q->msg[q->rd % MBOX_TX_FIFO_LEN]))
++				break;
++			q->rd++;
++		}
++		if (q->rd == q->wr)
++			clear_bit(id, &mb->tx_pending);
++	}
++	spin_unlock_irqrestore(&mb->lock, flags);
++}
++
++static irqreturn_t unisoc_mbox_inbox_isr(int irq, void *data)
++{
++	struct unisoc_mbox *mb = data;
++	u32 sts1, sts2, deliver, block, msk;
++
++	sts1 = readl(mb->inbox + MBOX_FIFO_STS1);
++	sts2 = readl(mb->inbox + INBOX_FIFO_STS2);
++	writel(INBOX_OVERFLOW_DELIVER_RST, mb->inbox + MBOX_FIFO_RST);
++
++	deliver = sts1 & INBOX_DELIVER_MASK;
++	block = sts2 & INBOX_BLOCK_MASK;
++
++	if (READ_ONCE(mb->tx_pending) & deliver & ~block)
++		schedule_work(&mb->tx_work);
++
++	/* blocked: wait for "delivered"; else watch block and overflow */
++	if (block)
++		msk = ~(u32)INBOX_DELIVER_IRQ;
++	else
++		msk = ~(u32)(INBOX_BLOCK_IRQ | INBOX_OVERFLOW_IRQ);
++	writel(msk & INBOX_IRQ_MASK, mb->inbox + MBOX_IRQ_MSK);
++	writel(INBOX_SCR_FIFO_IRQ, mb->inbox + MBOX_IRQ_STS);
++
++	return IRQ_HANDLED;
++}
++
++static int unisoc_mbox_send_data(struct mbox_chan *chan, void *msg)
++{
++	struct unisoc_mbox *mb = to_umbox(chan->mbox);
++	unsigned long id = chan_id(chan), flags;
++
++	spin_lock_irqsave(&mb->lock, flags);
++	if (test_bit(id, &mb->tx_pending) || unisoc_mbox_hw_send(mb, id, msg)) {
++		unisoc_mbox_queue(mb, id, msg);
++		set_bit(id, &mb->tx_pending);
++	}
++	spin_unlock_irqrestore(&mb->lock, flags);
++
++	return 0;
++}
++
++static int unisoc_mbox_flush(struct mbox_chan *chan, unsigned long timeout)
++{
++	struct unisoc_mbox *mb = to_umbox(chan->mbox);
++	unsigned long id = chan_id(chan);
++	unsigned long end = jiffies + msecs_to_jiffies(timeout);
++
++	while (time_before(jiffies, end)) {
++		if (!(readl(mb->inbox + INBOX_FIFO_STS2) & BIT(id))) {
++			mbox_chan_txdone(chan, 0);
++			return 0;
++		}
++		udelay(1);
++	}
++
++	return -ETIME;
++}
++
++static int unisoc_mbox_startup(struct mbox_chan *chan)
++{
++	struct unisoc_mbox *mb = to_umbox(chan->mbox);
++	unsigned long id = chan_id(chan), flags;
++	unsigned int i, done = 0;
++	u32 val;
++
++	spin_lock_irqsave(&mb->rx_lock, flags);
++	if (!mb->started++) {
++		/* outbox FIFO mode, reset outbox FIFO status */
++		writel(0, mb->outbox + MBOX_FIFO_RST);
++
++		val = readl(mb->inbox + MBOX_IRQ_MSK);
++		val &= ~(INBOX_BLOCK_IRQ | INBOX_OVERFLOW_IRQ);
++		val |= INBOX_DELIVER_IRQ;
++		writel(val, mb->inbox + MBOX_IRQ_MSK);
++
++		val = readl(mb->outbox + MBOX_IRQ_MSK);
++		writel(val & ~OUTBOX_NOT_EMPTY_IRQ, mb->outbox + MBOX_IRQ_MSK);
++	}
++
++	if (mb->oob_outbox && !mb->oob_started) {
++		writel(0, mb->oob_outbox + MBOX_FIFO_RST);
++		val = readl(mb->oob_outbox + MBOX_IRQ_MSK);
++		writel(val & ~OUTBOX_NOT_EMPTY_IRQ, mb->oob_outbox + MBOX_IRQ_MSK);
++		mb->oob_started = true;
++	}
++
++	/* hand over what arrived before the client was there */
++	for (i = 0; i < mb->rxq_cnt; i++) {
++		if (mb->rxq[i].id == MBOX_CHANS) {
++			done++;
++		} else if (mb->rxq[i].id == id && chan->cl) {
++			mbox_chan_received_data(chan, &mb->rxq[i].msg);
++			mb->rxq[i].id = MBOX_CHANS;
++			done++;
++		}
++	}
++	if (done == mb->rxq_cnt)
++		mb->rxq_cnt = 0;
++	spin_unlock_irqrestore(&mb->rx_lock, flags);
++
++	dev_dbg(mb->dev, "startup chan %lu\n", id);
++	return 0;
++}
++
++static void unisoc_mbox_shutdown(struct mbox_chan *chan)
++{
++	struct unisoc_mbox *mb = to_umbox(chan->mbox);
++	unsigned long flags;
++
++	spin_lock_irqsave(&mb->rx_lock, flags);
++	if (!--mb->started) {
++		writel(INBOX_IRQ_MASK, mb->inbox + MBOX_IRQ_MSK);
++		writel(OUTBOX_IRQ_MASK, mb->outbox + MBOX_IRQ_MSK);
++	}
++	if (mb->oob_started && mb->oob_id == chan_id(chan)) {
++		writel(OUTBOX_IRQ_MASK, mb->oob_outbox + MBOX_IRQ_MSK);
++		mb->oob_started = false;
++	}
++	spin_unlock_irqrestore(&mb->rx_lock, flags);
++}
++
++static const struct mbox_chan_ops unisoc_mbox_ops = {
++	.send_data	= unisoc_mbox_send_data,
++	.flush		= unisoc_mbox_flush,
++	.startup	= unisoc_mbox_startup,
++	.shutdown	= unisoc_mbox_shutdown,
++};
++
++/* specifier: <core-id is-oob> (vendor binding, #mbox-cells = <2>) */
++static struct mbox_chan *unisoc_mbox_xlate(struct mbox_controller *mbox,
++					   const struct of_phandle_args *sp)
++{
++	struct unisoc_mbox *mb = to_umbox(mbox);
++	u32 id;
++
++	if (sp->args_count < 1)
++		return ERR_PTR(-EINVAL);
++	id = sp->args[0];
++	if (id >= mbox->num_chans)
++		return ERR_PTR(-EINVAL);
++
++	if (sp->args_count > 1 && sp->args[1]) {
++		mb->oob_outbox = mb->outbox + MBOX_SPAN * id;
++		mb->oob_id = id;
++	}
++
++	return &mbox->chans[id];
++}
++
++static int unisoc_mbox_dbg_show(struct seq_file *m, void *unused)
++{
++	struct unisoc_mbox *mb = m->private;
++	int i;
++
++	seq_printf(m, "version 0x%x, outbox depth %u, started %u, pending 0x%lx\n",
++		   mb->version, mb->outbox_depth, mb->started, mb->tx_pending);
++	for (i = 0; i < MBOX_CHANS; i++)
++		seq_printf(m, "%2d in: sts1 %08x irq %08x msk %08x | out: sts1 %08x irq %08x msk %08x\n",
++			   i,
++			   readl(mb->inbox + MBOX_SPAN * i + MBOX_FIFO_STS1),
++			   readl(mb->inbox + MBOX_SPAN * i + MBOX_IRQ_STS),
++			   readl(mb->inbox + MBOX_SPAN * i + MBOX_IRQ_MSK),
++			   readl(mb->outbox + MBOX_SPAN * i + MBOX_FIFO_STS1),
++			   readl(mb->outbox + MBOX_SPAN * i + MBOX_IRQ_STS),
++			   readl(mb->outbox + MBOX_SPAN * i + MBOX_IRQ_MSK));
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(unisoc_mbox_dbg);
++
++static void unisoc_mbox_disable(void *data)
++{
++	struct unisoc_mbox *mb = data;
++
++	cancel_work_sync(&mb->tx_work);
++	debugfs_remove_recursive(mb->dbg);
++	if (mb->en_map)
++		regmap_update_bits(mb->en_map, mb->en_reg, mb->en_mask, 0);
++}
++
++static int unisoc_mbox_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct unisoc_mbox *mb;
++	unsigned int args[2];
++	unsigned long i;
++	int ret;
++
++	mb = devm_kzalloc(dev, sizeof(*mb), GFP_KERNEL);
++	if (!mb)
++		return -ENOMEM;
++	mb->dev = dev;
++	spin_lock_init(&mb->lock);
++	spin_lock_init(&mb->rx_lock);
++	INIT_WORK(&mb->tx_work, unisoc_mbox_tx_work);
++
++	/* the vendor binding enables the block with a syscon bit, not a clk */
++	mb->en_map = syscon_regmap_lookup_by_phandle_args(dev->of_node,
++							  "sprd,mailbox_clk",
++							  2, args);
++	if (IS_ERR(mb->en_map))
++		return dev_err_probe(dev, PTR_ERR(mb->en_map),
++				     "no sprd,mailbox_clk syscon\n");
++	mb->en_reg = args[0];
++	mb->en_mask = args[1];
++	regmap_update_bits(mb->en_map, mb->en_reg, mb->en_mask, mb->en_mask);
++
++	ret = devm_add_action_or_reset(dev, unisoc_mbox_disable, mb);
++	if (ret)
++		return ret;
++
++	mb->inbox = devm_platform_ioremap_resource_byname(pdev, "inbox");
++	if (IS_ERR(mb->inbox))
++		mb->inbox = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(mb->inbox))
++		return PTR_ERR(mb->inbox);
++	mb->outbox = devm_platform_ioremap_resource_byname(pdev, "outbox");
++	if (IS_ERR(mb->outbox))
++		mb->outbox = devm_platform_ioremap_resource(pdev, 1);
++	if (IS_ERR(mb->outbox))
++		return PTR_ERR(mb->outbox);
++	mb->common = devm_platform_ioremap_resource_byname(pdev, "common");
++	if (IS_ERR(mb->common))
++		mb->common = devm_platform_ioremap_resource(pdev, 2);
++	if (IS_ERR(mb->common))
++		return PTR_ERR(mb->common);
++
++	mb->outbox_depth = readl(mb->outbox + OUTBOX_FIFO_DEPTH) + 1;
++	mb->version = readl(mb->common + COMMON_VERSION) & GENMASK(15, 0);
++
++	mb->inbox_irq = platform_get_irq_byname(pdev, "inbox");
++	if (mb->inbox_irq < 0)
++		return mb->inbox_irq;
++	ret = devm_request_irq(dev, mb->inbox_irq, unisoc_mbox_inbox_isr,
++			       IRQF_NO_SUSPEND, dev_name(dev), mb);
++	if (ret)
++		return ret;
++
++	mb->outbox_irq = platform_get_irq_byname(pdev, "outbox");
++	if (mb->outbox_irq < 0)
++		return mb->outbox_irq;
++	ret = devm_request_irq(dev, mb->outbox_irq, unisoc_mbox_outbox_isr,
++			       IRQF_NO_SUSPEND, dev_name(dev), mb);
++	if (ret)
++		return ret;
++
++	mb->oob_irq = platform_get_irq_byname_optional(pdev, "oob-outbox");
++	if (mb->oob_irq > 0) {
++		ret = devm_request_irq(dev, mb->oob_irq, unisoc_mbox_outbox_isr,
++				       0, dev_name(dev), mb);
++		if (ret)
++			return ret;
++	}
++
++	for (i = 0; i < MBOX_CHANS; i++)
++		mb->chans[i].con_priv = (void *)i;
++	mb->mbox.dev = dev;
++	mb->mbox.chans = mb->chans;
++	mb->mbox.num_chans = MBOX_CHANS;
++	mb->mbox.ops = &unisoc_mbox_ops;
++	mb->mbox.txdone_irq = true;
++	mb->mbox.of_xlate = unisoc_mbox_xlate;
++
++	ret = devm_mbox_controller_register(dev, &mb->mbox);
++	if (ret)
++		return dev_err_probe(dev, ret, "mailbox register failed\n");
++
++	mb->dbg = debugfs_create_dir("unisoc-mailbox", NULL);
++	debugfs_create_file("regs", 0400, mb->dbg, mb, &unisoc_mbox_dbg_fops);
++
++	dev_info(dev, "r2 mailbox, version 0x%x, outbox depth %u\n",
++		 mb->version, mb->outbox_depth);
++	return 0;
++}
++
++static const struct of_device_id unisoc_mbox_of_match[] = {
++	{ .compatible = "unisoc,mailbox" },		/* vendor DT (UMS9620) */
++	{ .compatible = "sprd,ums9620-mailbox" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, unisoc_mbox_of_match);
++
++static struct platform_driver unisoc_mbox_driver = {
++	.driver = {
++		.name = "unisoc-mailbox-r2",
++		.of_match_table = unisoc_mbox_of_match,
++	},
++	.probe = unisoc_mbox_probe,
++};
++
++static int __init unisoc_mbox_init(void)
++{
++	return platform_driver_register(&unisoc_mbox_driver);
++}
++subsys_initcall(unisoc_mbox_init);
++
++static void __exit unisoc_mbox_exit(void)
++{
++	platform_driver_unregister(&unisoc_mbox_driver);
++}
++module_exit(unisoc_mbox_exit);
++
++MODULE_DESCRIPTION("Unisoc r2 mailbox (UMS9620)");
++MODULE_LICENSE("GPL");
