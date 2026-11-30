@@ -34,3 +34,4 @@
 0034-mmc-sdhci-sprd-Implement-SD-UHS-tuning.patch
 0035-mmc-sdhci-sprd-Fix-tuning-routine.patch
 0036-mmc-sdhci-sprd-Fix-power-sequence.patch
+0037-mmc-sdhci-sprd-acknowledge-the-late-interrupt-after-.patch
