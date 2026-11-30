@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 11:01:10 +0100
+Subject: [PATCH 64/81] ASoC: sprd: vendor: vbc: keep AUDCP on across system
+ sleep
+
+vbc_normal_suspend() ends with disable_access_force(), which clears the
+AP access bit whatever agdsp-access votes are held. AUDCP then sleeps,
+the AGCP registers lose their contents, and on resume the codec replay
+(dsp_startup -> sprd_codec_restore_digital_regs -> sprd_codec_write)
+wrote into the powered-down domain: asynchronous SError on the RG556
+(UMS9620) after s2idle (pstore 28.11.2026 05:37).
+
+Keep the access bit, and with it AUDCP, across system sleep, as W202DS
+on the same SoC does (Yeamika/w202ds-linux @82cb17b Devices/audio:
+no audio suspend, DSP, AP access and power domains stay on).
+keep_audcp_on_suspend=0 restores the vendor behaviour. The cost is AUDCP
+power in standby; a cooperative AGDSP power-off in the noirq phase as
+thwonp/linux-mainline-sprd bb86f708a is the follow-up.
+
+Not boot-tested; the same behaviour as an out-of-tree hook
+(rg556-audio-pin keep_awake) is packaged for v20d.
+
+Origin: derived (Yeamika/w202ds-linux @ 82cb17b (Devices/audio no-suspend model))
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+
+diff --git a/sound/soc/sprd/vendor/vbc-dai.c b/sound/soc/sprd/vendor/vbc-dai.c
+index f55fd53ae..f34a28e69 100755
+--- a/sound/soc/sprd/vendor/vbc-dai.c
++++ b/sound/soc/sprd/vendor/vbc-dai.c
+@@ -5996,6 +5996,10 @@ static int vbc_normal_resume(void)
+  * 1. if shutdown has been done in suspend,
+  * do not send to dsp again.
+  */
++static bool keep_audcp_on_suspend = true;
++module_param(keep_audcp_on_suspend, bool, 0644);
++MODULE_PARM_DESC(keep_audcp_on_suspend, "keep AP access/AUDCP on across system sleep (W202DS way)");
++
+ static int vbc_normal_suspend(void)
+ {
+ 	struct aud_pm_vbc *pm_vbc;
+@@ -6024,7 +6028,19 @@ static int vbc_normal_suspend(void)
+ 	normal_vbc_protect_spin_unlock(stream);
+ 	pm_shutdown();
+ 	normal_vbc_protect_mutex_unlock(stream);
+-	disable_access_force();
++	/*
++	 * RG556: keep AUDCP on across system sleep. disable_access_force()
++	 * clears the AP access bit whatever votes are held; AUDCP then
++	 * sleeps, AGCP registers lose their contents, and the codec replay on
++	 * resume (dsp_startup -> sprd_codec_restore_digital_regs) wrote into
++	 * the powered-down domain: asynchronous SError (s2idle, 28.11.2026).
++	 * As W202DS on the same SoC (Devices/audio/README.md: no audio
++	 * suspend, DSP/AP access/domains stay on). Costs AUDCP power in
++	 * standby; a cooperative AGDSP power-off as thwonp/linux-mainline-sprd
++	 * bb86f708a (noirq sleep/wake) is the follow-up.
++	 */
++	if (!keep_audcp_on_suspend)
++		disable_access_force();
+ 	pr_info("%s suspeded\n", __func__);
+ 
+ 	return 0;

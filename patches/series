@@ -61,3 +61,4 @@
 0061-drm-sprd-synchronize-RG556-LK-flips-and-validate-the.patch
 0062-spi-sprd-adi-hold-the-RG556-loop-s-PMIC-watchdog-acr.patch
 0063-pmdomain-sprd-test-the-RG556-858-MHz-OPP-at-stock-BI.patch
+0064-ASoC-sprd-vendor-vbc-keep-AUDCP-on-across-system-sle.patch
