@@ -15,3 +15,4 @@
 0015-Input-joystick-add-Anbernic-RG556-singleadc-joypad-d.patch
 0016-nvmem-sc27xx-efuse-UMP9620-UMS9620-s-PMIC.patch
 0017-mailbox-add-Unisoc-r2-mailbox-UMS9620.patch
+0018-ASoC-sprd-import-the-UMS512-vendor-port-audio-stack-.patch
