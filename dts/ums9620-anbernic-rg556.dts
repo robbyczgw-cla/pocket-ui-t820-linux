@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Anbernic RG556 (Unisoc T820 / UMS9620) reference board DTS.
+ *
+ * Cross-checked against the stock RG556 Android DTBO overlay and runtime DT.
+ *
+ * Hardware delta vs ums9620-anbernic-t820-common.dtsi:
+ *  - 5.48" AMOLED 1080x1920 portrait-native (CH13721B), DCS 0x51 brightness
+ *  - Fan on PWM channel 0 (no PWM backlight)
+ *  - FocalTech FT5452 touch @ i2c3 0x38 (1080x1920 portrait coords)
+ *  - Hall analog triggers via SPI MCU; all 5 adc-power-ctl1..5 + amux GPIOs
+ */
+
+/dts-v1/;
+
+#include "ums9620-anbernic-t820-common.dtsi"
+
+/ {
+	model = "Anbernic RG556";
+	compatible = "anbernic,rg556", "sprd,ums9620-2h10", "sprd,ums9620";
+};
+
+&lk_fb {
+	width = <1080>;
+	height = <1920>;
+	stride = <4320>; /* 1080 * 4 bytes (a8r8g8b8) */
+	status = "okay";
+};
+
+&fan {
+	pwms = <&aon_pwm 0 40000>;
+};
+
+&joypad {
+	amux-a-gpios = <&ap_gpio 0x57 GPIO_ACTIVE_LOW>;
+	amux-b-gpios = <&ap_gpio 0x58 GPIO_ACTIVE_LOW>;
+	amux-en-gpios = <&ap_gpio 0x59 GPIO_ACTIVE_LOW>;
+	adc-power-ctl2 = <&ap_gpio 0x3d GPIO_ACTIVE_LOW>;
+	adc-power-ctl3 = <&ap_gpio 0x3e GPIO_ACTIVE_LOW>;
+	adc-power-ctl4 = <&ap_gpio 0x3f GPIO_ACTIVE_LOW>;
+	adc-power-ctl5 = <&ap_gpio 0x4f GPIO_ACTIVE_LOW>;
+};
+
+&i2c3 {
+	touchscreen@38 {
+		compatible = "focaltech,fts", "edt,edt-ft5406";
+		reg = <0x38>;
+		interrupt-parent = <&ap_gpio>;
+		interrupts = <13 IRQ_TYPE_EDGE_FALLING>;
+		vdd-supply = <&vddcama1>;
+		focaltech,irq-gpio = <&ap_gpio 13 GPIO_ACTIVE_HIGH>;
+		focaltech,reset-gpio = <&ap_gpio 14 GPIO_ACTIVE_HIGH>;
+		focaltech,max-touch-number = <10>;
+		focaltech,display-coords = <0 0 1079 1919>;
+	};
+};
+
+&lcds {
+	lcd_ch13721b_gvo548_truly_mipi_fhd {
+		compatible = "truly,ch13721b-gvo548";
+		sprd,dsi-work-mode = <1>; /* video burst */
+		sprd,dsi-lane-number = <4>;
+		sprd,dsi-color-format = "rgb888";
+		sprd,phy-bit-clock = <1105000>;
+		sprd,phy-escape-clock = <20000>;
+		/* Stock 68x121 mm matches 5.48" 16:9 AMOLED. 76-pkt DCS init in stock overlay-2.dts. */
+		sprd,width-mm = <68>;
+		sprd,height-mm = <121>;
+		avdd-gpio = <&ap_gpio 0x56 GPIO_ACTIVE_HIGH>;
+		avee-gpio = <&ap_gpio 0x56 GPIO_ACTIVE_HIGH>;
+		reset-gpio = <&ap_gpio 0x0b GPIO_ACTIVE_HIGH>;
+		/* Portrait-native 1080x1920; sway/fbcon rotates to 1920x1080 landscape. */
+
+		display-timings {
+			native-mode = <&rg556_timing0>;
+
+			rg556_timing0: timing0 {
+				clock-frequency = <153600000>;
+				hactive = <1080>;
+				vactive = <1920>;
+				hback-porch = <75>;
+				hfront-porch = <135>;
+				hsync-len = <20>;
+				vback-porch = <14>;
+				vfront-porch = <16>;
+				vsync-len = <4>;
+			};
+		};
+	};
+};

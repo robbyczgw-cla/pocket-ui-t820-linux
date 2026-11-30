@@ -1,0 +1,852 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Shared board-family DTSI for Anbernic Unisoc T820 (UMS9620 / ums9620_2h10)
+ * handhelds: RG556, RG Cube, RG406V, RG406H, RG476H, RG Slide.
+ *
+ * Reference mainline DTSI for Anbernic Unisoc T820 (UMS9620) handhelds.
+ * Syntax-checked with cpp + dtc; not yet a standalone bootable DTB
+ * yet (requires full UMS9620 clock/reset/syscon/pinctrl and AGDSP/VBC audio
+ * DAI-link nodes from the ums9620_2h10 base tree or LK-merged stock DTB flow).
+ *
+ * Addresses, IRQs, I2C addresses, GPIO pins, battery calibration tables, and
+ * backlight tables are cross-checked against:
+ *  - RG556 stock PAC 1.11 base DTB + DTBO overlay 2
+ *  - RG Cube stock DTBO overlay 2 (RG_CUBE_STOCK_DTBO.zip)
+ *  - Stock Android DTB and DTBO overlays for Anbernic T820 handhelds.
+ *
+ * Conscious target-side overrides (noted inline per device):
+ *  - Panel width-mm/height-mm use geometrically derived physical dimensions
+ *    (all 6 stock DTBOs retain a 68x121 mm placeholder).
+ *  - Panel DCS init/sleep/reset sequences remain in the extracted stock
+ *    overlay-2.dts files (not needed by the LK-handoff display driver; needed
+ *    later for cold-start MIPI-DSI panel drivers).
+ *
+ * Status: Reference draft (syntax-checked with dtc; active RG556 alpha uses dts/rg556-gpu.dtso).
+ */
+
+#include "sprd/ums9620.dtsi"
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/leds/common.h>
+
+/ {
+	aliases {
+		i2c3 = &i2c3;
+		i2c6 = &i2c6;
+		mmc0 = &sdio0;
+		mmc1 = &sdio1;
+		spi0 = &spi0;
+	};
+
+	chosen {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+		/* No stdout-path: serial1 blocks early boot without UART console. */
+
+		lk_fb: framebuffer@b0000000 {
+			compatible = "simple-framebuffer";
+			reg = <0x0 0xb0000000 0x0 0x9e4000>;
+			format = "a8r8g8b8";
+			/* width, height, stride are set per device .dts */
+			status = "disabled";
+		};
+	};
+
+	memory@80000000 {
+		device_type = "memory";
+		/* 8 GiB LPDDR4X across all six T820 models (LK fixes up exact map). */
+		reg = <0x0 0x80000000 0x2 0x0>;
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		audio_mem: audio-mem@af700000 {
+			reg = <0x0 0xaf700000 0x0 0x300000>;
+			no-map;
+		};
+
+		audiodsp_mem: audiodsp-mem@afa00000 {
+			reg = <0x0 0xafa00000 0x0 0x600000>;
+			no-map;
+		};
+
+		logobuffer: logobuffer@b0000000 {
+			reg = <0x0 0xb0000000 0x0 0x9e4000>;
+			no-map;
+		};
+
+		ramoops@fff80000 {
+			compatible = "ramoops";
+			reg = <0x0 0xfff80000 0x0 0x40000>;
+			record-size = <0x8000>;
+			console-size = <0x8000>;
+			pmsg-size = <0x8000>;
+		};
+	};
+
+	/* Fixed placeholder regulators until full UMP9620 regulator tree is wired. */
+	vddgpu: regulator-vddgpu {
+		compatible = "regulator-fixed";
+		regulator-name = "vddgpu";
+		regulator-min-microvolt = <750000>;
+		regulator-max-microvolt = <750000>;
+	};
+
+	vddldo0: regulator-vddldo0 {
+		compatible = "regulator-fixed";
+		regulator-name = "vddldo0";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+	};
+
+	vddsim0: regulator-vddsim0 {
+		compatible = "regulator-fixed";
+		regulator-name = "vddsim0";
+		regulator-min-microvolt = <3000000>;
+		regulator-max-microvolt = <3000000>;
+	};
+
+	vdd28: regulator-vdd28 {
+		compatible = "regulator-fixed";
+		regulator-name = "vdd28";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+	};
+
+	vddcama1: regulator-vddcama1 {
+		compatible = "regulator-fixed";
+		regulator-name = "vddcama1";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+	};
+
+	vddwcn: regulator-vddwcn {
+		compatible = "regulator-fixed";
+		regulator-name = "vddwcn";
+		regulator-min-microvolt = <1200000>;
+		regulator-max-microvolt = <1200000>;
+	};
+
+	vddwifipa: regulator-vddwifipa {
+		compatible = "regulator-fixed";
+		regulator-name = "vddwifipa";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+	};
+
+	vddusb33: regulator-vddusb33 {
+		compatible = "regulator-fixed";
+		regulator-name = "vddusb33";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+	};
+
+	/*
+	 * PWM fan: 25 kHz (40000 ns), enable GPIO 0x79 across all 6 models.
+	 * Five LCD siblings use PWM channel 3 (ch 0 is LCD backlight);
+	 * RG556 (OLED, no PWM backlight) overrides to channel 0.
+	 * NOTE: GPIO 0x79 is owned exclusively by pwm-fan (enable-gpios),
+	 * matching stock DTBOs and drivers/hwmon/pwm-fan.c (no duplicate
+	 * regulator-fixed consumer).
+	 * NOTE on polarity: #pwm-cells = <2> carries no polarity flag and
+	 * pwm-sprd.c rejects inverted PWM polarity; electrical fan inversion
+	 * (observed on RG556 & RG Slide) must be handled in userspace.
+	 */
+	fan: pwm-fan {
+		compatible = "pwm-fan";
+		pwms = <&aon_pwm 3 40000>;
+		pwm-names = "fan";
+		enable-gpios = <&ap_gpio 0x79 GPIO_ACTIVE_HIGH>;
+		cooling-levels = <0 64 128 192 255>;
+		#cooling-cells = <2>;
+	};
+
+	/*
+	 * PWM LCD backlight on channel 0 (25 kHz). Enabled on all five LCD
+	 * siblings (RG Cube, RG406V, RG406H, RG476H, RG Slide); kept disabled
+	 * on RG556 (AMOLED DCS 0x51).
+	 * Exact 256-entry stock brightness-levels table shared by RG406V,
+	 * RG406H, RG476H, and RG Slide (max 0x3fc, default index 250 / 0xfa);
+	 * RG Cube overrides to its 0x00..0x370 table.
+	 */
+	backlight: backlight {
+		compatible = "pwm-backlight", "sprd,qogirn6pro-backlight";
+		pwms = <&aon_pwm 0 40000>;
+		pwm-names = "backlight";
+		sprd,max-brightness-level = <0x3fc>;
+		default-brightness-level = <250>;
+		sprd,brightness-scale = <0x3ff>;
+		brightness-levels = <
+			0x00 0x03 0x05 0x06 0x07 0x08 0x09 0x0a 0x0c 0x0d 0x0e 0x0f 0x10 0x11 0x13 0x14
+			0x15 0x16 0x17 0x18 0x1a 0x1b 0x1c 0x1d 0x1e 0x1f 0x20 0x22 0x24 0x26 0x29 0x2b
+			0x2d 0x30 0x32 0x34 0x35 0x38 0x3a 0x3c 0x3f 0x41 0x43 0x46 0x48 0x4a 0x4d 0x4f
+			0x51 0x54 0x56 0x58 0x5a 0x5d 0x5f 0x61 0x64 0x66 0x68 0x6b 0x6d 0x6f 0x72 0x74
+			0x76 0x79 0x7b 0x7d 0x80 0x82 0x84 0x87 0x89 0x8b 0x8e 0x90 0x92 0x94 0x97 0x99
+			0x9b 0x9e 0xa0 0xa2 0xa5 0xa7 0xa9 0xac 0xae 0xb0 0xb3 0xb5 0xb7 0xba 0xbc 0xbe
+			0xc1 0xc4 0xc8 0xcb 0xce 0xd2 0xd5 0xd9 0xdc 0xe0 0xe3 0xe7 0xea 0xee 0xf1 0xf5
+			0xf8 0xfc 0xff 0x103 0x106 0x10a 0x10d 0x111 0x114 0x118 0x11b 0x11f 0x122 0x125 0x129 0x12c
+			0x130 0x133 0x137 0x13a 0x13e 0x141 0x145 0x148 0x14c 0x150 0x155 0x15a 0x15e 0x163 0x168 0x16c
+			0x171 0x176 0x17a 0x17f 0x183 0x188 0x18d 0x191 0x196 0x19b 0x19f 0x1a4 0x1a9 0x1ad 0x1b2 0x1b6
+			0x1bb 0x1c0 0x1c4 0x1c9 0x1ce 0x1d2 0x1d7 0x1dc 0x1e0 0x1e5 0x1ea 0x1ee 0x1f3 0x1f7 0x1fc 0x201
+			0x205 0x20b 0x211 0x217 0x21d 0x222 0x228 0x22e 0x234 0x23a 0x23f 0x245 0x24b 0x251 0x257 0x25c
+			0x262 0x268 0x26e 0x274 0x279 0x27f 0x285 0x28b 0x291 0x296 0x29c 0x2a2 0x2a8 0x2ae 0x2b3 0x2b9
+			0x2bf 0x2c5 0x2cb 0x2d0 0x2d6 0x2dc 0x2e2 0x2e8 0x2ed 0x2f4 0x2fb 0x302 0x309 0x310 0x317 0x31e
+			0x325 0x32c 0x333 0x33a 0x341 0x348 0x34f 0x356 0x35d 0x364 0x36b 0x372 0x379 0x380 0x386 0x38d
+			0x394 0x39b 0x3a2 0x3a9 0x3b0 0x3b7 0x3be 0x3c5 0x3cc 0x3d3 0x3da 0x3e1 0x3e8 0x3ef 0x3f6 0x3fc
+		>;
+		status = "disabled";
+	};
+
+	/*
+	 * Battery calibration baseline (RG556 stock values; required by
+	 * sc27xx_fuel_gauge.c which fails with -EINVAL without OCV tables).
+	 * Sibling .dts files override per-device RI, OCV, and temp tables.
+	 */
+	bat: battery {
+		compatible = "simple-battery";
+		charge-full-design-microamp-hours = <5000000>;
+		charge-term-current-microamp = <60000>;
+		constant-charge-voltage-max-microvolt = <4350000>;
+		factory-internal-resistance-micro-ohms = <102000>;
+		voltage-min-design-microvolt = <3450000>;
+		first-calib-voltage = <3450000>;
+		first-calib-capacity = <50>;
+		ocv-capacity-celsius = <25>;
+		ocv-capacity-table-0 = <
+			4310500 100 4166300 95 4088800 90 4028000 85 3971600 80
+			3918000 75  3866800 70 3817500 65 3771000 60 3725800 55
+			3683900 50  3655400 45 3635600 40 3619100 35 3603900 30
+			3587800 25  3568000 20 3542200 15 3510600 10 3466900 5
+			3425700 0
+		>;
+		voltage-temp-table = <
+			0x10f0fe 0x320 0xf4010 0x352 0xd963e 0x384 0xbfcb6 0x3b6
+			0xa7e0e  0x3e8 0x920cc 0x41a 0x7e630 0x44c 0x6ce94 0x47e
+			0x5d99e  0x4b0 0x504f6 0x4e2 0x44cf0 0x514 0x3af48 0x546
+			0x328b6  0x578 0x2b5ac 0x5aa 0x253aa 0x5dc 0x20058 0x60e
+			0x1b968  0x640 0x17dfe 0x672
+		>;
+		capacity-temp-table = <50 100 25 100 10 100 0 91 (-10) 84>;
+		resistance-temp-table = <50 96 25 100 10 102 0 104 (-10) 104>;
+	};
+
+	extcon_gpio: extcon-gpio {
+		compatible = "linux,extcon-usb-gpio";
+		vbus-gpios = <&pmic_eic 0 GPIO_ACTIVE_HIGH>;
+	};
+
+	/*
+	 * Status GPIO LEDs: RG556, RG Cube, RG406H use 0x50 / 0x7c.
+	 * RG406V overrides led1 to 0x3e. RG476H and RG Slide disable this node.
+	 */
+	gpio_leds: leds {
+		compatible = "gpio-leds";
+
+		led_status_0: led0 {
+			label = "status:led0";
+			gpios = <&ap_gpio 0x50 GPIO_ACTIVE_HIGH>;
+			default-state = "off";
+		};
+
+		led_status_1: led1 {
+			label = "status:led1";
+			gpios = <&ap_gpio 0x7c GPIO_ACTIVE_HIGH>;
+			default-state = "off";
+		};
+	};
+
+	/*
+	 * System keys: Power is PMIC EIC 1 on all 6 devices.
+	 * RG556, RG Cube, RG406H: Vol- = AP GPIO 8, Vol+ = PMIC EIC 4.
+	 * RG406V, RG476H, RG Slide swap Vol- and Vol+.
+	 * RG Slide adds key-hall on eic_debounce 0x1b (KEY_WAKEUP).
+	 */
+	gpio_keys: gpio-keys {
+		compatible = "gpio-keys";
+		label = "Anbernic T820 System Keys";
+
+		key_volumedown: key-volumedown {
+			label = "Volume Down Key";
+			gpios = <&ap_gpio 8 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_VOLUMEDOWN>;
+			debounce-interval = <2>;
+			wakeup-source;
+		};
+
+		key_volumeup: key-volumeup {
+			label = "Volume Up Key";
+			gpios = <&pmic_eic 4 GPIO_ACTIVE_HIGH>;
+			linux,code = <KEY_VOLUMEUP>;
+			debounce-interval = <2>;
+			wakeup-source;
+		};
+
+		key_power: key-power {
+			label = "Power Key";
+			gpios = <&pmic_eic 1 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_POWER>;
+			debounce-interval = <2>;
+			wakeup-source;
+		};
+	};
+
+	/*
+	 * Integrated gamepad (18 GPIO switches; analog sticks/triggers via
+	 * SPI MCU on spi0.0). 12 of 18 switch GPIOs are identical across all
+	 * six T820 models; per-device .dts files override only the differing
+	 * switches (D-pad L/R, L1/R1, L2/R2, F10) and adc-power-ctl* pins.
+	 */
+	joypad: singleadc-joypad {
+		compatible = "singleadc-joypad", "anbernic,rg556-singleadc-joypad";
+		joypad-name = "retrogame_joypad";
+		joypad-product = <0x1101>;
+		joypad-revision = <0x0100>;
+		vdd-supply = <&vddldo0>;
+		io-channels = <&pmic_adc 2>, <&pmic_adc 3>;
+		io-channel-names = "joypad_adc", "trigger_adc";
+		poll-interval = <4>;
+		adc-power-ctl1 = <&ap_gpio 0x55 GPIO_ACTIVE_LOW>;
+
+		sw1 {
+			label = "GPIO DPAD-UP";
+			linux,input-type = <EV_ABS>;
+			linux,code = <ABS_HAT0Y>;
+			linux,abs-value = <2>;
+			gpios = <&ap_gpio 0x4c GPIO_ACTIVE_LOW>;
+			debounce-interval = <2>;
+		};
+
+		sw2 {
+			label = "GPIO DPAD-DOWN";
+			linux,input-type = <EV_ABS>;
+			linux,code = <ABS_HAT0Y>;
+			linux,abs-value = <1>;
+			gpios = <&ap_gpio 0x4b GPIO_ACTIVE_LOW>;
+			debounce-interval = <2>;
+		};
+
+		sw3_dpad_left: sw3 {
+			label = "GPIO DPAD-LEFT";
+			linux,input-type = <EV_ABS>;
+			linux,code = <ABS_HAT0X>;
+			linux,abs-value = <2>;
+			gpios = <&ap_gpio 0x49 GPIO_ACTIVE_LOW>;
+			debounce-interval = <2>;
+		};
+
+		sw4_dpad_right: sw4 {
+			label = "GPIO DPAD-RIGHT";
+			linux,input-type = <EV_ABS>;
+			linux,code = <ABS_HAT0X>;
+			linux,abs-value = <1>;
+			gpios = <&ap_gpio 0x4a GPIO_ACTIVE_LOW>;
+			debounce-interval = <2>;
+		};
+
+		sw5 {
+			label = "GPIO BTN-A";
+			linux,code = <BTN_WEST>;
+			gpios = <&ap_gpio 0x45 GPIO_ACTIVE_LOW>;
+			debounce-interval = <2>;
+		};
+
+		sw6 {
+			label = "GPIO BTN-B";
+			linux,code = <BTN_EAST>;
+			gpios = <&ap_gpio 0x47 GPIO_ACTIVE_LOW>;
+			debounce-interval = <2>;
+		};
+
+		sw7 {
+			label = "GPIO BTN-X";
+			linux,code = <BTN_NORTH>;
+			gpios = <&ap_gpio 0xbf GPIO_ACTIVE_LOW>;
+			debounce-interval = <2>;
+		};
+
+		sw8 {
+			label = "GPIO BTN-Y";
+			linux,code = <BTN_SOUTH>;
+			gpios = <&ap_gpio 0x46 GPIO_ACTIVE_LOW>;
+			debounce-interval = <2>;
+		};
+
+		sw9 {
+			label = "GPIO BTN_SELECT";
+			linux,code = <BTN_SELECT>;
+			gpios = <&ap_gpio 0xc0 GPIO_ACTIVE_LOW>;
+			debounce-interval = <2>;
+		};
+
+		sw10 {
+			label = "GPIO BTN_START";
+			linux,code = <BTN_START>;
+			gpios = <&ap_gpio 0x6d GPIO_ACTIVE_LOW>;
+			debounce-interval = <2>;
+		};
+
+		sw11_tl: sw11 {
+			label = "GPIO BTN_TL";
+			linux,code = <BTN_TL>;
+			gpios = <&ap_gpio 0x7f GPIO_ACTIVE_LOW>;
+			debounce-interval = <2>;
+		};
+
+		sw12_tr: sw12 {
+			label = "GPIO BTN_TR";
+			linux,code = <BTN_TR>;
+			gpios = <&ap_gpio 0x78 GPIO_ACTIVE_LOW>;
+			debounce-interval = <2>;
+		};
+
+		sw13_tl2: sw13 {
+			label = "GPIO BTN_TL2";
+			linux,code = <BTN_TL2>;
+			gpios = <&ap_gpio 0x04 GPIO_ACTIVE_LOW>;
+			debounce-interval = <2>;
+		};
+
+		sw14_tr2: sw14 {
+			label = "GPIO BTN_TR2";
+			linux,code = <BTN_TR2>;
+			gpios = <&ap_gpio 0x05 GPIO_ACTIVE_LOW>;
+			debounce-interval = <2>;
+		};
+
+		sw15 {
+			label = "GPIO BTN_THUMBL";
+			linux,code = <BTN_THUMBL>;
+			gpios = <&ap_gpio 0xb4 GPIO_ACTIVE_LOW>;
+			debounce-interval = <2>;
+		};
+
+		sw16 {
+			label = "GPIO BTN_THUMBR";
+			linux,code = <BTN_THUMBR>;
+			gpios = <&ap_gpio 0xb1 GPIO_ACTIVE_LOW>;
+			debounce-interval = <2>;
+		};
+
+		sw17 {
+			label = "GPIO BACK KEY";
+			linux,code = <KEY_BACK>;
+			gpios = <&ap_gpio 0x07 GPIO_ACTIVE_LOW>;
+			debounce-interval = <2>;
+		};
+
+		sw18_f10: sw18 {
+			label = "GPIO KEY F10";
+			linux,code = <KEY_F10>;
+			gpios = <&ap_gpio 0x09 GPIO_ACTIVE_LOW>;
+			debounce-interval = <2>;
+		};
+	};
+
+	/*
+	 * Unisoc SC2355 (Marlin3-Lite) SDIO Wi-Fi + Bluetooth: identical across
+	 * all six Anbernic T820 models (no wcnmodem partition; firmware loaded
+	 * via request_firmware from wcnmodem.bin).
+	 */
+	sprd_marlin3: sprd-marlin3 {
+		compatible = "unisoc,marlin3lite_sdio";
+		m2-wakeup-ap-gpios = <&ap_gpio 0x80 GPIO_ACTIVE_LOW>;
+		reset-gpios = <&ap_gpio 0xac GPIO_ACTIVE_LOW>;
+		enable-gpios = <&ap_gpio 0xab GPIO_ACTIVE_LOW>;
+		m2-to-ap-irq-gpios = <&ap_gpio 0xad GPIO_ACTIVE_LOW>;
+		avdd12-supply = <&vddwcn>;
+		avdd33-supply = <&vddwifipa>;
+		sdhci-name = <&sdio1>;
+
+		wlan {
+			compatible = "sprd,sc2355-sdio-wifi";
+		};
+	};
+
+	/*
+	 * Audio card metadata: UMP9620 PMIC codec + VBC v4 + AGDSP.
+	 * Compatible matches extmod-audio (vbc-rxpx-codec-sc27xx.c).
+	 * Speaker PA enable GPIO 112 (0x70) and jack-type=1 are identical on
+	 * all six T820 models.
+	 * NOTE: Kept disabled in this skeleton DTSI because the full AGDSP /
+	 * VBC v4 DAI-link subtree (sprd-audio-card,dai-link@0..66, routing,
+	 * headset, syscon-agcp-ahb) is inherited from the ums9620_2h10 SoC
+	 * base DTB and not yet upstreamed in mainline ums9620.dtsi.
+	 */
+	sound_vbc_v4_sprd_codec: sound {
+		compatible = "unisoc,vbc-v4-codec-sc2730";
+		sprd-audio-card,name = "sprdphone-sc2730";
+		sprd,spk-ext-pa-info = <0 0 0 0>;
+		sprd,spk-ext-pa-gpio = <&ap_gpio 0x70 GPIO_ACTIVE_HIGH>;
+		sprd,jack-type = <1>;
+		status = "disabled";
+	};
+
+	/* Panel container matching stock /lcds/* layout used by LK handoff. */
+	lcds: lcds {
+	};
+};
+
+&soc {
+	ap-ahb@20000000 {
+		compatible = "simple-bus";
+		ranges = <0x0 0x0 0x20000000 0x22d0040>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		ufs: ufs@2000000 {
+			compatible = "sprd,ums9620-ufs", "sprd,ufshc";
+			reg = <0x2000000 0x10000>;
+			interrupts = <GIC_SPI 159 IRQ_TYPE_LEVEL_HIGH>;
+			status = "okay";
+		};
+
+		sdio0: mmc@2210000 {
+			compatible = "sprd,sdhci-r11";
+			reg = <0x2210000 0x1000>;
+			interrupts = <GIC_SPI 203 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&ext_26m>, <&ext_26m>;
+			clock-names = "sdio", "enable";
+			bus-width = <4>;
+			cd-gpios = <&eic_sync 0x23 GPIO_ACTIVE_LOW>;
+			status = "okay";
+		};
+
+		sdio1: mmc@2220000 {
+			compatible = "sprd,sdhci-r11";
+			reg = <0x2220000 0x1000>;
+			interrupts = <GIC_SPI 202 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&ext_26m>, <&ext_26m>;
+			clock-names = "sdio", "enable";
+			bus-width = <4>;
+			sd-uhs-sdr104;
+			sd-uhs-sdr50;
+			non-removable;
+			status = "okay";
+		};
+
+		i2c3: i2c@2270000 {
+			compatible = "sprd,qogirn6pro-i2c", "sprd,sc9860-i2c";
+			reg = <0x2270000 0x100>;
+			interrupts = <GIC_SPI 213 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&ext_26m>, <&ext_26m>, <&ext_26m>;
+			clock-names = "enable", "i2c", "source";
+			clock-frequency = <400000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "okay";
+		};
+
+		i2c6: i2c@22a0000 {
+			compatible = "sprd,qogirn6pro-i2c", "sprd,sc9860-i2c";
+			reg = <0x22a0000 0x100>;
+			interrupts = <GIC_SPI 210 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&ext_26m>, <&ext_26m>, <&ext_26m>;
+			clock-names = "enable", "i2c", "source";
+			clock-frequency = <400000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "okay";
+
+			/* UCP1301 is present in DTBO but unused in the RG556 speaker path. */
+			ucp1301: speaker-amp@58 {
+				compatible = "sprd,ucp1301-spk";
+				reg = <0x58>;
+				reset-gpios = <&ap_gpio 0x78 GPIO_ACTIVE_HIGH>;
+				status = "disabled";
+			};
+
+			/*
+			 * Awinic AW32257 charger @ 0x6a: identical across all 6 models.
+			 * drivers/power/supply/aw32257.c requires both
+			 * extcon (VBUS detect) and awinic,fuel-gauge; stock ti,*
+			 * properties are ignored by daily aw32257.c and omitted here.
+			 */
+			aw32257: charger@6a {
+				compatible = "aw32257";
+				reg = <0x6a>;
+				monitored-battery = <&bat>;
+				extcon = <&extcon_gpio>;
+				awinic,fuel-gauge = <&pmic_fgu>;
+			};
+
+			/* NXP PTN38003A USB-C DP redriver (disabled on RG406H). */
+			dp_redriver: redriver@30 {
+				compatible = "sprd,ptn38003a-redriver";
+				reg = <0x30>;
+				status = "okay";
+			};
+		};
+	};
+
+	apb@20200000 {
+		spi0: spi@60000 {
+			compatible = "sprd,ums9620-spi", "sprd,sc9860-spi";
+			reg = <0x60000 0x1000>;
+			interrupts = <GIC_SPI 199 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&ext_26m>, <&ext_26m>, <&ext_26m>;
+			clock-names = "enable", "spi", "source";
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "okay";
+
+			mcu_joypad: joystick@0 {
+				compatible = "anbernic,rg556-mcu-joypad", "sprd,spi-mcu-joy";
+				reg = <0>;
+				spi-max-frequency = <1200000>;
+				sim-vdd-supply = <&vddsim0>;
+				mcu-pwr-gpios = <&ap_gpio 0x76 GPIO_ACTIVE_HIGH>;
+				reset-gpios = <&ap_gpio 0x03 GPIO_ACTIVE_HIGH>;
+				wakeup-gpios = <&ap_gpio 0x74 GPIO_ACTIVE_HIGH>;
+				poll-interval-ms = <4>;
+			};
+		};
+	};
+
+	gpu: gpu@23140000 {
+		compatible = "sprd,ums9620-mali", "arm,mali-valhall-jm";
+		reg = <0x0 0x23140000 0x0 0x4000>;
+		interrupts = <GIC_SPI 146 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 146 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 146 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "job", "mmu", "gpu";
+		mali-supply = <&vddgpu>;
+		status = "okay";
+	};
+
+	usb3: usb@25100000 {
+		compatible = "sprd,qogirn6pro-dwc3";
+		reg = <0x0 0x25100000 0x0 0x100000>;
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+		status = "okay";
+
+		dwc3: usb@25100000 {
+			compatible = "snps,sprd-dwc3";
+			reg = <0x0 0x25100000 0x0 0x100000>;
+			interrupts = <GIC_SPI 142 IRQ_TYPE_LEVEL_HIGH>;
+			dr_mode = "peripheral";
+			maximum-speed = "high-speed";
+			phy_type = "utmi";
+			snps,dis_u3_susphy_quirk;
+			snps,dis_u2_susphy_quirk;
+		};
+	};
+
+	ssphy: phy@25310000 {
+		compatible = "sprd,qogirn6pro-ssphy";
+		reg = <0x0 0x25310000 0x0 0x10000>;
+		vdd-supply = <&vddusb33>;
+		extcon = <&extcon_gpio>;
+		#phy-cells = <0>;
+		status = "okay";
+	};
+
+	/*
+	 * Display & MM hierarchy matching rg556_lk_display.c lookup paths:
+	 *   /soc/dpuvsp/dpu@31000000
+	 *   /soc/dpuvsp/dsi@31300000
+	 *   /soc/mm/power-domain@0
+	 */
+	dpuvsp {
+		compatible = "simple-bus";
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		dpu: dpu@31000000 {
+			compatible = "sprd,qogirn6pro-dpu";
+			reg = <0x0 0x31000000 0x0 0x3000>,
+			      <0x0 0x30120000 0x0 0x100>;
+			interrupts = <GIC_SPI 152 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&vpu_pd>;
+			status = "okay";
+		};
+
+		dsi: dsi@31300000 {
+			compatible = "sprd,qogirn6pro-dsi-host";
+			reg = <0x0 0x31300000 0x0 0x1000>;
+			interrupts = <GIC_SPI 158 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 157 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&vpu_pd>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "okay";
+		};
+	};
+
+	mm {
+		compatible = "simple-bus";
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		vpu_pd: power-domain@0 {
+			compatible = "sprd,ums9620-vpu-pd";
+			reg = <0x0 0x0 0x0 0x0>;
+			#power-domain-cells = <0>;
+			label = "vpu_pd_top";
+			status = "okay";
+		};
+	};
+
+	dptx: dptx@31890000 {
+		compatible = "sprd,dptx";
+		reg = <0x0 0x31890000 0x0 0x70000>;
+		interrupts = <GIC_SPI 123 IRQ_TYPE_LEVEL_HIGH>;
+		dp-gpios = <&ap_gpio 0xb2 GPIO_ACTIVE_HIGH>,
+			   <&ap_gpio 0xb3 GPIO_ACTIVE_HIGH>;
+		status = "disabled"; /* USB-C DP Alt-Mode not yet ported to 6.18 */
+	};
+
+	aon@64000000 {
+		compatible = "simple-bus";
+		ranges = <0x0 0x0 0x64000000 0x1016000>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		aon_pwm: pwm@30000 {
+			compatible = "sprd,ums9620-pwm", "sprd,qogirn6pro-pwm";
+			reg = <0x30000 0x10000>;
+			clocks = <&ext_26m>, <&ext_26m>,
+				 <&ext_26m>, <&ext_26m>,
+				 <&ext_26m>, <&ext_26m>,
+				 <&ext_26m>, <&ext_26m>;
+			clock-names = "pwm0", "enable0",
+				      "pwm1", "enable1",
+				      "pwm2", "enable2",
+				      "pwm3", "enable3";
+			#pwm-cells = <2>;
+			status = "okay";
+		};
+
+		ap_gpio: gpio@170000 {
+			compatible = "sprd,qogirn6pro-gpio", "sprd,sc9860-gpio";
+			reg = <0x170000 0x10000>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			interrupts = <GIC_SPI 40 IRQ_TYPE_LEVEL_HIGH>;
+		};
+
+		eic_debounce: gpio@200000 {
+			compatible = "sprd,qogirn6pro-eic-debounce", "sprd,sc9860-eic-debounce";
+			reg = <0x200000 0x80>, <0x210000 0x80>,
+			      <0x220000 0x80>, <0x230000 0x80>,
+			      <0x240000 0x80>, <0x250000 0x80>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			interrupts = <GIC_SPI 24 IRQ_TYPE_LEVEL_HIGH>;
+		};
+
+		eic_sync: gpio@2000c0 {
+			compatible = "sprd,qogirn6pro-eic-sync", "sprd,sc9860-eic-sync";
+			reg = <0x2000c0 0x20>, <0x2100c0 0x20>,
+			      <0x2200c0 0x20>, <0x2300c0 0x20>,
+			      <0x2400c0 0x20>, <0x2500c0 0x20>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			interrupts = <GIC_SPI 24 IRQ_TYPE_LEVEL_HIGH>;
+		};
+
+		adi_bus: spi@400000 {
+			compatible = "sprd,ums9620-adi", "sprd,qogirn6pro-adi";
+			reg = <0x400000 0x100000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			sprd,hw-channels = <0x02 0x20cc 0x09 0x2074 0x0b 0x2054 0x0d 0xa180
+					    0x0f 0xa054 0x11 0xa1a0 0x13 0xa044 0x15 0xa0e8
+					    0x17 0x244c 0x19 0xa074 0x1b 0x2044 0x1e 0x2020
+					    0x20 0x217c 0x21 0x2188 0x22 0x21b8 0x23 0x21ac>;
+
+			pmic: pmic@0 {
+				compatible = "sprd,ump9620";
+				reg = <0>;
+				spi-max-frequency = <26000000>;
+				interrupts = <GIC_SPI 230 IRQ_TYPE_LEVEL_HIGH>;
+				interrupt-controller;
+				#interrupt-cells = <2>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				pmic_bltc: led-controller@180 {
+					compatible = "sprd,ump9620-bltc", "sprd,sc27xx-bltc";
+					reg = <0x180>;
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					led@0 {
+						reg = <0>;
+						label = "red";
+						color = <LED_COLOR_ID_RED>;
+					};
+
+					led@1 {
+						reg = <1>;
+						label = "green";
+						color = <LED_COLOR_ID_GREEN>;
+					};
+
+					led@2 {
+						reg = <2>;
+						label = "blue";
+						color = <LED_COLOR_ID_BLUE>;
+					};
+				};
+
+				pmic_rtc: rtc@200 {
+					compatible = "sprd,ump96xx-rtc", "sprd,sc27xx-rtc";
+					reg = <0x200>;
+					interrupt-parent = <&pmic>;
+					interrupts = <1 IRQ_TYPE_LEVEL_HIGH>;
+				};
+
+				pmic_eic: gpio@280 {
+					compatible = "sprd,ump96xx-eic", "sprd,sc27xx-eic", "sprd,sc2731-eic";
+					reg = <0x280>;
+					interrupt-parent = <&pmic>;
+					interrupts = <4 IRQ_TYPE_LEVEL_HIGH>;
+					gpio-controller;
+					#gpio-cells = <2>;
+					interrupt-controller;
+					#interrupt-cells = <2>;
+				};
+
+				pmic_adc: adc@504 {
+					compatible = "sprd,ump9620-adc", "sprd,sc27xx-adc";
+					reg = <0x504>;
+					interrupt-parent = <&pmic>;
+					interrupts = <0 IRQ_TYPE_LEVEL_HIGH>;
+					#io-channel-cells = <1>;
+				};
+
+				pmic_fgu: fgu@800 {
+					compatible = "sprd,ump9620-fgu", "sprd,sc27xx-fgu";
+					reg = <0x800>;
+					interrupt-parent = <&pmic>;
+					interrupts = <3 IRQ_TYPE_LEVEL_HIGH>;
+					battery-detect-gpios = <&pmic_eic 3 GPIO_ACTIVE_HIGH>;
+					io-channels = <&pmic_adc 0>, <&pmic_adc 14>;
+					io-channel-names = "bat-temp", "charge-vol";
+					monitored-battery = <&bat>;
+				};
+
+				pmic_vibra: vibrator@2390 {
+					compatible = "sprd,ump9620-vibrator", "sprd,sc27xx-vibrator";
+					reg = <0x2390>;
+				};
+			};
+		};
+	};
+};

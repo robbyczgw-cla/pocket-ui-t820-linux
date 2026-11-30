@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
+// Copyright (c) 2026 Robby Czesany
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/clock/sprd,ums9620-clk.h>
+
+&gpu_pd {
+	status = "okay";
+	sprd,aon = <&aon_apb_regs>;
+	sprd,top-dvfs = <&top_dvfs_apb_regs>;
+	clocks = <&g1_pll CLK_RPLL_26M>,
+		 <&g5l_pll CLK_TGPLL_76M8>,
+		 <&g5l_pll CLK_TGPLL_153M6>,
+		 <&g5l_pll CLK_TGPLL_384M>,
+		 <&g5l_pll CLK_TGPLL_512M>,
+		 <&g5r_pll CLK_GPLL>,
+		 <&g5r_pll CLK_GPLL_850M>,
+		 <&aonapb_gate CLK_GPU_EB>;
+	clock-names = "rpll-26m", "tgpll-76m8", "core", "tgpll-384m", "tgpll-512m",
+		      "gpll", "gpll-div2", "bus";
+};
+
+&gpu {
+	clocks = <&g5l_pll CLK_TGPLL_153M6>, <&aonapb_gate CLK_GPU_EB>;
+	status = "okay";
+};
