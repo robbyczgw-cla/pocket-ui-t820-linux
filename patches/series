@@ -74,3 +74,4 @@
 0074-iio-adc-sc27xx-hold-UMP9620-26-MHz-vote-while-awake-.patch
 0075-power-supply-sc27xx-fgu-fall-back-to-nominal-resista.patch
 0076-spi-sprd-adi-serialize-ADI-accesses-add-terminal-sys.patch
+0077-arm64-configs-rg556-enable-external-gamepad-HID-FF-d.patch

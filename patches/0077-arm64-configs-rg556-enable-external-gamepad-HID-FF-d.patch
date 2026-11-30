@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 22:55:03 +0100
+Subject: [PATCH 77/81] arm64: configs: rg556: enable external gamepad HID/FF
+ drivers and multicolor LEDs
+
+Add a Kconfig fragment enabling upstream Bluetooth and USB gamepad HID
+drivers with force feedback (DualSense/DualShock 4 via hid-playstation
+and hid-sony, Switch Pro/Joy-Con via hid-nintendo, wired Xbox via xpad),
+HID battery reporting, and LEDS_CLASS_MULTICOLOR.
+
+On the RG556 (ROCKNIX userland), enabling CONFIG_LEDS_CLASS_MULTICOLOR
+and CONFIG_HID_PLAYSTATION also unlocks InputPlumber's native ds5 UHID
+target (in addition to external controllers) without falling back to
+hid-generic.
+
+Built-in (=y) matches the existing RG556 kernel policy (UHID, UINPUT,
+BT_HIDP, USB_HID are built-in so boot.img stays self-contained on a
+read-only rootfs).
+
+Based on: crisazas/rgslide-linux mainline/config/rgslide-m0.config @ 89a03cf (MIT)
+Based on: crisazas/rgslide-linux mainline/config/rgslide-m0.config @ 8886160 (MIT)
+Link: https://github.com/crisazas/rgslide-linux/blob/47d044c/mainline/config/rgslide-m0.config
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Origin: derived (crisazas/rgslide-linux @ 89a03cf / 8886160 (MIT config reference))
+
+diff --git a/arch/arm64/configs/rg556_ext_gamepads.config b/arch/arm64/configs/rg556_ext_gamepads.config
+new file mode 100644
+index 000000000..392723a98
+--- /dev/null
++++ b/arch/arm64/configs/rg556_ext_gamepads.config
+@@ -0,0 +1,16 @@
++# SPDX-License-Identifier: GPL-2.0-only
++# RG556 external Bluetooth/USB gamepad HID & FF drivers and InputPlumber ds5 parity.
++# Based on: crisazas/rgslide-linux mainline/config/rgslide-m0.config @ 89a03cf / 8886160 (MIT)
++# Link: https://github.com/crisazas/rgslide-linux/blob/47d044c/mainline/config/rgslide-m0.config
++
++CONFIG_LEDS_CLASS_MULTICOLOR=y
++CONFIG_HID_PLAYSTATION=y
++CONFIG_PLAYSTATION_FF=y
++CONFIG_HID_SONY=y
++CONFIG_SONY_FF=y
++CONFIG_HID_NINTENDO=y
++CONFIG_NINTENDO_FF=y
++CONFIG_HID_MICROSOFT=y
++CONFIG_JOYSTICK_XPAD=y
++CONFIG_JOYSTICK_XPAD_FF=y
++CONFIG_HID_BATTERY_STRENGTH=y
