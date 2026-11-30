@@ -33,3 +33,4 @@
 0033-power-supply-reject-uncalibrated-UMP9620-temperature.patch
 0034-mmc-sdhci-sprd-Implement-SD-UHS-tuning.patch
 0035-mmc-sdhci-sprd-Fix-tuning-routine.patch
+0036-mmc-sdhci-sprd-Fix-power-sequence.patch
