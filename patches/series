@@ -1,2 +1,3 @@
 0001-spi-sprd-adi-import-F50-UMS9620-restart-support.patch
 0002-clk-sprd-support-UMS9620-using-the-F50-clock-port.patch
+0003-mfd-regulator-import-F50-UMP9620-GPU-supply-support.patch
