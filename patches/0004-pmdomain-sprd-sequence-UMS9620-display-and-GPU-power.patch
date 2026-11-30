@@ -1,0 +1,288 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 22:08:58 +0100
+Subject: [PATCH 04/81] pmdomain: sprd: sequence UMS9620 display and GPU power
+
+Sources: https://github.com/weikaizhi4/android_kernel_ums9620/blob/dfab7ff34200/drivers/soc/sprd/domain/sprd_vpu_pm_domain.c and https://github.com/TianWen6654/F50-sistation/tree/aff105fa3ed9f4b6add2e8d91ef1cf2d63cee92b/upstream/modules/mali/platform/qogirn6pro.
+
+Origin: derived (weikaizhi4/android_kernel_ums9620 @ dfab7ff34 & TianWen6654/F50-sistation @ aff105fa)
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+
+diff --git a/drivers/pmdomain/Kconfig b/drivers/pmdomain/Kconfig
+index 23076ae90..b8b905ee1 100644
+--- a/drivers/pmdomain/Kconfig
++++ b/drivers/pmdomain/Kconfig
+@@ -21,4 +21,10 @@ source "drivers/pmdomain/thead/Kconfig"
+ source "drivers/pmdomain/ti/Kconfig"
+ source "drivers/pmdomain/xilinx/Kconfig"
+ 
++config SPRD_UMS9620_GFX_PD
++	bool "Unisoc UMS9620 graphics power domains"
++	depends on ARCH_SPRD && PM && OF && REGULATOR && RESET_CONTROLLER
++	select PM_GENERIC_DOMAINS
++	select MFD_SYSCON
++
+ endmenu
+diff --git a/drivers/pmdomain/Makefile b/drivers/pmdomain/Makefile
+index ebc802f13..edfb6fa87 100644
+--- a/drivers/pmdomain/Makefile
++++ b/drivers/pmdomain/Makefile
+@@ -19,3 +19,4 @@ obj-y					+= thead/
+ obj-y					+= ti/
+ obj-y					+= xilinx/
+ obj-y					+= core.o governor.o
++obj-$(CONFIG_SPRD_UMS9620_GFX_PD) += sprd/
+diff --git a/drivers/pmdomain/sprd/Makefile b/drivers/pmdomain/sprd/Makefile
+new file mode 100644
+index 000000000..665919c68
+--- /dev/null
++++ b/drivers/pmdomain/sprd/Makefile
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0-only
++obj-y += ums9620-gfx.o
+diff --git a/drivers/pmdomain/sprd/ums9620-gfx.c b/drivers/pmdomain/sprd/ums9620-gfx.c
+new file mode 100644
+index 000000000..48810fd9a
+--- /dev/null
++++ b/drivers/pmdomain/sprd/ums9620-gfx.c
+@@ -0,0 +1,240 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * UMS9620 graphics power sequencing.
++ * Register layout and order from Unisoc sprd_vpu_pm_domain.c and the
++ * qogirn6pro Mali platform glue in the F50 port.
++ */
++#include <linux/bitfield.h>
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/mfd/syscon.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/pm_domain.h>
++#include <linux/regmap.h>
++#include <linux/regulator/consumer.h>
++#include <linux/reset.h>
++
++#define PMU_VPU_CFG		0x308
++#define PMU_VPU_STATE		0x510
++#define VPU_STATE_MASK		GENMASK(28, 24)
++#define PMU_PIXELPLL_CFG	0xa5c
++#define AON_VPU_EN		BIT(21)
++#define PMU_AUTO_SHUTDOWN	BIT(24)
++#define PMU_FORCE_SHUTDOWN	BIT(25)
++
++#define PMU_GPU_CFG		0x2c4
++#define PMU_GPU_STATE		0x500
++#define GPU_STATE_MASK		GENMASK(20, 16)
++#define PMU_GPLL_CFG		0xa20
++#define GPLL_FORCE_ON		BIT(0)
++#define GPLL_FORCE_OFF		BIT(1)
++#define GPU_CORE_GATE		BIT(2)
++#define GPU_DVFS_INDEX		0x794
++#define GPU_DVFS_FREQ_UPDATE	0x9ac
++
++struct ums9620_gfx_domain {
++	struct generic_pm_domain pd;
++	struct device *dev;
++	struct regmap *pmu;
++	struct regmap *apb;
++	struct regmap *dvfs;
++	struct clk *bus;
++	struct regulator *supply;
++	struct reset_control *reset;
++};
++
++static int ums9620_vpu_on(struct generic_pm_domain *pd)
++{
++	struct ums9620_gfx_domain *vpu = container_of(pd, typeof(*vpu), pd);
++	unsigned int state;
++	int ret;
++
++	ret = regmap_clear_bits(vpu->pmu, PMU_VPU_CFG,
++				PMU_AUTO_SHUTDOWN | PMU_FORCE_SHUTDOWN);
++	if (ret)
++		return ret;
++
++	ret = regmap_read_poll_timeout(vpu->pmu, PMU_VPU_STATE, state,
++				       !(state & VPU_STATE_MASK), 100, 100000);
++	if (ret)
++		return dev_err_probe(vpu->dev, ret, "VPU power-on timeout\n");
++
++	ret = regmap_set_bits(vpu->pmu, PMU_PIXELPLL_CFG, BIT(2));
++	if (ret)
++		return ret;
++
++	return regmap_set_bits(vpu->apb, 0, AON_VPU_EN);
++}
++
++static int ums9620_gpu_off(struct generic_pm_domain *pd)
++{
++	struct ums9620_gfx_domain *gpu = container_of(pd, typeof(*gpu), pd);
++	int ret;
++
++	ret = regmap_clear_bits(gpu->apb, 0, GPU_CORE_GATE);
++	if (ret)
++		return ret;
++
++	ret = regmap_set_bits(gpu->pmu, PMU_GPU_CFG, PMU_FORCE_SHUTDOWN);
++	if (ret) {
++		regmap_set_bits(gpu->apb, 0, GPU_CORE_GATE);
++		return ret;
++	}
++
++	udelay(50);
++	regmap_update_bits(gpu->pmu, PMU_GPLL_CFG,
++			   GPLL_FORCE_ON | GPLL_FORCE_OFF, GPLL_FORCE_OFF);
++	clk_disable_unprepare(gpu->bus);
++	regulator_disable(gpu->supply);
++
++	return 0;
++}
++
++static int ums9620_gpu_on(struct generic_pm_domain *pd)
++{
++	struct ums9620_gfx_domain *gpu = container_of(pd, typeof(*gpu), pd);
++	unsigned int state;
++	int ret;
++
++	ret = regulator_enable(gpu->supply);
++	if (ret)
++		return ret;
++
++	ret = clk_prepare_enable(gpu->bus);
++	if (ret)
++		goto disable_supply;
++
++	ret = regmap_clear_bits(gpu->pmu, PMU_GPLL_CFG, GPLL_FORCE_OFF);
++	if (ret)
++		goto power_off;
++	udelay(100);
++
++	ret = regmap_set_bits(gpu->pmu, PMU_GPLL_CFG, GPLL_FORCE_ON);
++	if (ret)
++		goto power_off;
++	udelay(150);
++
++	ret = regmap_clear_bits(gpu->pmu, PMU_GPU_CFG, PMU_FORCE_SHUTDOWN);
++	if (ret)
++		goto power_off;
++
++	ret = reset_control_assert(gpu->reset);
++	if (ret)
++		goto power_off;
++	udelay(10);
++
++	ret = reset_control_deassert(gpu->reset);
++	if (ret)
++		goto power_off;
++	usleep_range(300, 400);
++
++	ret = regmap_read_poll_timeout(gpu->pmu, PMU_GPU_STATE, state,
++				       !(state & GPU_STATE_MASK), 50, 10000);
++	if (ret)
++		goto power_off;
++
++	ret = regmap_set_bits(gpu->apb, 0, GPU_CORE_GATE);
++	if (ret)
++		goto power_off;
++	usleep_range(400, 500);
++
++	ret = regmap_update_bits(gpu->dvfs, GPU_DVFS_FREQ_UPDATE, GENMASK(1, 0), BIT(0));
++	if (ret)
++		goto power_off;
++
++	/* Vendor index 0 selects the 26 MHz reference clock. */
++	ret = regmap_update_bits(gpu->dvfs, GPU_DVFS_INDEX, GENMASK(2, 0), 0);
++	if (ret)
++		goto power_off;
++	usleep_range(200, 300);
++
++	return 0;
++
++power_off:
++	ums9620_gpu_off(pd);
++	return dev_err_probe(gpu->dev, ret, "GPU power-on sequence failed\n");
++disable_supply:
++	regulator_disable(gpu->supply);
++	return ret;
++}
++
++static int ums9620_gfx_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct ums9620_gfx_domain *domain;
++	bool gpu = of_device_is_compatible(dev->of_node, "sprd,ums9620-gpu-pd");
++	int ret;
++
++	domain = devm_kzalloc(dev, sizeof(*domain), GFP_KERNEL);
++	if (!domain)
++		return -ENOMEM;
++	domain->dev = dev;
++
++	domain->pmu = syscon_regmap_lookup_by_phandle(dev->of_node, "sprd,pmu");
++	if (IS_ERR(domain->pmu))
++		return PTR_ERR(domain->pmu);
++
++	domain->apb = syscon_regmap_lookup_by_phandle(dev->of_node, "sprd,apb");
++	if (IS_ERR(domain->apb))
++		return PTR_ERR(domain->apb);
++
++	if (gpu) {
++		domain->dvfs = syscon_regmap_lookup_by_phandle(dev->of_node, "sprd,dvfs");
++		if (IS_ERR(domain->dvfs))
++			return PTR_ERR(domain->dvfs);
++
++		domain->bus = devm_clk_get(dev, NULL);
++		if (IS_ERR(domain->bus))
++			return dev_err_probe(dev, PTR_ERR(domain->bus), "GPU bus clock\n");
++
++		domain->supply = devm_regulator_get(dev, "gpu");
++		if (IS_ERR(domain->supply))
++			return dev_err_probe(dev, PTR_ERR(domain->supply), "GPU supply\n");
++
++		domain->reset = devm_reset_control_get_exclusive(dev, NULL);
++		if (IS_ERR(domain->reset))
++			return dev_err_probe(dev, PTR_ERR(domain->reset), "GPU reset\n");
++
++		domain->pd.name = "ums9620-gpu";
++		domain->pd.power_on = ums9620_gpu_on;
++		domain->pd.power_off = ums9620_gpu_off;
++	} else {
++		domain->pd.name = "vpu_pd_top";
++		/* Keep the display clock controllers accessible for bring-up. */
++		domain->pd.flags = GENPD_FLAG_ALWAYS_ON;
++		ret = ums9620_vpu_on(&domain->pd);
++		if (ret)
++			return ret;
++	}
++
++	ret = pm_genpd_init(&domain->pd, NULL, gpu);
++	if (ret)
++		return ret;
++
++	ret = of_genpd_add_provider_simple(dev->of_node, &domain->pd);
++	if (ret) {
++		pm_genpd_remove(&domain->pd);
++		return ret;
++	}
++
++	dev_info(dev, "registered %s power domain\n", domain->pd.name);
++	return 0;
++}
++
++static const struct of_device_id ums9620_gfx_of_match[] = {
++	{ .compatible = "sprd,ums9620-vpu-pd" },
++	{ .compatible = "sprd,ums9620-gpu-pd" },
++	{ }
++};
++
++static struct platform_driver ums9620_gfx_driver = {
++	.probe = ums9620_gfx_probe,
++	.driver = {
++		.name = "ums9620-gfx-pd",
++		.of_match_table = ums9620_gfx_of_match,
++		.suppress_bind_attrs = true,
++	},
++};
++builtin_platform_driver(ums9620_gfx_driver);
