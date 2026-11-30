@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 12:19:31 +0100
+Subject: [PATCH 42/81] Bluetooth: btsprdsdio: take a fixed BD address from a
+ module parameter
+
+The Anbernic RG556 boots on its stock vendor DTB: the sprd-mtty node has no
+local-bd-address and no efuse UID cells (mainline has no UMS9620 efuse
+driver either), so the driver fell back to a new random address on every
+boot and paired game pads had to be paired again. Accept "bdaddr=" as a
+module parameter, used only when the DT gives no address; userspace derives
+it once from /etc/machine-id.
+
+Origin: ours (pocket-ui RG556 Bluetooth bring-up)
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+
+diff --git a/drivers/bluetooth/btsprd_hci.c b/drivers/bluetooth/btsprd_hci.c
+index 68a7f7414..39b29aba9 100644
+--- a/drivers/bluetooth/btsprd_hci.c
++++ b/drivers/bluetooth/btsprd_hci.c
+@@ -234,11 +234,45 @@ static int btsprdsdio_close(struct hci_dev *hdev)
+ 	return 0;
+ }
+ 
++/*
++ * Boards whose DT has neither local-bd-address nor the efuse UID cells (the
++ * Anbernic RG556 runs on its stock vendor DTB, which has neither) would get a
++ * new random address on every boot, and every paired device would have to be
++ * paired again. Userspace can hand in a fixed address instead, e.g. one
++ * derived from /etc/machine-id: "options btsprdsdio bdaddr=aa:bb:cc:dd:ee:ff"
++ * (written most significant byte first, as bluetoothctl prints it). Built
++ * in, write /sys/module/btsprdsdio/parameters/bdaddr before the first power
++ * on: set_bdaddr() runs at every power on (NON_PERSISTENT_SETUP) and takes
++ * the parameter from there.
++ */
++static char *bdaddr;
++module_param(bdaddr, charp, 0644);
++MODULE_PARM_DESC(bdaddr, "BD address to use when the DT provides none (aa:bb:cc:dd:ee:ff)");
++
++static bool btsprdsdio_param_bdaddr(bdaddr_t *ba)
++{
++	u8 b[6];
++
++	if (!bdaddr || sscanf(bdaddr, "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx",
++			      &b[5], &b[4], &b[3], &b[2], &b[1], &b[0]) != 6)
++		return false;
++	memcpy(ba->b, b, sizeof(b));
++	return bacmp(ba, BDADDR_ANY) != 0;
++}
++
+ static int btsprdsdio_set_bdaddr(struct hci_dev *hdev, const bdaddr_t *bdaddr)
+ {
+ 	const u8 enable_cmd[] = { 0, 9, 1 };
+ 	struct btsprdsdio *bts = hci_get_drvdata(hdev);
+ 	struct sk_buff *skb;
++	bdaddr_t param;
++
++	/* a bdaddr= written after the probe wins over the probe-time address */
++	if (btsprdsdio_param_bdaddr(&param) && bacmp(&param, bdaddr)) {
++		bt_dev_info(hdev, "using the BD address from the bdaddr parameter");
++		bacpy(&hdev->public_addr, &param);
++		bdaddr = &hdev->public_addr;
++	}
+ 
+ 	/* This must always be the first command sent to the controller in
+ 	 * order to actually initialize the BDADDR, so all initialization is
+@@ -392,6 +426,12 @@ static int btsprdsdio_setup_bdaddr(struct hci_dev *hdev, struct device *dev)
+ 		return 0;
+ 	}
+ 
++	if (btsprdsdio_param_bdaddr(&ba)) {
++		bt_dev_info(hdev, "using the BD address from the bdaddr parameter");
++		bacpy(&hdev->public_addr, &ba);
++		return 0;
++	}
++
+ 	ret = btsprdsdio_read_uid(dev, uid);
+ 	if (ret == -EPROBE_DEFER)
+ 		return ret;
