@@ -70,3 +70,4 @@
 0070-cpuidle-psci-add-disable_cluster-boot-param-to-skip-.patch
 0071-power-supply-aw32257-clear-the-OTG-pin-override-at-s.patch
 0072-spi-sprd-adi-keep-PMIC-WDT-armed-through-shutdown-ve.patch
+0073-wifi-sc23xx-fire-and-forget-disable-firmware-roaming.patch
