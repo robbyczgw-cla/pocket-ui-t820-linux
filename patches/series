@@ -58,3 +58,4 @@
 0058-arm64-make-the-RG556-framebuffer-diagnostics-optiona.patch
 0059-wifi-sc23xx-report-signal-and-bitrate-via-get_statio.patch
 0060-wifi-sc23xx-sdio-drop-queued-TCP-ACKs-that-a-newer-A.patch
+0061-drm-sprd-synchronize-RG556-LK-flips-and-validate-the.patch

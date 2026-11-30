@@ -1,0 +1,176 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 00:15:11 +0100
+Subject: [PATCH 61/81] drm: sprd: synchronize RG556 LK flips and validate the
+ DSI FIFO
+
+Based on: W202DS 82cb17b w202_r6p0_main.c (vblank ref and flip wait), Unisoc Vendor 5.4 dpu_r6p0.c (mask errors until next flip and black background), verifying inherited DSI reset and video mode. Read DPI timing for diagnostics; leave clocks, IOMMU and DSI mode untouched.
+Origin: derived (Yeamika/w202ds-linux @ 82cb17b (w202_r6p0_main.c) & weikaizhi4/android_kernel_ums9620 (dpu_r6p0.c))
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+
+diff --git a/drivers/gpu/drm/sprd/rg556_lk_display.c b/drivers/gpu/drm/sprd/rg556_lk_display.c
+index 5e22a8f56..b09d23154 100644
+--- a/drivers/gpu/drm/sprd/rg556_lk_display.c
++++ b/drivers/gpu/drm/sprd/rg556_lk_display.c
+@@ -40,6 +40,7 @@
+ #include <video/videomode.h>
+ 
+ #include <drm/clients/drm_client_setup.h>
++#include <drm/drm_atomic.h>
+ #include <drm/drm_atomic_helper.h>
+ #include <drm/drm_connector.h>
+ #include <drm/drm_drv.h>
+@@ -68,10 +69,13 @@
+ #define DPU_VERSION		0x00
+ #define DPU_CTRL		0x08
+ #define DPU_LATCH		BIT(4)		/* layer shadow update, IRQ 18 when done */
++#define DPU_BG_COLOR		0x24
+ #define DPU_LAYER_ENABLE	0x2c
+ #define DPU_INT_EN		0x250
+ #define DPU_INT_CLR		0x254
+ #define DPU_INT_STS		0x258
++#define DPU_DPI_H_TIMING	0x264
++#define DPU_DPI_V_TIMING	0x268
+ #define DPU_INT_VSYNC		BIT(4)
+ #define DPU_INT_LAY_DONE	BIT(18)
+ #define DPU_INT_ERRORS		(BIT(2) | BIT(6) | BIT(7) | BIT(8))
+@@ -88,6 +92,9 @@
+ #define LAY_RGB565		(4u << 4)
+ 
+ /* DSI0 host (generic packets) */
++#define DSI_VERSION		0x00
++#define DSI_SOFT_RESET		0x04
++#define DSI_MODE_CFG		0x18
+ #define DSI_GEN_HDR		0x6c
+ #define DSI_CMD_MODE_STATUS	0x98
+ #define DSI_GEN_WDATA_EMPTY	BIT(3)
+@@ -111,6 +118,8 @@ struct rg556_lk {
+ 	u8 levels[256];		/* brightness -> DCS 0x51 value, stock DT oled-backlight */
+ 	struct mutex hw_lock;	/* layer registers, latch, DSI generic FIFO */
+ 	struct completion latched;
++	spinlock_t irq_lock;
++	bool dsi_checked;
+ 	bool on;
+ 	int irq;
+ 	u64 vsyncs, latches, timeouts, errors;
+@@ -130,6 +139,13 @@ static irqreturn_t rg556_lk_irq(int irq, void *data)
+ 		return IRQ_NONE;
+ 	writel(status, lk->dpu + DPU_INT_CLR);
+ 	if (status & DPU_INT_ERRORS) {
++		unsigned long flags;
++		u32 enable;
++
++		spin_lock_irqsave(&lk->irq_lock, flags);
++		enable = readl(lk->dpu + DPU_INT_EN);
++		writel(enable & ~DPU_INT_ERRORS, lk->dpu + DPU_INT_EN);
++		spin_unlock_irqrestore(&lk->irq_lock, flags);
+ 		lk->errors++;
+ 		drm_err_ratelimited(&lk->drm, "DPU error IRQ %08x\n", status);
+ 	}
+@@ -169,8 +185,18 @@ static int rg556_lk_dsi_wait(struct rg556_lk *lk, u32 mask)
+ /* Generic short write with two parameters (data type 0x23), as the stock DT's brightness table sends it. */
+ static int rg556_lk_dsi_short2(struct rg556_lk *lk, u8 p0, u8 p1)
+ {
++	u32 version;
+ 	int ret;
+ 
++	if (!lk->dsi_checked) {
++		version = readl(lk->dsi + DSI_VERSION);
++		if (!version || version == ~0u ||
++		    !(readl(lk->dsi + DSI_SOFT_RESET) & BIT(0)) ||
++		    (readl(lk->dsi + DSI_MODE_CFG) & BIT(0)))
++			return -EHOSTDOWN;
++		lk->dsi_checked = true;
++	}
++
+ 	lockdep_assert_held(&lk->hw_lock);
+ 	ret = rg556_lk_dsi_wait(lk, DSI_GEN_CMD_EMPTY | DSI_GEN_WDATA_EMPTY);
+ 	if (ret)
+@@ -263,11 +289,18 @@ static void rg556_lk_update(struct drm_simple_display_pipe *pipe, struct drm_pla
+ 	struct drm_plane_state *state = pipe->plane.state;
+ 	struct drm_framebuffer *fb = state->fb;
+ 	struct drm_gem_dma_object *obj;
++	unsigned long flags;
++	bool vblank_ref = false;
+ 
+ 	if (fb && lk->on && state->visible) {
+ 		obj = drm_fb_dma_get_gem_obj(fb, 0);
+ 		if (!WARN_ON_ONCE(!obj || upper_32_bits(obj->dma_addr))) {
++			vblank_ref = drm_crtc_vblank_get(&pipe->crtc) == 0;
+ 			mutex_lock(&lk->hw_lock);
++			spin_lock_irqsave(&lk->irq_lock, flags);
++			writel(readl(lk->dpu + DPU_INT_EN) | DPU_INT_ERRORS,
++			       lk->dpu + DPU_INT_EN);
++			spin_unlock_irqrestore(&lk->irq_lock, flags);
+ 			rg556_lk_write_layer0(lk, fb, lower_32_bits(obj->dma_addr));
+ 			rg556_lk_latch(lk);
+ 			mutex_unlock(&lk->hw_lock);
+@@ -275,6 +308,8 @@ static void rg556_lk_update(struct drm_simple_display_pipe *pipe, struct drm_pla
+ 	}
+ 	/* The latch is the frame boundary (W202DS: report it instead of waiting one more vblank). */
+ 	rg556_lk_send_event(&pipe->crtc);
++	if (vblank_ref)
++		drm_crtc_vblank_put(&pipe->crtc);
+ }
+ 
+ static void rg556_lk_enable(struct drm_simple_display_pipe *pipe, struct drm_crtc_state *crtc,
+@@ -295,6 +330,7 @@ static void rg556_lk_disable(struct drm_simple_display_pipe *pipe)
+ 	backlight_disable(lk->bl);
+ 	mutex_lock(&lk->hw_lock);
+ 	lk->on = false;
++	writel(0, lk->dpu + DPU_BG_COLOR);
+ 	writel(0, lk->dpu + DPU_LAYER_ENABLE);	/* DPU background: black on the OLED */
+ 	rg556_lk_latch(lk);
+ 	mutex_unlock(&lk->hw_lock);
+@@ -364,6 +400,24 @@ static const struct drm_mode_config_funcs rg556_lk_mode_config_funcs = {
+ 	.atomic_commit = drm_atomic_helper_commit,
+ };
+ 
++/* Like W202DS, the latch completes the event for this flip. */
++static void rg556_lk_commit_tail(struct drm_atomic_state *state)
++{
++	struct drm_device *drm = state->dev;
++
++	drm_atomic_helper_commit_modeset_disables(drm, state);
++	drm_atomic_helper_commit_planes(drm, state, 0);
++	drm_atomic_helper_commit_modeset_enables(drm, state);
++	drm_atomic_helper_fake_vblank(state);
++	drm_atomic_helper_commit_hw_done(state);
++	drm_atomic_helper_wait_for_flip_done(drm, state);
++	drm_atomic_helper_cleanup_planes(drm, state);
++}
++
++static const struct drm_mode_config_helper_funcs rg556_lk_mode_config_helpers = {
++	.atomic_commit_tail = rg556_lk_commit_tail,
++};
++
+ DEFINE_DRM_GEM_DMA_FOPS(rg556_lk_fops);
+ 
+ static const struct drm_driver rg556_lk_driver = {
+@@ -462,6 +516,7 @@ static int rg556_lk_probe(struct platform_device *pdev)
+ 		goto out_nodes;
+ 	}
+ 	mutex_init(&lk->hw_lock);
++	spin_lock_init(&lk->irq_lock);
+ 	init_completion(&lk->latched);
+ 
+ 	lk->dpu = devm_of_iomap(&pdev->dev, dpu_np, 0, NULL);
+@@ -479,6 +534,10 @@ static int rg556_lk_probe(struct platform_device *pdev)
+ 	drm_info(&lk->drm, "LK layer0 addr %08x size %08x pitch %u ctrl %08x, layers on %08x\n",
+ 		 readl(lk->dpu + LAY_ADDR), readl(lk->dpu + LAY_DST_SIZE), readl(lk->dpu + LAY_PITCH),
+ 		 readl(lk->dpu + LAY_CTRL), lay);
++	drm_info(&lk->drm, "LK DPI timing H=%08x V=%08x background=%08x\n",
++		 readl(lk->dpu + DPU_DPI_H_TIMING),
++		 readl(lk->dpu + DPU_DPI_V_TIMING),
++		 readl(lk->dpu + DPU_BG_COLOR));
+ 	if (!(lay & BIT(0))) {
+ 		dev_err(&pdev->dev, "LK left layer 0 off: no running picture to take over\n");
+ 		ret = -ENODEV;
+@@ -508,6 +567,7 @@ static int rg556_lk_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		goto out_nodes;
+ 	lk->drm.mode_config.funcs = &rg556_lk_mode_config_funcs;
++	lk->drm.mode_config.helper_private = &rg556_lk_mode_config_helpers;
+ 	lk->drm.mode_config.min_width = 0;
+ 	lk->drm.mode_config.min_height = 0;
+ 	lk->drm.mode_config.max_width = 4096;
