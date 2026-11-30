@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 16:58:47 +0100
+Subject: [PATCH 69/81] hwmon: pwm-fan: disable enable GPIO and regulator
+ across system suspend
+
+Match the stock RG556 pwm-fan.ko suspend path: when suspending, drive
+enable-gpios low (GPIO 121 on RG556) and disable the fan regulator
+regardless of pwm1_enable mode or prior ctx->enabled state, preventing
+the inverted PWM fan from running or drawing boost current in freeze.
+Restore the prior PWM duty or enable_mode supply state on resume.
+
+Origin: ours (pocket-ui RG556 PWM fan suspend fix)
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+
+diff --git a/drivers/hwmon/pwm-fan.c b/drivers/hwmon/pwm-fan.c
+index 61693ab7d..a87221bd3 100644
+--- a/drivers/hwmon/pwm-fan.c
++++ b/drivers/hwmon/pwm-fan.c
+@@ -190,8 +190,10 @@ static int pwm_fan_power_off(struct pwm_fan_ctx *ctx, bool force_disable)
+ 				    state,
+ 				    &enable_regulator);
+ 
+-	if (force_disable)
++	if (force_disable) {
+ 		state->enabled = false;
++		enable_regulator = false;
++	}
+ 	state->duty_cycle = 0;
+ 	ret = pwm_apply_might_sleep(ctx->pwm, state);
+ 	if (ret) {
+@@ -731,15 +733,36 @@ static void pwm_fan_shutdown(struct platform_device *pdev)
+ static int pwm_fan_suspend(struct device *dev)
+ {
+ 	struct pwm_fan_ctx *ctx = dev_get_drvdata(dev);
++	int ret;
++
++	mutex_lock(&ctx->lock);
++	ret = pwm_fan_power_off(ctx, true);
++	if (!ret)
++		ret = pwm_fan_switch_power(ctx, false);
++	mutex_unlock(&ctx->lock);
+ 
+-	return pwm_fan_power_off(ctx, true);
++	return ret;
+ }
+ 
+ static int pwm_fan_resume(struct device *dev)
+ {
+ 	struct pwm_fan_ctx *ctx = dev_get_drvdata(dev);
++	int ret;
+ 
+-	return set_pwm(ctx, ctx->pwm_value);
++	mutex_lock(&ctx->lock);
++	if (ctx->pwm_value > 0) {
++		ret = __set_pwm(ctx, ctx->pwm_value);
++	} else {
++		bool enable_regulator = false;
++		struct pwm_state state = ctx->pwm_state;
++
++		pwm_fan_enable_mode_2_state(ctx->enable_mode, &state,
++					    &enable_regulator);
++		ret = pwm_fan_switch_power(ctx, enable_regulator);
++	}
++	mutex_unlock(&ctx->lock);
++
++	return ret;
+ }
+ 
+ static DEFINE_SIMPLE_DEV_PM_OPS(pwm_fan_pm, pwm_fan_suspend, pwm_fan_resume);
