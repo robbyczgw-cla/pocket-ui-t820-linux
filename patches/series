@@ -73,3 +73,4 @@
 0073-wifi-sc23xx-fire-and-forget-disable-firmware-roaming.patch
 0074-iio-adc-sc27xx-hold-UMP9620-26-MHz-vote-while-awake-.patch
 0075-power-supply-sc27xx-fgu-fall-back-to-nominal-resista.patch
+0076-spi-sprd-adi-serialize-ADI-accesses-add-terminal-sys.patch

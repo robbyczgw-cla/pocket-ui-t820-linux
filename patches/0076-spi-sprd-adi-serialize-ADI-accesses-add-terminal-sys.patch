@@ -1,0 +1,433 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 21:13:00 +0100
+Subject: [PATCH 76/81] spi: sprd-adi: serialize ADI accesses, add terminal
+ sys_off lock path and UMS9620 write_wait
+
+Serialize sprd_adi_read() and sprd_adi_write_impl() with a per-controller raw_spinlock_t so rg556_feed_fn() and direct watchdog/sys-off helpers cannot race concurrent SPI/regmap ADI transfers when no hwspinlock is supplied (UMS9620 / ADI r5p0 without read address readback).
+
+Restrict bounded lock trylock/bypass strictly to the terminal sys_off handlers (sprd_adi_restart_ums9620, sprd_adi_power_off_ums9620) via sadi->sys_off_owner, using a jiffies-free hwspin_trylock_irqsave() / raw_spin_trylock_irqsave() loop so normal callers never bypass locks and emergency/reboot paths cannot hang on stopped CPUs.
+
+Serialize multi-register PMIC watchdog load/rearm sequences and rg556_loop updates via rg556_wdg_mutex, fold sprd_adi_write_drain() under the same ADI lock, keep dev_err_ratelimited() outside raw_spinlock, and add stock UMS9620 sprd_adi_write_wait() (BIT_ARM_WR_FREQ = BIT(31) on REG_ADI_ARM_FIFO_STS, 2000 polls).
+
+Origin: derived (weikaizhi4/android_kernel_ums9620 @ dfab7ff34 (spi-sprd-adi write_wait) & pocket-ui ADI serialization)
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+
+diff --git a/drivers/spi/spi-sprd-adi.c b/drivers/spi/spi-sprd-adi.c
+index 3ee7f28bf..360a68938 100644
+--- a/drivers/spi/spi-sprd-adi.c
++++ b/drivers/spi/spi-sprd-adi.c
+@@ -10,12 +10,15 @@
+ #include <linux/io.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/reboot.h>
+-#include <linux/workqueue.h>
++#include <linux/sched.h>
+ #include <linux/spi/spi.h>
++#include <linux/spinlock.h>
+ #include <linux/sizes.h>
++#include <linux/workqueue.h>
+ 
+ /* Registers definitions for ADI controller */
+ #define REG_ADI_CTRL0			0x4
+@@ -47,6 +50,7 @@
+ #define RD_ADDR_MASK			GENMASK(30, 16)
+ 
+ /* Bits definitions for register REG_ADI_ARM_FIFO_STS */
++#define BIT_ARM_WR_FREQ			BIT(31)
+ #define BIT_FIFO_FULL			BIT(11)
+ #define BIT_FIFO_EMPTY			BIT(10)
+ 
+@@ -77,6 +81,7 @@
+ 
+ #define ADI_FIFO_DRAIN_TIMEOUT		1000
+ #define ADI_READ_TIMEOUT		2000
++#define ADI_WRITE_TIMEOUT		2000
+ 
+ /*
+  * Read back address from REG_ADI_RD_DATA bit[30:16] which maps to:
+@@ -156,6 +161,7 @@ struct sprd_adi_data {
+ 	u32 slave_offset;
+ 	u32 slave_addr_size;
+ 	int (*read_check)(u32 val, u32 reg);
++	int (*write_wait)(void __iomem *adi_base);
+ 	int (*restart)(struct sys_off_data *data);
+ 	/* PSCI SYSTEM_RESET (priority 129) hangs on some firmware; run before it */
+ 	int restart_prio;
+@@ -168,11 +174,75 @@ struct sprd_adi {
+ 	struct device		*dev;
+ 	void __iomem		*base;
+ 	struct hwspinlock	*hwlock;
++	raw_spinlock_t		lock;
++	struct task_struct	*sys_off_owner;
+ 	unsigned long		slave_vbase;
+ 	unsigned long		slave_pbase;
+ 	const struct sprd_adi_data *data;
+ };
+ 
++static int sprd_adi_lock(struct sprd_adi *sadi, unsigned long *hw_flags,
++			 unsigned long *sw_flags, bool *hw_locked,
++			 bool *sw_locked)
++{
++	bool terminal = (READ_ONCE(sadi->sys_off_owner) == current);
++	int ret;
++
++	*hw_locked = false;
++	*sw_locked = false;
++
++	if (!terminal) {
++		if (sadi->hwlock) {
++			ret = hwspin_lock_timeout_irqsave(sadi->hwlock,
++							  ADI_HWSPINLOCK_TIMEOUT,
++							  hw_flags);
++			if (ret) {
++				dev_err_ratelimited(sadi->dev, "get the hw lock failed\n");
++				return ret;
++			}
++			*hw_locked = true;
++		}
++		raw_spin_lock_irqsave(&sadi->lock, *sw_flags);
++		*sw_locked = true;
++		return 0;
++	}
++
++	/*
++	 * Terminal sys_off / emergency path: wait boundedly for any live CPU
++	 * to leave the ADI critical section (~tens of us), and only bypass
++	 * locks on this path if a wedged/stopped CPU still holds them.
++	 */
++	if (sadi->hwlock) {
++		for (ret = 0; ret < 1000; ret++) {
++			if (!hwspin_trylock_irqsave(sadi->hwlock, hw_flags)) {
++				*hw_locked = true;
++				break;
++			}
++			udelay(10);
++		}
++	}
++
++	for (ret = 0; ret < 1000; ret++) {
++		if (raw_spin_trylock_irqsave(&sadi->lock, *sw_flags)) {
++			*sw_locked = true;
++			return 0;
++		}
++		udelay(10);
++	}
++
++	return 0;
++}
++
++static void sprd_adi_unlock(struct sprd_adi *sadi, unsigned long hw_flags,
++			    unsigned long sw_flags, bool hw_locked,
++			    bool sw_locked)
++{
++	if (sw_locked)
++		raw_spin_unlock_irqrestore(&sadi->lock, sw_flags);
++	if (hw_locked)
++		hwspin_unlock_irqrestore(sadi->hwlock, &hw_flags);
++}
++
+ static int sprd_adi_check_addr(struct sprd_adi *sadi, u32 reg)
+ {
+ 	if (reg >= sadi->data->slave_addr_size) {
+@@ -198,14 +268,29 @@ static int sprd_adi_drain_fifo(struct sprd_adi *sadi)
+ 		cpu_relax();
+ 	} while (--timeout);
+ 
+-	if (timeout == 0) {
+-		dev_err(sadi->dev, "drain write fifo timeout\n");
++	if (timeout == 0)
+ 		return -EBUSY;
+-	}
+ 
+ 	return 0;
+ }
+ 
++static int sprd_adi_write_wait(void __iomem *adi_base)
++{
++	int write_timeout = ADI_WRITE_TIMEOUT;
++	u32 val;
++
++	do {
++		val = readl_relaxed(adi_base + REG_ADI_ARM_FIFO_STS);
++		if (!(val & BIT_ARM_WR_FREQ))
++			break;
++		cpu_relax();
++	} while (--write_timeout);
++
++	if (write_timeout == 0)
++		return -EBUSY;
++	return 0;
++}
++
+ static int sprd_adi_fifo_is_full(struct sprd_adi *sadi)
+ {
+ 	return readl_relaxed(sadi->base + REG_ADI_ARM_FIFO_STS) & BIT_FIFO_FULL;
+@@ -238,23 +323,18 @@ static int sprd_adi_read_check_r3(u32 val, u32 reg)
+ static int sprd_adi_read(struct sprd_adi *sadi, u32 reg, u32 *read_val)
+ {
+ 	int read_timeout = ADI_READ_TIMEOUT;
+-	unsigned long flags;
+-	u32 val;
++	unsigned long hw_flags = 0, sw_flags = 0;
++	bool hw_locked = false, sw_locked = false, timed_out = false;
++	u32 val = 0;
+ 	int ret = 0;
+ 
+-	if (sadi->hwlock) {
+-		ret = hwspin_lock_timeout_irqsave(sadi->hwlock,
+-						  ADI_HWSPINLOCK_TIMEOUT,
+-						  &flags);
+-		if (ret) {
+-			dev_err(sadi->dev, "get the hw lock failed\n");
+-			return ret;
+-		}
+-	}
+-
+ 	ret = sprd_adi_check_addr(sadi, reg);
+ 	if (ret)
+-		goto out;
++		return ret;
++
++	ret = sprd_adi_lock(sadi, &hw_flags, &sw_flags, &hw_locked, &sw_locked);
++	if (ret)
++		return ret;
+ 
+ 	/*
+ 	 * Set the slave address offset need to read into RD_CMD register,
+@@ -277,9 +357,15 @@ static int sprd_adi_read(struct sprd_adi *sadi, u32 reg, u32 *read_val)
+ 	} while (--read_timeout);
+ 
+ 	if (read_timeout == 0) {
+-		dev_err(sadi->dev, "ADI read timeout\n");
++		timed_out = true;
+ 		ret = -EBUSY;
+-		goto out;
++	}
++
++	sprd_adi_unlock(sadi, hw_flags, sw_flags, hw_locked, sw_locked);
++
++	if (timed_out) {
++		dev_err_ratelimited(sadi->dev, "ADI read timeout (reg=0x%x)\n", reg);
++		return ret;
+ 	}
+ 
+ 	/*
+@@ -291,40 +377,35 @@ static int sprd_adi_read(struct sprd_adi *sadi, u32 reg, u32 *read_val)
+ 	if (sadi->data->read_check) {
+ 		ret = sadi->data->read_check(val, reg);
+ 		if (ret < 0)
+-			goto out;
++			return ret;
+ 	}
+ 
+ 	*read_val = val & RD_VALUE_MASK;
+-
+-out:
+-	if (sadi->hwlock)
+-		hwspin_unlock_irqrestore(sadi->hwlock, &flags);
+-	return ret;
++	return 0;
+ }
+ 
+-static int sprd_adi_write(struct sprd_adi *sadi, u32 reg, u32 val)
++static int sprd_adi_write_impl(struct sprd_adi *sadi, u32 reg, u32 val,
++			       bool drain_after)
+ {
+ 	u32 timeout = ADI_FIFO_DRAIN_TIMEOUT;
+-	unsigned long flags;
++	unsigned long hw_flags = 0, sw_flags = 0;
++	bool hw_locked = false, sw_locked = false;
++	const char *err_msg = NULL;
+ 	int ret;
+ 
+-	if (sadi->hwlock) {
+-		ret = hwspin_lock_timeout_irqsave(sadi->hwlock,
+-						  ADI_HWSPINLOCK_TIMEOUT,
+-						  &flags);
+-		if (ret) {
+-			dev_err(sadi->dev, "get the hw lock failed\n");
+-			return ret;
+-		}
+-	}
+-
+ 	ret = sprd_adi_check_addr(sadi, reg);
+ 	if (ret)
+-		goto out;
++		return ret;
++
++	ret = sprd_adi_lock(sadi, &hw_flags, &sw_flags, &hw_locked, &sw_locked);
++	if (ret)
++		return ret;
+ 
+ 	ret = sprd_adi_drain_fifo(sadi);
+-	if (ret < 0)
++	if (ret < 0) {
++		err_msg = "drain write fifo timeout";
+ 		goto out;
++	}
+ 
+ 	/*
+ 	 * we should wait for write fifo is empty before writing data to PMIC
+@@ -341,16 +422,37 @@ static int sprd_adi_write(struct sprd_adi *sadi, u32 reg, u32 val)
+ 	} while (--timeout);
+ 
+ 	if (timeout == 0) {
+-		dev_err(sadi->dev, "write fifo is full\n");
++		err_msg = "write fifo is full";
+ 		ret = -EBUSY;
++		goto out;
++	}
++
++	if (sadi->data->write_wait) {
++		ret = sadi->data->write_wait(sadi->base);
++		if (ret < 0) {
++			err_msg = "ADI write wait timeout";
++			goto out;
++		}
++	}
++
++	if (drain_after) {
++		ret = sprd_adi_drain_fifo(sadi);
++		if (ret < 0)
++			err_msg = "post-write fifo drain timeout";
+ 	}
+ 
+ out:
+-	if (sadi->hwlock)
+-		hwspin_unlock_irqrestore(sadi->hwlock, &flags);
++	sprd_adi_unlock(sadi, hw_flags, sw_flags, hw_locked, sw_locked);
++	if (err_msg)
++		dev_err_ratelimited(sadi->dev, "%s (reg=0x%x)\n", err_msg, reg);
+ 	return ret;
+ }
+ 
++static int sprd_adi_write(struct sprd_adi *sadi, u32 reg, u32 val)
++{
++	return sprd_adi_write_impl(sadi, reg, val, false);
++}
++
+ static int sprd_adi_transfer_one(struct spi_controller *ctlr,
+ 				 struct spi_device *spi_dev,
+ 				 struct spi_transfer *t)
+@@ -484,6 +586,7 @@ static int sprd_adi_restart_sc9860(struct sys_off_data *data)
+  */
+ static unsigned int rg556_loop;
+ static struct sprd_adi *rg556_sadi;
++static DEFINE_MUTEX(rg556_wdg_mutex);
+ static int __init rg556_loop_setup(char *s)
+ {
+ 	return kstrtouint(s, 0, &rg556_loop) == 0;
+@@ -496,11 +599,7 @@ __setup("rg556.loop=", rg556_loop_setup);
+ 
+ static int sprd_adi_write_drain(struct sprd_adi *sadi, u32 reg, u32 val)
+ {
+-	int ret = sprd_adi_write(sadi, reg, val);
+-
+-	if (ret)
+-		return ret;
+-	return sprd_adi_drain_fifo(sadi);
++	return sprd_adi_write_impl(sadi, reg, val, true);
+ }
+ 
+ static int rg556_set_rst_mode(struct sprd_adi *sadi, u32 mode)
+@@ -650,10 +749,12 @@ static int sprd_adi_do_soft_reset_ums9620(struct sprd_adi *sadi, u32 reboot_mode
+ static int sprd_adi_restart_ums9620(struct sys_off_data *data)
+ {
+ 	struct sprd_adi *sadi = data->cb_data;
++	struct task_struct *prev_owner = READ_ONCE(sadi->sys_off_owner);
+ 	u32 reboot_mode = HWRST_STATUS_NORMAL;
+ 	u32 ctrl = 0;
+ 	int ret, rearm_ret;
+ 
++	WRITE_ONCE(sadi->sys_off_owner, current);
+ 	if (data->cmd && !strncmp(data->cmd, "recovery", 8))
+ 		reboot_mode = HWRST_STATUS_RECOVERY;
+ 	else if (data->cmd && !strncmp(data->cmd, "panic", 5))
+@@ -673,6 +774,7 @@ static int sprd_adi_restart_ums9620(struct sys_off_data *data)
+ 			dev_emerg(sadi->dev, "UMP9620 restart recovery WDT armed 15 s NORMAL (ctrl 0x%x)\n",
+ 				  ctrl);
+ 	}
++	WRITE_ONCE(sadi->sys_off_owner, prev_owner);
+ 	/* Do not fall through to PSCI SYSTEM_RESET, which hangs on this firmware. */
+ 	return NOTIFY_STOP;
+ }
+@@ -687,9 +789,12 @@ static int sprd_adi_restart_ums9620(struct sys_off_data *data)
+ static int sprd_adi_power_off_ums9620(struct sys_off_data *data)
+ {
+ 	struct sprd_adi *sadi = data->cb_data;
++	struct task_struct *prev_owner = READ_ONCE(sadi->sys_off_owner);
+ 	u32 val, ctrl = 0;
+ 	int ret, rearm_ret, rst_ret;
+ 
++	WRITE_ONCE(sadi->sys_off_owner, current);
++
+ 	/*
+ 	 * Match vendor sc27xx-poweroff.ko order while WDT is still armed:
+ 	 * clear LDO_XTL_EN (BIT(2)), then SLP_LDO_PD_EN (BIT(0)), then verify.
+@@ -747,6 +852,7 @@ static int sprd_adi_power_off_ums9620(struct sys_off_data *data)
+ 	dev_emerg(sadi->dev,
+ 		  "UMP9620 fallback NORMAL restart failed (err %d); blocking PSCI SYSTEM_OFF\n",
+ 		  rst_ret);
++	WRITE_ONCE(sadi->sys_off_owner, prev_owner);
+ 	return NOTIFY_STOP;
+ }
+ 
+@@ -763,7 +869,9 @@ static void rg556_feed_fn(struct work_struct *w)
+ 	/* after rg556_loop_off the feeder keeps going with LK's 300 s (rg556_loop is 0 then) */
+ 	if (!rg556_sadi)
+ 		return;
++	mutex_lock(&rg556_wdg_mutex);
+ 	ret = rg556_wdg_load(rg556_sadi, rg556_loop ?: 300);
++	mutex_unlock(&rg556_wdg_mutex);
+ 	if (ret)
+ 		dev_warn_ratelimited(rg556_sadi->dev,
+ 				     "rg556 loop: PMIC watchdog feed failed: %d\n", ret);
+@@ -797,12 +905,15 @@ static int rg556_loop_off_set(const char *val, const struct kernel_param *kp)
+ 
+ 	if (!rg556_sadi)	/* any write: NORMAL next start + reload 300 s (also usable as a watchdog feed) */
+ 		return 0;
++	mutex_lock(&rg556_wdg_mutex);
+ 	ret = rg556_wdg_rearm(rg556_sadi, 300, &ctrl);
++	if (!ret)
++		rg556_loop = 0;
++	mutex_unlock(&rg556_wdg_mutex);
+ 	if (ret) {
+ 		dev_err(rg556_sadi->dev, "rg556 loop: failed to switch to 300 s NORMAL: %d\n", ret);
+ 		return ret;
+ 	}
+-	rg556_loop = 0;
+ 	pr_info("rg556 loop: off (next start NORMAL, PMIC watchdog 300 s, ctrl 0x%x, still fed every 30 s)\n",
+ 		ctrl);
+ 	return 0;
+@@ -901,8 +1012,10 @@ static void sprd_adi_shutdown(struct platform_device *pdev)
+ 	if (!sadi || sadi != rg556_sadi)
+ 		return;
+ 	cancel_delayed_work_sync(&rg556_feed);
++	mutex_lock(&rg556_wdg_mutex);
+ 	secs = (system_state == SYSTEM_RESTART) ? 300 : (rg556_loop ?: 90);
+ 	ret = rg556_wdg_rearm(sadi, secs, &ctrl);
++	mutex_unlock(&rg556_wdg_mutex);
+ 	if (ret)
+ 		dev_err(&pdev->dev,
+ 			"rg556 shutdown: failed to keep PMIC watchdog armed (state=%d, %u s): %d (ctrl 0x%x)\n",
+@@ -1008,6 +1121,7 @@ static int sprd_adi_probe(struct platform_device *pdev)
+ 	sadi->ctlr = ctlr;
+ 	sadi->dev = &pdev->dev;
+ 	sadi->data = data;
++	raw_spin_lock_init(&sadi->lock);
+ 	ret = of_hwspin_lock_get_id(np, 0);
+ 	if (ret > 0 || (IS_ENABLED(CONFIG_HWSPINLOCK) && ret == 0)) {
+ 		sadi->hwlock =
+@@ -1096,6 +1210,7 @@ static struct sprd_adi_data ums512_data = {
+ static struct sprd_adi_data ums9620_data = {
+ 	.slave_offset = ADI_15BIT_SLAVE_OFFSET,
+ 	.slave_addr_size = ADI_15BIT_SLAVE_ADDR_SIZE,
++	.write_wait = sprd_adi_write_wait,
+ 	.restart = sprd_adi_restart_ums9620,
+ 	.restart_prio = SYS_OFF_PRIO_HIGH,
+ 	.power_off = sprd_adi_power_off_ums9620,
