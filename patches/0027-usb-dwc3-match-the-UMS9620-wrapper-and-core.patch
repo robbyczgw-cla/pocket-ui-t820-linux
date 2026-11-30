@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 00:25:25 +0100
+Subject: [PATCH 27/81] usb: dwc3: match the UMS9620 wrapper and core
+
+Use the two vendor DT matches from F50-sistation aff105fa3ed9f4b6add2e8d91ef1cf2d63cee92b, upstream/port/install.py, with mainline OF-simple glue and DWC3 core.
+
+Origin: ported (TianWen6654/F50-sistation @ aff105fa (UMS9620 DWC3 DT matches))
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+
+diff --git a/drivers/usb/dwc3/core.c b/drivers/usb/dwc3/core.c
+index f0a9bb575..41a91ecd7 100644
+--- a/drivers/usb/dwc3/core.c
++++ b/drivers/usb/dwc3/core.c
+@@ -2821,6 +2821,9 @@ static const struct of_device_id of_dwc3_match[] = {
+ 	{
+ 		.compatible = "synopsys,dwc3"
+ 	},
++	{
++		.compatible = "snps,sprd-dwc3"
++	},
+ 	{ },
+ };
+ MODULE_DEVICE_TABLE(of, of_dwc3_match);
+diff --git a/drivers/usb/dwc3/dwc3-of-simple.c b/drivers/usb/dwc3/dwc3-of-simple.c
+index c11614333..a9c0a4bdd 100644
+--- a/drivers/usb/dwc3/dwc3-of-simple.c
++++ b/drivers/usb/dwc3/dwc3-of-simple.c
+@@ -171,6 +171,7 @@ static const struct dev_pm_ops dwc3_of_simple_dev_pm_ops = {
+ static const struct of_device_id of_dwc3_simple_match[] = {
+ 	{ .compatible = "rockchip,rk3399-dwc3" },
+ 	{ .compatible = "sprd,sc9860-dwc3" },
++	{ .compatible = "sprd,qogirn6pro-dwc3" },
+ 	{ .compatible = "allwinner,sun50i-h6-dwc3" },
+ 	{ .compatible = "hisilicon,hi3670-dwc3" },
+ 	{ .compatible = "hisilicon,hi3798mv200-dwc3" },
