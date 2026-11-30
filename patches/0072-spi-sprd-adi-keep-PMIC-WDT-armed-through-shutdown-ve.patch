@@ -1,0 +1,575 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 22:32:35 +0100
+Subject: [PATCH 72/81] spi: sprd-adi: keep PMIC WDT armed through shutdown,
+ verify power-off/rearm, harden restart
+
+Harden UMP9620 PMIC watchdog handling across shutdown, power-off, and restart:
+- Keep the UMP9620 PMIC watchdog armed and verified (NORMAL boot mode)
+  across sprd_adi_shutdown(), remaining device_shutdown() callbacks,
+  syscore_shutdown(), and explicit halt.
+- In sprd_adi_power_off_ums9620(), prepare and readback-verify
+  UMP9620_SLP_CTRL (0x2248, clearing LDO_XTL_EN then SLP_LDO_PD_EN in
+  vendor sc27xx-poweroff.ko order) while WDT is still armed; stop and
+  readback-verify WDT only immediately before writing PWR_PD_HW (0x2020).
+- On any ADI/verification failure or if powercut does not occur within
+  1000 ms, abort powercut, verified-rearm PMIC WDT (15 s NORMAL), attempt
+  verified PMIC NORMAL soft reset, and return NOTIFY_STOP so broken
+  PSCI SYSTEM_OFF is never entered.
+- Harden sprd_adi_restart_ums9620() (checked ADI reads/writes/FIFO
+  drains, stock RMW on 0x2024 without blind write fallback, verified
+  15 s NORMAL WDT rearm on failure, NOTIFY_STOP before PSCI) and all
+  RG556 WDT helpers (WDT_LD_BUSY polling via udelay, RUN|RST readback).
+
+Origin: derived (weikaizhi4/android_kernel_ums9620 @ dfab7ff34 (sc27xx-poweroff) & dikeckaan/mu300-linux @ 833616a)
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+
+diff --git a/drivers/spi/spi-sprd-adi.c b/drivers/spi/spi-sprd-adi.c
+index 597567a06..3ee7f28bf 100644
+--- a/drivers/spi/spi-sprd-adi.c
++++ b/drivers/spi/spi-sprd-adi.c
+@@ -91,6 +91,7 @@
+ #define REG_WDG_LOAD_LOW		0x0
+ #define REG_WDG_LOAD_HIGH		0x4
+ #define REG_WDG_CTRL			0x8
++#define REG_WDG_INT_RAW			0x10
+ #define REG_WDG_LOCK			0x20
+ 
+ /* Bits definitions for register REG_WDG_CTRL */
+@@ -98,6 +99,9 @@
+ #define BIT_WDG_NEW			BIT(2)
+ #define BIT_WDG_RST			BIT(3)
+ 
++/* Bits definitions for register REG_WDG_INT_RAW */
++#define BIT_WDG_LD_BUSY			BIT(4)
++
+ /* Bits definitions for register REG_MODULE_EN */
+ #define BIT_WDG_EN			BIT(2)
+ 
+@@ -473,67 +477,278 @@ static int sprd_adi_restart_sc9860(struct sys_off_data *data)
+ 	return sprd_adi_restart(data->cb_data, data->mode, data->cmd, &wdg);
+ }
+ 
+-static int sprd_adi_restart_ums9620(struct sys_off_data *data)
++/*
++ * RG556 PMIC watchdog feeder (rg556.loop=<seconds>). Keeps the PMIC
++ * watchdog armed while Linux runs and sets RST_STATUS to NORMAL mode
++ * so a stalled kernel recovers via a clean normal restart.
++ */
++static unsigned int rg556_loop;
++static struct sprd_adi *rg556_sadi;
++static int __init rg556_loop_setup(char *s)
+ {
+-	struct sprd_adi *sadi = data->cb_data;
+-	u32 val, reboot_mode = HWRST_STATUS_NORMAL;
++	return kstrtouint(s, 0, &rg556_loop) == 0;
++}
++__setup("rg556.loop=", rg556_loop_setup);
+ 
+-	if (data->cmd && !strncmp(data->cmd, "recovery", 8))
+-		reboot_mode = HWRST_STATUS_RECOVERY;
+-	else if (data->cmd && !strncmp(data->cmd, "panic", 5))
+-		reboot_mode = HWRST_STATUS_PANIC;
+-	else if (data->cmd && !strncmp(data->cmd, "bootloader", 10))
+-		reboot_mode = HWRST_STATUS_FASTBOOT;
++#define UMP9620_WDG_BASE	0x40
++#define UMP9620_WDG_MAX_SECS	131071U	/* 32-bit load in 32 kHz steps */
++#define UMP9620_WDG_LD_POLLS	20	/* up to 1000 us (>30.5 us 32 kHz edge) */
+ 
+-	sprd_adi_read(sadi, UMP9620_RST_STATUS, &val);
+-	val &= ~0xff;
+-	val |= reboot_mode;
+-	sprd_adi_write(sadi, UMP9620_RST_STATUS, val);
++static int sprd_adi_write_drain(struct sprd_adi *sadi, u32 reg, u32 val)
++{
++	int ret = sprd_adi_write(sadi, reg, val);
+ 
+-	sprd_adi_read(sadi, UMP9620_SWRST_CTRL0, &val);
+-	sprd_adi_write(sadi, UMP9620_SWRST_CTRL0, val | UMP9620_BIT_RST_EN);
++	if (ret)
++		return ret;
++	return sprd_adi_drain_fifo(sadi);
++}
+ 
+-	sprd_adi_read(sadi, UMP9620_SOFT_RST_HW, &val);
+-	sprd_adi_write(sadi, UMP9620_SOFT_RST_HW, val | UMP9620_BIT_SOFT_RST);
++static int rg556_set_rst_mode(struct sprd_adi *sadi, u32 mode)
++{
++	u32 val, rb;
++	int ret;
+ 
+-	mdelay(1000);
++	ret = sprd_adi_read(sadi, UMP9620_RST_STATUS, &val);
++	if (ret)
++		return ret;
++	ret = sprd_adi_write_drain(sadi, UMP9620_RST_STATUS,
++				   (val & ~0xffU) | (mode & 0xffU));
++	if (ret)
++		return ret;
++	ret = sprd_adi_read(sadi, UMP9620_RST_STATUS, &rb);
++	if (ret)
++		return ret;
++	if ((rb & 0xffU) != (mode & 0xffU))
++		return -EIO;
++	return 0;
++}
+ 
+-	dev_emerg(sadi->dev, "Unable to restart system\n");
+-	return NOTIFY_DONE;
++/* Atomic-safe: polls WDT_LD_BUSY with udelay() so sys-off handlers may call it. */
++static int rg556_wdg_wait_load(struct sprd_adi *sadi)
++{
++	u32 raw;
++	int i, ret;
++
++	for (i = 0; i < UMP9620_WDG_LD_POLLS; i++) {
++		ret = sprd_adi_read(sadi, UMP9620_WDG_BASE + REG_WDG_INT_RAW, &raw);
++		if (ret)
++			return ret;
++		if (!(raw & BIT_WDG_LD_BUSY))
++			return 0;
++		udelay(50);
++	}
++	return -EBUSY;
+ }
+ 
+-/* PSCI SYSTEM_OFF does not return on this firmware either; the PMIC switches the system off */
+-static int sprd_adi_power_off_ums9620(struct sys_off_data *data)
++static int rg556_wdg_load(struct sprd_adi *sadi, unsigned int secs)
+ {
+-	struct sprd_adi *sadi = data->cb_data;
+-	u32 val;
++	u32 load = clamp(secs, 1U, UMP9620_WDG_MAX_SECS) * 32768U;
++	int ret, lret;
++
++	ret = sprd_adi_write(sadi, UMP9620_WDG_BASE + REG_WDG_LOCK, WDG_UNLOCK_KEY);
++	if (ret)
++		return ret;
++	ret = sprd_adi_write(sadi, UMP9620_WDG_BASE + REG_WDG_LOAD_HIGH, load >> 16);
++	if (!ret)
++		ret = sprd_adi_write(sadi, UMP9620_WDG_BASE + REG_WDG_LOAD_LOW,
++				     load & WDG_LOAD_MASK);
++	lret = sprd_adi_write_drain(sadi, UMP9620_WDG_BASE + REG_WDG_LOCK,
++				    (u16)~WDG_UNLOCK_KEY);
++	if (ret)
++		return ret;
++	if (lret)
++		return lret;
++	return rg556_wdg_wait_load(sadi);
++}
++
++static int rg556_wdg_set_ctrl(struct sprd_adi *sadi, bool enable, u32 *ctrl_out)
++{
++	u32 val, target, rb;
++	int ret, lret;
++
++	ret = sprd_adi_read(sadi, UMP9620_WDG_BASE + REG_WDG_CTRL, &val);
++	if (ret)
++		return ret;
++	target = enable ? (val | BIT_WDG_RUN | BIT_WDG_RST)
++			: (val & ~(BIT_WDG_RUN | BIT_WDG_RST));
++	ret = sprd_adi_write(sadi, UMP9620_WDG_BASE + REG_WDG_LOCK, WDG_UNLOCK_KEY);
++	if (ret)
++		return ret;
++	ret = sprd_adi_write(sadi, UMP9620_WDG_BASE + REG_WDG_CTRL, target);
++	lret = sprd_adi_write_drain(sadi, UMP9620_WDG_BASE + REG_WDG_LOCK,
++				    (u16)~WDG_UNLOCK_KEY);
++	if (ret)
++		return ret;
++	if (lret)
++		return lret;
++	ret = sprd_adi_read(sadi, UMP9620_WDG_BASE + REG_WDG_CTRL, &rb);
++	if (ret)
++		return ret;
++	if (ctrl_out)
++		*ctrl_out = rb;
++	if (enable) {
++		if ((rb & (BIT_WDG_RUN | BIT_WDG_RST)) != (BIT_WDG_RUN | BIT_WDG_RST))
++			return -EIO;
++	} else {
++		if (rb & (BIT_WDG_RUN | BIT_WDG_RST))
++			return -EIO;
++	}
++	return 0;
++}
++
++static int rg556_wdg_rearm(struct sprd_adi *sadi, unsigned int secs, u32 *ctrl_out)
++{
++	int ret;
++
++	ret = rg556_set_rst_mode(sadi, HWRST_STATUS_NORMAL);
++	if (ret)
++		return ret;
++	ret = rg556_wdg_load(sadi, secs);
++	if (ret)
++		return ret;
++	return rg556_wdg_set_ctrl(sadi, true, ctrl_out);
++}
++
++static int rg556_wdg_stop(struct sprd_adi *sadi, u32 *ctrl_out)
++{
++	return rg556_wdg_set_ctrl(sadi, false, ctrl_out);
++}
++
++static int sprd_adi_do_soft_reset_ums9620(struct sprd_adi *sadi, u32 reboot_mode)
++{
++	u32 val, rb;
++	int ret;
++
++	ret = rg556_set_rst_mode(sadi, reboot_mode);
++	if (ret)
++		return ret;
+ 
+-	/* keep the crystal LDO and the sleep-mode LDO power-down out of the way first, like the vendor driver */
+-	sprd_adi_read(sadi, UMP9620_SLP_CTRL, &val);
+-	sprd_adi_write(sadi, UMP9620_SLP_CTRL, val & ~(UMP9620_BIT_LDO_XTL_EN | UMP9620_BIT_SLP_LDO_PD_EN));
++	ret = sprd_adi_read(sadi, UMP9620_SWRST_CTRL0, &val);
++	if (ret)
++		return ret;
++	ret = sprd_adi_write_drain(sadi, UMP9620_SWRST_CTRL0, val | UMP9620_BIT_RST_EN);
++	if (ret)
++		return ret;
++	ret = sprd_adi_read(sadi, UMP9620_SWRST_CTRL0, &rb);
++	if (ret)
++		return ret;
++	if (!(rb & UMP9620_BIT_RST_EN))
++		return -EIO;
+ 
+-	sprd_adi_write(sadi, UMP9620_PWR_PD_HW, UMP9620_BIT_PWR_OFF_EN);
++	/* Stock spi-sprd-adi.ko always does RMW on UMP9620_SOFT_RST_HW (0x2024). */
++	ret = sprd_adi_read(sadi, UMP9620_SOFT_RST_HW, &val);
++	if (ret)
++		return ret;
++	ret = sprd_adi_write_drain(sadi, UMP9620_SOFT_RST_HW, val | UMP9620_BIT_SOFT_RST);
++	if (ret)
++		return ret;
+ 
+ 	mdelay(1000);
++	return -ETIMEDOUT;
++}
+ 
+-	dev_emerg(sadi->dev, "Unable to power off system\n");
+-	return NOTIFY_DONE;
++static int sprd_adi_restart_ums9620(struct sys_off_data *data)
++{
++	struct sprd_adi *sadi = data->cb_data;
++	u32 reboot_mode = HWRST_STATUS_NORMAL;
++	u32 ctrl = 0;
++	int ret, rearm_ret;
++
++	if (data->cmd && !strncmp(data->cmd, "recovery", 8))
++		reboot_mode = HWRST_STATUS_RECOVERY;
++	else if (data->cmd && !strncmp(data->cmd, "panic", 5))
++		reboot_mode = HWRST_STATUS_PANIC;
++	else if (data->cmd && !strncmp(data->cmd, "bootloader", 10))
++		reboot_mode = HWRST_STATUS_FASTBOOT;
++
++	ret = sprd_adi_do_soft_reset_ums9620(sadi, reboot_mode);
++	dev_emerg(sadi->dev, "Unable to restart UMP9620 system (mode 0x%x, err %d)\n",
++		  reboot_mode, ret);
++	if (sadi == rg556_sadi) {
++		rearm_ret = rg556_wdg_rearm(sadi, 15, &ctrl);
++		if (rearm_ret)
++			dev_emerg(sadi->dev, "UMP9620 restart recovery WDT rearm failed: %d\n",
++				  rearm_ret);
++		else
++			dev_emerg(sadi->dev, "UMP9620 restart recovery WDT armed 15 s NORMAL (ctrl 0x%x)\n",
++				  ctrl);
++	}
++	/* Do not fall through to PSCI SYSTEM_RESET, which hangs on this firmware. */
++	return NOTIFY_STOP;
+ }
+ 
+ /*
+- * RG556 PMIC watchdog feeder (rg556.loop=<seconds>). Keeps the PMIC
+- * watchdog armed while Linux runs and sets RST_STATUS to NORMAL mode
+- * so a stalled kernel recovers via a clean normal restart.
++ * PSCI SYSTEM_OFF hangs on this firmware; the UMP9620 PMIC cuts power directly.
++ * Keep the PMIC watchdog armed until SLP_CTRL is prepared and verified, disarm
++ * it only immediately before writing PWR_PD_HW, and on any failure or timeout
++ * rearm WDT in NORMAL mode and fall back to a PMIC NORMAL reset without ever
++ * falling through to PSCI.
+  */
+-static unsigned int rg556_loop;
+-static struct sprd_adi *rg556_sadi;
+-static int __init rg556_loop_setup(char *s)
++static int sprd_adi_power_off_ums9620(struct sys_off_data *data)
+ {
+-	return kstrtouint(s, 0, &rg556_loop) == 0;
+-}
+-__setup("rg556.loop=", rg556_loop_setup);
++	struct sprd_adi *sadi = data->cb_data;
++	u32 val, ctrl = 0;
++	int ret, rearm_ret, rst_ret;
+ 
+-#define UMP9620_WDG_BASE	0x40
++	/*
++	 * Match vendor sc27xx-poweroff.ko order while WDT is still armed:
++	 * clear LDO_XTL_EN (BIT(2)), then SLP_LDO_PD_EN (BIT(0)), then verify.
++	 */
++	ret = sprd_adi_read(sadi, UMP9620_SLP_CTRL, &val);
++	if (ret)
++		goto fail_recover;
++	ret = sprd_adi_write_drain(sadi, UMP9620_SLP_CTRL,
++				   val & ~UMP9620_BIT_LDO_XTL_EN);
++	if (ret)
++		goto fail_recover;
++	ret = sprd_adi_read(sadi, UMP9620_SLP_CTRL, &val);
++	if (ret)
++		goto fail_recover;
++	ret = sprd_adi_write_drain(sadi, UMP9620_SLP_CTRL,
++				   val & ~UMP9620_BIT_SLP_LDO_PD_EN);
++	if (ret)
++		goto fail_recover;
++	ret = sprd_adi_read(sadi, UMP9620_SLP_CTRL, &val);
++	if (ret)
++		goto fail_recover;
++	if (val & (UMP9620_BIT_LDO_XTL_EN | UMP9620_BIT_SLP_LDO_PD_EN)) {
++		ret = -EIO;
++		goto fail_recover;
++	}
++
++	/* Disarm the PMIC watchdog only immediately before the powercut. */
++	if (sadi == rg556_sadi) {
++		ret = rg556_wdg_stop(sadi, &ctrl);
++		if (ret)
++			goto fail_recover;
++	}
++
++	ret = sprd_adi_write_drain(sadi, UMP9620_PWR_PD_HW, UMP9620_BIT_PWR_OFF_EN);
++	if (ret)
++		goto fail_recover;
++
++	mdelay(1000);
++	ret = -ETIMEDOUT;
++
++fail_recover:
++	dev_emerg(sadi->dev,
++		  "UMP9620 power-off did not complete (err %d); rearming WDT and falling back to NORMAL restart\n",
++		  ret);
++	if (sadi == rg556_sadi) {
++		rearm_ret = rg556_wdg_rearm(sadi, 15, &ctrl);
++		if (rearm_ret)
++			dev_emerg(sadi->dev, "UMP9620 power-off recovery WDT rearm failed: %d\n",
++				  rearm_ret);
++		else
++			dev_emerg(sadi->dev, "UMP9620 power-off recovery WDT armed 15 s NORMAL (ctrl 0x%x)\n",
++				  ctrl);
++	}
++	rst_ret = sprd_adi_do_soft_reset_ums9620(sadi, HWRST_STATUS_NORMAL);
++	dev_emerg(sadi->dev,
++		  "UMP9620 fallback NORMAL restart failed (err %d); blocking PSCI SYSTEM_OFF\n",
++		  rst_ret);
++	return NOTIFY_STOP;
++}
+ 
+ /*
+  * Feed the PMIC watchdog every 30 seconds. If workqueues stop feeding
+@@ -543,63 +758,53 @@ static void rg556_feed_fn(struct work_struct *w);
+ static DECLARE_DELAYED_WORK(rg556_feed, rg556_feed_fn);
+ static void rg556_feed_fn(struct work_struct *w)
+ {
+-	u32 load;
++	int ret;
+ 
+ 	/* after rg556_loop_off the feeder keeps going with LK's 300 s (rg556_loop is 0 then) */
+ 	if (!rg556_sadi)
+ 		return;
+-	load = (rg556_loop ?: 300) * 32768;
+-	sprd_adi_write(rg556_sadi, UMP9620_WDG_BASE + REG_WDG_LOCK, WDG_UNLOCK_KEY);
+-	sprd_adi_write(rg556_sadi, UMP9620_WDG_BASE + REG_WDG_LOAD_HIGH, load >> 16);
+-	sprd_adi_write(rg556_sadi, UMP9620_WDG_BASE + REG_WDG_LOAD_LOW, load & WDG_LOAD_MASK);
+-	sprd_adi_write(rg556_sadi, UMP9620_WDG_BASE + REG_WDG_LOCK, ~WDG_UNLOCK_KEY);
++	ret = rg556_wdg_load(rg556_sadi, rg556_loop ?: 300);
++	if (ret)
++		dev_warn_ratelimited(rg556_sadi->dev,
++				     "rg556 loop: PMIC watchdog feed failed: %d\n", ret);
+ 	schedule_delayed_work(&rg556_feed, 30 * HZ);
+ }
+ 
+ static void rg556_loop_arm(struct sprd_adi *sadi)
+ {
+-	u32 val, load;
++	u32 ctrl = 0;
+ 	int ret;
+ 
+ 	if (!rg556_loop)
+ 		return;
+ 	rg556_sadi = sadi;
+-	load = rg556_loop * 32768;
+-	/* Set NORMAL reset mode before arming the watchdog. */
+-	ret = sprd_adi_read(sadi, UMP9620_RST_STATUS, &val);
+-	if (!ret)
+-		ret = sprd_adi_write(sadi, UMP9620_RST_STATUS,
+-				    (val & ~0xff) | HWRST_STATUS_NORMAL);
++	/* Set NORMAL reset mode and verify WDT load + RUN|RST. */
++	ret = rg556_wdg_rearm(sadi, rg556_loop, &ctrl);
+ 	if (ret)
+-		dev_warn(sadi->dev, "rg556 loop: could not set NORMAL boot mode: %d\n", ret);
+-
+-	sprd_adi_write(sadi, UMP9620_WDG_BASE + REG_WDG_LOCK, WDG_UNLOCK_KEY);
+-	sprd_adi_write(sadi, UMP9620_WDG_BASE + REG_WDG_LOAD_HIGH, load >> 16);
+-	sprd_adi_write(sadi, UMP9620_WDG_BASE + REG_WDG_LOAD_LOW, load & WDG_LOAD_MASK);
+-	sprd_adi_read(sadi, UMP9620_WDG_BASE + REG_WDG_CTRL, &val);
+-	sprd_adi_write(sadi, UMP9620_WDG_BASE + REG_WDG_CTRL, val | BIT_WDG_RUN | BIT_WDG_RST);
+-	sprd_adi_write(sadi, UMP9620_WDG_BASE + REG_WDG_LOCK, ~WDG_UNLOCK_KEY);
+-	sprd_adi_read(sadi, UMP9620_WDG_BASE + REG_WDG_CTRL, &val);
+-	dev_info(sadi->dev, "rg556 loop: PMIC watchdog %u s, fed every 30 s (ctrl 0x%x)\n",
+-		 rg556_loop, val);
++		dev_err(sadi->dev, "rg556 loop: failed to arm PMIC watchdog (%u s): %d (ctrl 0x%x)\n",
++			rg556_loop, ret, ctrl);
++	else
++		dev_info(sadi->dev, "rg556 loop: PMIC watchdog %u s, fed every 30 s (ctrl 0x%x)\n",
++			 rg556_loop, ctrl);
+ 	schedule_delayed_work(&rg556_feed, 30 * HZ);
+ }
+ 
+ /* Stage 1 writes 1 here once it runs: the test start got through, back to LK's 300-s watchdog and a NORMAL next start. */
+ static int rg556_loop_off_set(const char *val, const struct kernel_param *kp)
+ {
+-	u32 v, load = 300 * 32768;
++	u32 ctrl = 0;
++	int ret;
+ 
+ 	if (!rg556_sadi)	/* any write: NORMAL next start + reload 300 s (also usable as a watchdog feed) */
+ 		return 0;
+-	sprd_adi_read(rg556_sadi, UMP9620_RST_STATUS, &v);
+-	sprd_adi_write(rg556_sadi, UMP9620_RST_STATUS, (v & ~0xff) | HWRST_STATUS_NORMAL);
+-	sprd_adi_write(rg556_sadi, UMP9620_WDG_BASE + REG_WDG_LOCK, WDG_UNLOCK_KEY);
+-	sprd_adi_write(rg556_sadi, UMP9620_WDG_BASE + REG_WDG_LOAD_HIGH, load >> 16);
+-	sprd_adi_write(rg556_sadi, UMP9620_WDG_BASE + REG_WDG_LOAD_LOW, load & WDG_LOAD_MASK);
+-	sprd_adi_write(rg556_sadi, UMP9620_WDG_BASE + REG_WDG_LOCK, ~WDG_UNLOCK_KEY);
++	ret = rg556_wdg_rearm(rg556_sadi, 300, &ctrl);
++	if (ret) {
++		dev_err(rg556_sadi->dev, "rg556 loop: failed to switch to 300 s NORMAL: %d\n", ret);
++		return ret;
++	}
+ 	rg556_loop = 0;
+-	pr_info("rg556 loop: off (next start NORMAL, PMIC watchdog 300 s, still fed every 30 s)\n");
++	pr_info("rg556 loop: off (next start NORMAL, PMIC watchdog 300 s, ctrl 0x%x, still fed every 30 s)\n",
++		ctrl);
+ 	return 0;
+ }
+ static const struct kernel_param_ops rg556_loop_off_ops = { .set = rg556_loop_off_set };
+@@ -622,21 +827,11 @@ module_param(rg556_sleep_wdt, uint, 0644);
+ MODULE_PARM_DESC(rg556_sleep_wdt, "PMIC watchdog seconds during a system sleep (0 = stop it, as on Android's CM4 path)");
+ static bool rg556_sleep_armed;
+ 
+-static void rg556_wdg_reload(struct sprd_adi *sadi, unsigned int secs)
+-{
+-	u32 load = secs * 32768;
+-
+-	sprd_adi_write(sadi, UMP9620_WDG_BASE + REG_WDG_LOCK, WDG_UNLOCK_KEY);
+-	sprd_adi_write(sadi, UMP9620_WDG_BASE + REG_WDG_LOAD_HIGH, load >> 16);
+-	sprd_adi_write(sadi, UMP9620_WDG_BASE + REG_WDG_LOAD_LOW, load & WDG_LOAD_MASK);
+-	sprd_adi_write(sadi, UMP9620_WDG_BASE + REG_WDG_LOCK, ~WDG_UNLOCK_KEY);
+-}
+-
+ static int sprd_adi_suspend_noirq(struct device *dev)
+ {
+ 	struct sprd_adi *sadi = rg556_sadi;
+-	unsigned int secs = min(rg556_sleep_wdt, 131071U);	/* 32-bit load in 32 kHz steps */
+-	u32 val;
++	unsigned int secs = min(rg556_sleep_wdt, UMP9620_WDG_MAX_SECS);
++	u32 val = 0;
+ 	int ret;
+ 
+ 	if (!sadi)	/* no rg556.loop: ump9620-pmic-wdt owns the watchdog and its sleep hooks */
+@@ -651,40 +846,73 @@ static int sprd_adi_suspend_noirq(struct device *dev)
+ 	rg556_sleep_armed = val & BIT_WDG_RUN;
+ 	if (!rg556_sleep_armed)
+ 		return 0;
+-	if (secs) {
+-		rg556_wdg_reload(sadi, secs);
+-	} else {
+-		sprd_adi_write(sadi, UMP9620_WDG_BASE + REG_WDG_LOCK, WDG_UNLOCK_KEY);
+-		sprd_adi_write(sadi, UMP9620_WDG_BASE + REG_WDG_CTRL, val & ~(BIT_WDG_RUN | BIT_WDG_RST));
+-		sprd_adi_write(sadi, UMP9620_WDG_BASE + REG_WDG_LOCK, ~WDG_UNLOCK_KEY);
++	if (secs)
++		ret = rg556_wdg_rearm(sadi, secs, &val);
++	else
++		ret = rg556_wdg_stop(sadi, &val);
++	if (ret) {
++		dev_err(dev, "rg556 loop: sleep WDT update failed: %d\n", ret);
++		rg556_sleep_armed = false;
++		schedule_delayed_work(&rg556_feed, 0);
++		return ret;
+ 	}
+-	sprd_adi_read(sadi, UMP9620_WDG_BASE + REG_WDG_CTRL, &val);
+-	dev_info(dev, "rg556 loop: sleep, PMIC watchdog %s (ctrl 0x%x)\n", secs ? "reloaded for the sleep" : "stopped", val);
++	dev_info(dev, "rg556 loop: sleep, PMIC watchdog %s (ctrl 0x%x)\n",
++		 secs ? "reloaded for the sleep" : "stopped", val);
+ 	return 0;
+ }
+ 
+ static int sprd_adi_resume_noirq(struct device *dev)
+ {
+ 	struct sprd_adi *sadi = rg556_sadi;
+-	u32 val;
++	unsigned int secs = rg556_loop ?: 300;
++	u32 val = 0;
++	int ret;
+ 
+ 	if (!sadi)
+ 		return 0;
+ 	if (rg556_sleep_armed) {
+ 		/* fresh count first, then run: the feeder's timeout (rg556.loop, or 300 s after rg556_loop_off) */
+-		rg556_wdg_reload(sadi, rg556_loop ?: 300);
+-		sprd_adi_write(sadi, UMP9620_WDG_BASE + REG_WDG_LOCK, WDG_UNLOCK_KEY);
+-		sprd_adi_read(sadi, UMP9620_WDG_BASE + REG_WDG_CTRL, &val);
+-		sprd_adi_write(sadi, UMP9620_WDG_BASE + REG_WDG_CTRL, val | BIT_WDG_RUN | BIT_WDG_RST);
+-		sprd_adi_write(sadi, UMP9620_WDG_BASE + REG_WDG_LOCK, ~WDG_UNLOCK_KEY);
++		ret = rg556_wdg_rearm(sadi, secs, &val);
+ 		rg556_sleep_armed = false;
+-		sprd_adi_read(sadi, UMP9620_WDG_BASE + REG_WDG_CTRL, &val);
+-		dev_info(dev, "rg556 loop: resume, PMIC watchdog %u s again (ctrl 0x%x)\n", rg556_loop ?: 300, val);
++		if (ret)
++			dev_err(dev, "rg556 loop: resume WDT rearm (%u s) failed: %d (ctrl 0x%x)\n",
++				secs, ret, val);
++		else
++			dev_info(dev, "rg556 loop: resume, PMIC watchdog %u s again (ctrl 0x%x)\n",
++				 secs, val);
+ 	}
+ 	schedule_delayed_work(&rg556_feed, 30 * HZ);
+ 	return 0;
+ }
+ 
++/*
++ * Keep the PMIC watchdog armed across remaining device_shutdown(), syscore_shutdown(),
++ * and explicit halt so any late hang still recovers via NORMAL autoboot. For power-off,
++ * sprd_adi_power_off_ums9620() disarms WDT only immediately before writing PWR_PD_HW.
++ */
++static void sprd_adi_shutdown(struct platform_device *pdev)
++{
++	struct spi_controller *ctlr = platform_get_drvdata(pdev);
++	struct sprd_adi *sadi = ctlr ? spi_controller_get_devdata(ctlr) : NULL;
++	unsigned int secs;
++	u32 ctrl = 0;
++	int ret;
++
++	if (!sadi || sadi != rg556_sadi)
++		return;
++	cancel_delayed_work_sync(&rg556_feed);
++	secs = (system_state == SYSTEM_RESTART) ? 300 : (rg556_loop ?: 90);
++	ret = rg556_wdg_rearm(sadi, secs, &ctrl);
++	if (ret)
++		dev_err(&pdev->dev,
++			"rg556 shutdown: failed to keep PMIC watchdog armed (state=%d, %u s): %d (ctrl 0x%x)\n",
++			system_state, secs, ret, ctrl);
++	else
++		dev_info(&pdev->dev,
++			 "rg556 shutdown: PMIC watchdog armed %u s NORMAL for late shutdown (state=%d, ctrl 0x%x)\n",
++			 secs, system_state, ctrl);
++}
++
+ static const struct dev_pm_ops sprd_adi_pm_ops = {
+ 	NOIRQ_SYSTEM_SLEEP_PM_OPS(sprd_adi_suspend_noirq, sprd_adi_resume_noirq)
+ };
+@@ -906,6 +1134,7 @@ static struct platform_driver sprd_adi_driver = {
+ 		.pm = pm_sleep_ptr(&sprd_adi_pm_ops),
+ 	},
+ 	.probe = sprd_adi_probe,
++	.shutdown = sprd_adi_shutdown,
+ };
+ module_platform_driver(sprd_adi_driver);
+ 
