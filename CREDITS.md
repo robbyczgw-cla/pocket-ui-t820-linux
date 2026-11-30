@@ -30,6 +30,10 @@ The following kernel drivers and headers in the patch series are derived from or
 - **Wi-Fi and Bluetooth WCN stack**: `drivers/net/wireless/sprdwcn/*`, `drivers/net/wireless/unisoc/*`, `drivers/bluetooth/btsprd_*` (via `thwonp/linux-mainline-sprd` and Unisoc 5.4 `wcn_bsp`)
 - **Display DPU r6p0, DSI, and panel register table**: `drivers/gpu/drm/sprd/*`, plus `drivers/gpu/drm/panel/panel-truly-ch13721b.c` (GPL-2.0-only DRM panel driver containing hardware timing and DCS initialization register values transcribed from the RG556 stock Android DTBO)
 
+## Bundled Firmware Databases
+
+- **wireless-regdb** (`wireless-regdb 2026.05.30`, ISC-style licence, <https://git.kernel.org/pub/scm/linux/kernel/git/sforshee/wireless-regdb.git>): the regulatory database `regulatory.db`/`regulatory.db.p7s` is built into the kernel via `CONFIG_EXTRA_FIRMWARE`. The verbatim upstream tarball is shipped in the image's corresponding-source bundle.
+
 ## Non-GPL (MIT) Licensed Components
 
 Standalone verbatim copies of upstream MIT licenses are shipped in `LICENSES/`:
