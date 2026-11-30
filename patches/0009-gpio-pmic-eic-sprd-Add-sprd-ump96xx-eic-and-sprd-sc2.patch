@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 11:53:29 +0100
+Subject: [PATCH 09/81] gpio: pmic-eic-sprd: Add sprd,ump96xx-eic and
+ sprd,sc27xx-eic compatibles
+
+Add "sprd,ump96xx-eic" and "sprd,sc27xx-eic" to the OF match table of
+gpio-pmic-eic-sprd.c so UMP9620 PMIC EIC (gpio@280) binds directly for
+KEY_POWER (EIC 1) and KEY_VOLUMEUP (EIC 4) on the Anbernic RG556.
+
+Register map (DATA/DMSK/IEV/IE/RIS/MIS/IC/TRIG) verified identical to
+SC2731 in vendor 5.4 gpio-pmic-eic-sprd.c.
+
+Status: Implementation exists but untested on RG556 hardware.
+
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Origin: derived (weikaizhi4/android_kernel_ums9620 @ dfab7ff34 (gpio-pmic-eic-sprd.c))
+
+diff --git a/drivers/gpio/gpio-pmic-eic-sprd.c b/drivers/gpio/gpio-pmic-eic-sprd.c
+index cb015fb5c..8c1fa2738 100644
+--- a/drivers/gpio/gpio-pmic-eic-sprd.c
++++ b/drivers/gpio/gpio-pmic-eic-sprd.c
+@@ -363,6 +363,8 @@ static int sprd_pmic_eic_probe(struct platform_device *pdev)
+ 
+ static const struct of_device_id sprd_pmic_eic_of_match[] = {
+ 	{ .compatible = "sprd,sc2731-eic", },
++	{ .compatible = "sprd,sc27xx-eic", },
++	{ .compatible = "sprd,ump96xx-eic", },
+ 	{ /* end of list */ }
+ };
+ MODULE_DEVICE_TABLE(of, sprd_pmic_eic_of_match);
