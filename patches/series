@@ -5,3 +5,4 @@
 0005-gpio-sprd-enable-the-optional-AP-GPIO-clock.patch
 0006-drm-sprd-add-UMS9620-DPU-r6p0-and-cold-DSI-bring-up.patch
 0007-drm-panel-add-RG556-Truly-GVO548-CH13721B.patch
+0008-iio-adc-sc27xx-Add-UMP9620-PMIC-ADC-support.patch
