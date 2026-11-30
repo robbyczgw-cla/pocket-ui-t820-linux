@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 17:41:50 +0100
+Subject: [PATCH 70/81] cpuidle: psci: add disable_cluster boot param to skip
+ cluster-pd at probe
+
+Allow blocking cluster-level PSCI idle states (PSCI affinity level > 0,
+e.g. UMS9620 cluster-pd 0x1010000) before cpuidle_register() via
+cpuidle_psci.disable_cluster=1. On RG556, SML's boot LP_AP_INTC mask
+omits DPU (SPI 152), USB3 (SPI 142), GPU (SPI 146) and SDIO (SPI 202),
+so keeping cluster-pd unregistered allows an isolated core-sleep
+(0x10000) stage without modifying vendor_boot DTB.
+
+Origin: ours (pocket-ui RG556 PSCI cpuidle cluster-pd option)
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+
+diff --git a/drivers/cpuidle/cpuidle-psci.c b/drivers/cpuidle/cpuidle-psci.c
+index 49156e67d..5b5e37e62 100644
+--- a/drivers/cpuidle/cpuidle-psci.c
++++ b/drivers/cpuidle/cpuidle-psci.c
+@@ -23,6 +23,7 @@
+ #include <linux/slab.h>
+ #include <linux/string.h>
+ #include <linux/syscore_ops.h>
++#include <uapi/linux/psci.h>
+ 
+ #include <asm/cpuidle.h>
+ #include <trace/events/power.h>
+@@ -45,6 +46,10 @@ struct psci_cpuidle_domain_state {
+ static DEFINE_PER_CPU_READ_MOSTLY(struct psci_cpuidle_data, psci_cpuidle_data);
+ static DEFINE_PER_CPU(struct psci_cpuidle_domain_state, psci_domain_state);
+ static bool psci_cpuidle_use_syscore;
++static bool psci_cpuidle_disable_cluster;
++module_param_named(disable_cluster, psci_cpuidle_disable_cluster, bool, 0444);
++MODULE_PARM_DESC(disable_cluster,
++		 "Disable cluster-level PSCI idle states (power level > 0) at probe");
+ 
+ void psci_set_domain_state(struct generic_pm_domain *pd, unsigned int state_idx,
+ 			   u32 state)
+@@ -278,6 +283,7 @@ static int psci_dt_cpu_init_idle(struct device *dev, struct cpuidle_driver *drv,
+ 				 unsigned int state_count, int cpu)
+ {
+ 	int i, ret = 0;
++	unsigned int out = 1;
+ 	u32 *psci_states;
+ 	struct device_node *state_node;
+ 	struct psci_cpuidle_data *data = per_cpu_ptr(&psci_cpuidle_data, cpu);
+@@ -289,24 +295,40 @@ static int psci_dt_cpu_init_idle(struct device *dev, struct cpuidle_driver *drv,
+ 		return -ENOMEM;
+ 
+ 	for (i = 1; i < state_count; i++) {
++		u32 psci_state;
++
+ 		state_node = of_get_cpu_state_node(cpu_node, i - 1);
+ 		if (!state_node)
+ 			break;
+ 
+-		ret = psci_dt_parse_state_node(state_node, &psci_states[i]);
++		ret = psci_dt_parse_state_node(state_node, &psci_state);
+ 		of_node_put(state_node);
+ 
+ 		if (ret)
+ 			return ret;
+ 
+-		pr_debug("psci-power-state %#x index %d\n", psci_states[i], i);
++		if (psci_cpuidle_disable_cluster &&
++		    (psci_state & PSCI_0_2_POWER_STATE_AFFL_MASK)) {
++			pr_info_once("skipping cluster-level PSCI idle state %#x (disable_cluster=1)\n",
++				     psci_state);
++			continue;
++		}
++
++		if (out != i)
++			drv->states[out] = drv->states[i];
++		psci_states[out++] = psci_state;
++		pr_debug("psci-power-state %#x index %u\n", psci_state, out - 1);
+ 	}
+ 
+ 	if (i != state_count)
+ 		return -ENODEV;
+ 
++	drv->state_count = out;
++	if (out <= 1)
++		return -ENODEV;
++
+ 	/* Initialize optional data, used for the hierarchical topology. */
+-	ret = psci_dt_cpu_init_topology(drv, data, state_count, cpu);
++	ret = psci_dt_cpu_init_topology(drv, data, out, cpu);
+ 	if (ret < 0)
+ 		return ret;
+ 

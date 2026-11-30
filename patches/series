@@ -67,3 +67,4 @@
 0067-wifi-sdiohal-park-RX-while-the-SDIO-bus-is-suspended.patch
 0068-Input-rg556-singleadc-parse-linux-input-type-before-.patch
 0069-hwmon-pwm-fan-disable-enable-GPIO-and-regulator-acro.patch
+0070-cpuidle-psci-add-disable_cluster-boot-param-to-skip-.patch
