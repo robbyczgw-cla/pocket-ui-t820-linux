@@ -1,0 +1,2149 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 11:54:41 +0100
+Subject: [PATCH 44/81] arm64: RG556 bring-up, UMS9620 I-cache workaround, and
+ PMIC watchdog
+
+Add optional RG556 early framebuffer diagnostics, avoid 'ic ialluis'
+hangs on UMS9620 (VA I-cache invalidation for alternatives), add the
+UMP9620 PMIC watchdog driver and normal-mode watchdog feeder, and apply
+initial RG556 bring-up fixes for joypad, GPU power domain, UFS, SPI,
+RTC, and audio SIPC.
+
+Based on: dikeckaan/mu300-linux @ 833616a (ump9620-pmic-wdt.c, GPL-2.0)
+Based on: test1122-1122/t508n_kernel @ 8fc0a6b (REPORT-T508N-mainline-bringup.md ic ialluis finding)
+Based on: weikaizhi4/android_kernel_ums9620 @ dfab7ff34 (spi-sprd-adi.c, GPL-2.0)
+Origin: derived (pocket-ui RG556 bring-up, dikeckaan/mu300-linux @ 833616a (ump9620-pmic-wdt.c), test1122-1122/t508n_kernel @ 8fc0a6b (ic ialluis finding) & weikaizhi4/android_kernel_ums9620 @ dfab7ff34)
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+
+diff --git a/arch/arm64/include/asm/cacheflush.h b/arch/arm64/include/asm/cacheflush.h
+index 28ab96e80..6ee7c4cbf 100644
+--- a/arch/arm64/include/asm/cacheflush.h
++++ b/arch/arm64/include/asm/cacheflush.h
+@@ -132,11 +132,13 @@ void flush_dcache_folio(struct folio *);
+ 
+ static __always_inline void icache_inval_all_pou(void)
+ {
+-	if (alternative_has_cap_unlikely(ARM64_HAS_CACHE_DIC))
+-		return;
+-
+-	asm("ic	ialluis");
++	/*
++	 * RG556/UMS9620: "ic ialluis" hangs this SoC (TCL T508N mainline bring-up, test1122-1122/t508n_kernel
++	 * REPORT-T508N-mainline-bringup.md 2.1); the stock 5.4 kernel never issues it and only uses "ic ivau".
++	 * Callers that patch kernel text invalidate their ranges by VA (alternative.c).
++	 */
+ 	dsb(ish);
++	isb();
+ }
+ 
+ #include <asm-generic/cacheflush.h>
+diff --git a/arch/arm64/kernel/Makefile b/arch/arm64/kernel/Makefile
+index 76f32e424..9301f584a 100644
+--- a/arch/arm64/kernel/Makefile
++++ b/arch/arm64/kernel/Makefile
+@@ -26,7 +26,7 @@ KCOV_INSTRUMENT_entry-common.o := n
+ KCOV_INSTRUMENT_idle.o := n
+ 
+ # Object file lists.
+-obj-y			:= debug-monitors.o entry.o irq.o fpsimd.o		\
++obj-y			:= rg556_diag.o debug-monitors.o entry.o irq.o fpsimd.o		\
+ 			   entry-common.o entry-fpsimd.o process.o ptrace.o	\
+ 			   setup.o signal.o sys.o stacktrace.o time.o traps.o	\
+ 			   io.o vdso.o hyp-stub.o psci.o cpu_ops.o		\
+diff --git a/arch/arm64/kernel/alternative.c b/arch/arm64/kernel/alternative.c
+index f5ec7e7c1..24469c48a 100644
+--- a/arch/arm64/kernel/alternative.c
++++ b/arch/arm64/kernel/alternative.c
+@@ -12,6 +12,9 @@
+ #include <linux/cpu.h>
+ #include <linux/elf.h>
+ #include <asm/cacheflush.h>
++
++void rg556_diag_early_bar(int k);
++void rg556_diag_bar(int k);
+ #include <asm/alternative.h>
+ #include <asm/cpufeature.h>
+ #include <asm/insn.h>
+@@ -139,6 +142,17 @@ static noinstr void clean_dcache_range_nopatch(u64 start, u64 end)
+ 	} while (cur += d_size, cur < end);
+ }
+ 
++/* RG556: invalidate patched text by VA ("ic ivau", as the stock kernel does) instead of "ic ialluis". */
++static __always_inline void rg556_icache_inval_va(u64 start, u64 end)
++{
++	u64 line = 4UL << (read_sysreg(ctr_el0) & 0xf), a;
++
++	dsb(ish);
++	for (a = start & ~(line - 1); a < end; a += line)
++		asm volatile("ic ivau, %0" : : "r" (a) : "memory");
++	dsb(ish);
++}
++
+ static int __apply_alternatives(const struct alt_region *region,
+ 				bool is_module,
+ 				unsigned long *cpucap_mask)
+@@ -179,6 +193,7 @@ static int __apply_alternatives(const struct alt_region *region,
+ 		if (!is_module) {
+ 			clean_dcache_range_nopatch((u64)origptr,
+ 						   (u64)(origptr + nr_inst));
++			rg556_icache_inval_va((u64)origptr, (u64)(origptr + nr_inst));
+ 		}
+ 	}
+ 
+@@ -263,6 +278,7 @@ void __init apply_alternatives_all(void)
+ 	apply_alternatives_vdso();
+ 	/* better not try code patching on a live SMP system */
+ 	stop_machine(__apply_alternatives_multi_stop, NULL, cpu_online_mask);
++	rg556_diag_bar(7);
+ }
+ 
+ /*
+@@ -279,6 +295,7 @@ void __init apply_boot_alternatives(void)
+ 
+ 	__apply_alternatives(&kernel_alternatives, false,
+ 			     &boot_cpucaps[0]);
++	rg556_diag_early_bar(5);
+ }
+ 
+ #ifdef CONFIG_MODULES
+diff --git a/arch/arm64/kernel/rg556_diag.c b/arch/arm64/kernel/rg556_diag.c
+new file mode 100644
+index 000000000..80f1ff91d
+--- /dev/null
++++ b/arch/arm64/kernel/rg556_diag.c
+@@ -0,0 +1,426 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * RG556 boot diagnostics (test image only): white bars in the framebuffer the stock bootloader leaves on the
++ * panel (lcd_base 0xb0000000, 1080 px per row, 4 bytes per pixel, 1920 rows), visible without any display
++ * driver. Bar k covers rows 80 + 100 k .. +50, in boot order: 0 = jump stub (wrap-image.py --diag), 1 = setup_arch
++ * after early_ioremap_init, 2 = device tree read, 3 = paging_init done, 4 = end of setup_arch, 5 = boot alternatives
++ * applied, 6 = early initcalls, 7 = system-wide alternatives applied (after SMP), 8 = all initcalls done,
++ * 9 = right before /init. A panic fills rows 0..60 (above bar 0).
++ * From bar 6 on, a console ("rg556fb", CON_PRINTBUFFER) writes the kernel log as 8x16 text into rows 1040..1919
++ * (55 lines of 135 columns; when full, the last 8 lines move to the top and writing goes on below them).
++ * Once a real framebuffer driver has registered (simpledrm on LK's picture: /dev/fb0, fbcon, sway), the text console and
++ * the STATUS line stop writing, so they do not scribble over the picture; bars, the panic fill and the kmsg dump on an
++ * oops stay. rg556.textcon=1 keeps text and STATUS on anyway.
++ */
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/kernel.h>
++#include <linux/notifier.h>
++#include <linux/panic_notifier.h>
++#include <linux/console.h>
++#include <linux/font.h>
++#include <linux/jiffies.h>
++#include <linux/timer.h>
++#include <linux/kmsg_dump.h>
++#include <linux/kernel_stat.h>
++#include <linux/timekeeping.h>
++#include <asm/virt.h>
++#include <asm/arch_timer.h>
++#include <asm/sysreg.h>
++#include <asm/early_ioremap.h>
++
++#define RG556_FB_BASE	0xb0000000UL
++#define RG556_FB_STRIDE	4320
++#define RG556_FB_ROWS	1920
++#define RG556_BAR_ROWS	50
++#define RG556_BAR_LEN	(RG556_BAR_ROWS * RG556_FB_STRIDE)
++
++static void __iomem *rg556_fb;
++
++static unsigned long rg556_bar_off(int k)
++{
++	return (80UL + 100UL * k) * RG556_FB_STRIDE;
++}
++
++static void rg556_fill(void __iomem *p, unsigned long len)
++{
++	unsigned long i;
++
++	for (i = 0; i < len; i += 4)
++		writel_relaxed(0xffffffff, p + i);
++	wmb();
++}
++
++void __init rg556_diag_early_bar(int k)
++{
++	void __iomem *p = early_ioremap(RG556_FB_BASE + rg556_bar_off(k), RG556_BAR_LEN);
++
++	if (!p)
++		return;
++	rg556_fill(p, RG556_BAR_LEN);
++	early_iounmap(p, RG556_BAR_LEN);
++}
++
++/*
++ * rg556.spin=<ms>: at the end of setup_arch, before any initcall, busy-loop <ms> and fill a progress strip
++ * (rows 1032..1038) by the arch counter. Stops it before the end, something outside the kernel's code stops the CPU
++ * or the picture at a fixed time after LK's jump.
++ */
++static unsigned int rg556_spin_ms;
++static int __init rg556_spin_setup(char *s)
++{
++	return kstrtouint(s, 0, &rg556_spin_ms);
++}
++early_param("rg556.spin", rg556_spin_setup);
++
++void __init rg556_diag_spin(void)
++{
++	u64 f = read_sysreg(cntfrq_el0), t0 = read_sysreg(cntvct_el0), dt;
++	unsigned long len = 7UL * RG556_FB_STRIDE;
++	void __iomem *p;
++	unsigned int done = 0, want, x, y;
++
++	if (!rg556_spin_ms || !f)
++		return;
++	p = early_ioremap(RG556_FB_BASE + 1032UL * RG556_FB_STRIDE, len);
++	if (!p)
++		return;
++	dt = f * rg556_spin_ms / 1000;
++	for (;;) {
++		u64 e = read_sysreg(cntvct_el0) - t0;
++
++		want = e >= dt ? 1080 : (unsigned int)(e * 1080 / dt);
++		for (x = done; x < want; x++)
++			for (y = 0; y < 7; y++)
++				writel_relaxed(0xff00ff00, p + y * RG556_FB_STRIDE + x * 4);
++		done = want;
++		if (e >= dt)
++			break;
++	}
++	wmb();
++	early_iounmap(p, len);
++}
++
++void rg556_diag_bar(int k)
++{
++	if (rg556_fb)
++		rg556_fill(rg556_fb + rg556_bar_off(k), RG556_BAR_LEN);
++}
++
++static int rg556_diag_panic(struct notifier_block *nb, unsigned long event, void *data)
++{
++	if (rg556_fb)
++		rg556_fill(rg556_fb, 60UL * RG556_FB_STRIDE);
++	return NOTIFY_DONE;
++}
++
++#define RG556_STATUS_Y	1040
++#define RG556_PIN_Y0	1060
++#define RG556_PINS	14
++#define RG556_TXT_Y0	(RG556_PIN_Y0 + RG556_PINS * 16 + 8)
++#define RG556_COLS	(1080 / 8)
++#define RG556_LINES	((RG556_FB_ROWS - RG556_TXT_Y0) / 16)
++#define RG556_KEEP	8
++static const struct font_desc *rg556_font;
++static char rg556_hist[RG556_LINES][RG556_COLS];
++static int rg556_line, rg556_col;
++static char rg556_pin[RG556_PINS][RG556_COLS];
++static int rg556_npin;
++
++/* Lines that explain a crash stay in a pinned block above the scrolling log (last RG556_PINS of them). */
++static void rg556_pin_line(const char *l)
++{
++	static const char *const keys[] = { "unhandled", "segfault", "Unable to handle", "Internal error", "pc :",
++		"lr :", "esr", "Kernel panic", "Attempted to kill", "stage1", "Call trace", "SError", "Oops", "BUG", "comm:" };
++	char buf[RG556_COLS + 1];
++	int i, k, hit = 0;
++	const u8 *g;
++	void __iomem *p;
++
++	memcpy(buf, l, RG556_COLS);
++	buf[RG556_COLS] = 0;
++	for (k = 0; k < ARRAY_SIZE(keys) && !hit; k++)
++		hit = strnstr(buf, keys[k], RG556_COLS) != NULL;
++	if (!hit)
++		return;
++	if (rg556_npin == RG556_PINS) {
++		memmove(rg556_pin[0], rg556_pin[1], (RG556_PINS - 1) * RG556_COLS);
++		rg556_npin--;
++	}
++	memcpy(rg556_pin[rg556_npin++], l, RG556_COLS);
++	for (k = 0; k < rg556_npin; k++)
++		for (i = 0; i < RG556_COLS; i++) {
++			unsigned char c = rg556_pin[k][i];
++			int x, y;
++
++			g = (const u8 *)rg556_font->data + c * 16;
++			p = rg556_fb + (RG556_PIN_Y0 + k * 16UL) * RG556_FB_STRIDE + i * 32UL;
++			for (y = 0; y < 16; y++, p += RG556_FB_STRIDE)
++				for (x = 0; x < 8; x++)
++					writel_relaxed((g[y] & (0x80 >> x)) ? 0xff00ffff : 0xff000000, p + x * 4);
++		}
++}
++
++static void rg556_put(int line, int col, unsigned char c)
++{
++	const u8 *g = (const u8 *)rg556_font->data + c * 16;
++	void __iomem *p = rg556_fb + (RG556_TXT_Y0 + line * 16UL) * RG556_FB_STRIDE + col * 32UL;
++	int x, y;
++
++	for (y = 0; y < 16; y++, p += RG556_FB_STRIDE)
++		for (x = 0; x < 8; x++)
++			writel_relaxed((g[y] & (0x80 >> x)) ? 0xffffffff : 0xff000000, p + x * 4);
++}
++
++static void rg556_clear_lines(int from, int to)
++{
++	void __iomem *p = rg556_fb + (RG556_TXT_Y0 + from * 16UL) * RG556_FB_STRIDE;
++	unsigned long i, len = (to - from) * 16UL * RG556_FB_STRIDE;
++
++	for (i = 0; i < len; i += 4)
++		writel_relaxed(0xff000000, p + i);
++}
++
++static void rg556_newline(void)
++{
++	int l, c;
++
++	rg556_pin_line(rg556_hist[rg556_line]);
++	rg556_line++;
++	rg556_col = 0;
++	if (rg556_line < RG556_LINES)
++		return;
++	for (l = 0; l < RG556_KEEP; l++) {
++		memcpy(rg556_hist[l], rg556_hist[RG556_LINES - RG556_KEEP + l], RG556_COLS);
++		for (c = 0; c < RG556_COLS; c++)
++			rg556_put(l, c, rg556_hist[l][c]);
++	}
++	rg556_clear_lines(RG556_KEEP, RG556_LINES);
++	memset(rg556_hist[RG556_KEEP], ' ', (RG556_LINES - RG556_KEEP) * RG556_COLS);
++	rg556_line = RG556_KEEP;
++}
++
++static void rg556_status(void)
++{
++	char b[RG556_COLS + 1];
++	int i, n;
++	const u8 *g;
++	void __iomem *p;
++
++	n = scnprintf(b, sizeof(b), "STATUS v20d-stack1 jiffies=%lu irqs=%llu ktime=%llums hyp_avail=%d in_hyp=%d cntfrq=%lu",
++		      jiffies, (unsigned long long)kstat_cpu(0).irqs_sum,
++		      (unsigned long long)(ktime_get_mono_fast_ns() / 1000000), is_hyp_mode_available(),
++		      is_kernel_in_hyp_mode(), (unsigned long)arch_timer_get_cntfrq());
++	for (i = 0; i < RG556_COLS; i++) {
++		unsigned char c = i < n ? b[i] : ' ';
++		int x, y;
++
++		g = (const u8 *)rg556_font->data + c * 16;
++		p = rg556_fb + (unsigned long)RG556_STATUS_Y * RG556_FB_STRIDE + i * 32UL;
++		for (y = 0; y < 16; y++, p += RG556_FB_STRIDE)
++			for (x = 0; x < 8; x++)
++				writel_relaxed((g[y] & (0x80 >> x)) ? 0xffffff00 : 0xff000000, p + x * 4);
++	}
++}
++
++/* set once a framebuffer driver has registered (rg556_beat_fn); rg556.textcon=1 keeps text and STATUS on */
++static bool rg556_textcon_keep, rg556_quiet;
++/*
++ * Silent from registration until core_initcall: no synchronous write-combined framebuffer output while smp_init
++ * brings up the secondary CPUs (avoid synchronous framebuffer writes during secondary CPU bring-up).
++ */
++static bool rg556_smp_hold = true;
++
++static void rg556_con_write(struct console *con, const char *s, unsigned int n)
++{
++	unsigned int i;
++
++	if (READ_ONCE(rg556_quiet) || READ_ONCE(rg556_smp_hold))
++		return;
++	for (i = 0; i < n; i++) {
++		unsigned char c = s[i];
++
++		if (c == '\n') {
++			rg556_newline();
++			continue;
++		}
++		if (c == '\r')
++			continue;
++		if (rg556_col == RG556_COLS)
++			rg556_newline();
++		rg556_hist[rg556_line][rg556_col] = c;
++		rg556_put(rg556_line, rg556_col++, c);
++	}
++	rg556_status();
++	wmb();
++}
++
++/*
++ * On an oops or a panic the last 120 lines of the kernel log are written over the whole screen (8x16, 135 columns),
++ * straight from the printk buffer: also lines that never reached a console and lines that scrolled away.
++ */
++#define RG556_DUMP_LINES	120
++static char rg556_dump[RG556_DUMP_LINES][RG556_COLS + 1];
++
++static void rg556_dump_draw(int line, const char *t)
++{
++	size_t n = strnlen(t, RG556_COLS);
++	int i, x, y;
++
++	for (i = 0; i < RG556_COLS; i++) {
++		unsigned char c = i < n ? t[i] : ' ';
++		const u8 *g;
++		void __iomem *p = rg556_fb + line * 16UL * RG556_FB_STRIDE + i * 32UL;
++
++		if (c == '\n' || c < ' ')
++			c = ' ';
++		g = (const u8 *)rg556_font->data + c * 16;
++		for (y = 0; y < 16; y++, p += RG556_FB_STRIDE)
++			for (x = 0; x < 8; x++)
++				writel_relaxed((g[y] & (0x80 >> x)) ? 0xffffffff : 0xff400000, p + x * 4);
++	}
++}
++
++static void rg556_kmsg_dump(struct kmsg_dumper *dumper, struct kmsg_dump_detail *detail)
++{
++	static struct kmsg_dump_iter iter;
++	char line[256];
++	size_t len;
++	int n = 0, i, first;
++
++	if (!rg556_fb || !rg556_font)
++		return;
++	kmsg_dump_rewind(&iter);
++	while (kmsg_dump_get_line(&iter, false, line, sizeof(line) - 1, &len)) {
++		line[len] = 0;
++		strscpy(rg556_dump[n % RG556_DUMP_LINES], line, RG556_COLS + 1);
++		n++;
++	}
++	first = n > RG556_DUMP_LINES ? n - RG556_DUMP_LINES : 0;
++	for (i = 0; i < RG556_DUMP_LINES; i++)
++		rg556_dump_draw(i, first + i < n ? rg556_dump[(first + i) % RG556_DUMP_LINES] : "");
++	wmb();
++}
++
++static struct kmsg_dumper rg556_dumper = {
++	.dump = rg556_kmsg_dump,
++	.max_reason = KMSG_DUMP_OOPS,
++};
++
++static struct timer_list rg556_beat;
++
++static int __init rg556_textcon_setup(char *s)
++{
++	rg556_textcon_keep = s && *s == '1';
++	return 1;
++}
++__setup("rg556.textcon=", rg556_textcon_setup);
++
++#ifdef CONFIG_FB_CORE
++extern int num_registered_fb;	/* drivers/video/fbdev/core/fb_internal.h */
++#endif
++
++static bool rg556_fb_owned(void)
++{
++#ifdef CONFIG_FB_CORE
++	return !rg556_textcon_keep && READ_ONCE(num_registered_fb) > 0;
++#else
++	return false;
++#endif
++}
++
++static void rg556_beat_fn(struct timer_list *t)
++{
++	if (rg556_fb_owned()) {
++		WRITE_ONCE(rg556_quiet, true);	/* the console's next write returns at once; the timer is not re-armed */
++		pr_info("rg556-diag: a framebuffer driver owns the picture now, text console and STATUS line off\n");
++		return;
++	}
++	if (!READ_ONCE(rg556_smp_hold))
++		rg556_status();	/* STATUS line every 100 ms: it stops changing when the CPU stops */
++	wmb();
++	mod_timer(&rg556_beat, jiffies + msecs_to_jiffies(100));
++}
++
++static struct console rg556_con = {
++	.name	= "rg556fb",
++	.write	= rg556_con_write,
++	.flags	= CON_PRINTBUFFER | CON_ENABLED | CON_ANYTIME,
++	.index	= -1,
++};
++
++static struct notifier_block rg556_diag_panic_nb = {
++	.notifier_call = rg556_diag_panic,
++	.priority = INT_MAX,
++};
++
++static int __init rg556_diag_init(void)
++{
++	rg556_fb = ioremap_wc(RG556_FB_BASE, RG556_FB_ROWS * RG556_FB_STRIDE);
++	if (!rg556_fb) {
++		pr_err("rg556-diag: cannot map the framebuffer\n");
++		return 0;
++	}
++	atomic_notifier_chain_register(&panic_notifier_list, &rg556_diag_panic_nb);
++	rg556_diag_bar(6);
++	rg556_font = find_font("VGA8x16");
++	if (rg556_font) {
++		memset(rg556_hist, ' ', sizeof(rg556_hist));
++		rg556_clear_lines(0, RG556_LINES);
++		register_console(&rg556_con);
++		kmsg_dump_register(&rg556_dumper);
++		timer_setup(&rg556_beat, rg556_beat_fn, 0);
++		mod_timer(&rg556_beat, jiffies + msecs_to_jiffies(100));
++	}
++	pr_info("rg556-diag: bars 0-6\n");
++	return 0;
++}
++early_initcall(rg556_diag_init);
++
++static int __init rg556_diag_smp_release(void)
++{
++	WRITE_ONCE(rg556_smp_hold, false);
++	pr_info("rg556-diag: text console on again (after smp_init, %u CPUs online)\n", num_online_cpus());
++	return 0;
++}
++core_initcall(rg556_diag_smp_release);
++
++/*
++ * What LK left in the DPU (r6p0 at 0x31000000, VPU domain on while LK's picture shows): version and the first
++ * layers (address 0x30, ctrl 0x40, dst/src size 0x44/0x48, pitch 0x4c, pos 0x50; layer stride 0x40), read only,
++ * to check the simple-framebuffer values (stripes = pitch/format or a second layer).
++ */
++static void __init rg556_dpu_dump(void)
++{
++	void __iomem *r = ioremap(0x31000000UL, 0x200);
++	int i;
++
++	if (!r)
++		return;
++	pr_info("rg556-diag: dpu version %08x ctrl %08x cfg0 %08x cfg1 %08x size? %08x %08x %08x %08x\n",
++		readl(r), readl(r + 0x04), readl(r + 0x08), readl(r + 0x0c),
++		readl(r + 0x10), readl(r + 0x14), readl(r + 0x18), readl(r + 0x1c));
++	for (i = 0; i < 4; i++) {
++		void __iomem *l = r + i * 0x40;
++
++		pr_info("rg556-diag: dpu layer%d addr %08x ctrl %08x dst %08x src %08x pitch %08x pos %08x alpha %08x crop %08x\n",
++			i, readl(l + 0x30), readl(l + 0x40), readl(l + 0x44), readl(l + 0x48), readl(l + 0x4c),
++			readl(l + 0x50), readl(l + 0x54), readl(l + 0x60));
++	}
++	iounmap(r);
++}
++
++static int __init rg556_diag_late(void)
++{
++	rg556_diag_bar(8);
++	rg556_dpu_dump();
++	pr_info("rg556-diag: framebuffers registered by now: %d\n",
++#ifdef CONFIG_FB_CORE
++		num_registered_fb
++#else
++		-1
++#endif
++		);
++	return 0;
++}
++late_initcall_sync(rg556_diag_late);
+diff --git a/arch/arm64/kernel/setup.c b/arch/arm64/kernel/setup.c
+index 23c05dc7a..b924fdf18 100644
+--- a/arch/arm64/kernel/setup.c
++++ b/arch/arm64/kernel/setup.c
+@@ -278,6 +278,9 @@ u64 cpu_logical_map(unsigned int cpu)
+ 	return __cpu_logical_map[cpu];
+ }
+ 
++void rg556_diag_early_bar(int k);
++void rg556_diag_spin(void);
++
+ void __init __no_sanitize_address setup_arch(char **cmdline_p)
+ {
+ 	setup_initial_init_mm(_text, _etext, _edata, _end);
+@@ -288,8 +291,10 @@ void __init __no_sanitize_address setup_arch(char **cmdline_p)
+ 
+ 	early_fixmap_init();
+ 	early_ioremap_init();
++	rg556_diag_early_bar(1);
+ 
+ 	setup_machine_fdt(__fdt_pointer);
++	rg556_diag_early_bar(2);
+ 
+ 	/*
+ 	 * Initialise the static keys early as they may be enabled by the
+@@ -332,6 +337,7 @@ void __init __no_sanitize_address setup_arch(char **cmdline_p)
+ 	arm64_memblock_init();
+ 
+ 	paging_init();
++	rg556_diag_early_bar(3);
+ 
+ 	acpi_table_upgrade();
+ 
+@@ -358,6 +364,8 @@ void __init __no_sanitize_address setup_arch(char **cmdline_p)
+ 
+ 	init_bootcpu_ops();
+ 	smp_init_cpus();
++	rg556_diag_early_bar(4);
++	rg556_diag_spin();
+ 	smp_build_mpidr_hash();
+ 
+ #ifdef CONFIG_ARM64_SW_TTBR0_PAN
+diff --git a/arch/arm64/mm/flush.c b/arch/arm64/mm/flush.c
+index fbf08b543..49becf563 100644
+--- a/arch/arm64/mm/flush.c
++++ b/arch/arm64/mm/flush.c
+@@ -10,16 +10,32 @@
+ #include <linux/mm.h>
+ #include <linux/libnvdimm.h>
+ #include <linux/pagemap.h>
++#include <linux/smp.h>
++#include <linux/irqflags.h>
+ 
+ #include <asm/cacheflush.h>
+ #include <asm/cache.h>
+ #include <asm/tlbflush.h>
+ 
++/*
++ * RG556/UMS9620 (Cortex-A55, VIPT L1I = aliasing): "ic ialluis" hangs on this SoC, so the mainline aliasing path
++ * (icache_inval_all_pou) is only dsb+isb here. Invalidation by the kernel's VA ("ic ivau") does not reach a user
++ * mapping's alias, so for aliasing caches the whole local I-cache goes with "ic iallu" (not broadcast), on every
++ * online CPU (IPI when more than one runs).
++ */
++static void rg556_ic_iallu_local(void *unused)
++{
++	asm volatile("ic iallu\n\tdsb nsh\n\tisb" ::: "memory");
++}
++
+ void sync_icache_aliases(unsigned long start, unsigned long end)
+ {
+ 	if (icache_is_aliasing()) {
+ 		dcache_clean_pou(start, end);
+-		icache_inval_all_pou();
++		if (num_online_cpus() > 1 && !irqs_disabled())
++			on_each_cpu(rg556_ic_iallu_local, NULL, 1);
++		else
++			rg556_ic_iallu_local(NULL);
+ 	} else {
+ 		/*
+ 		 * Don't issue kick_all_cpus_sync() after I-cache invalidation
+@@ -29,6 +45,16 @@ void sync_icache_aliases(unsigned long start, unsigned long end)
+ 	}
+ }
+ 
++static int __init rg556_icache_selftest(void)
++{
++	pr_info("rg556 icache: CTR_EL0 0x%x, %s; ic iallu test ...\n", read_cpuid_cachetype(),
++		icache_is_aliasing() ? "aliasing (VIPT): user pages via ic iallu" : "not aliasing: ic ivau");
++	rg556_ic_iallu_local(NULL);
++	pr_info("rg556 icache: ic iallu ok\n");
++	return 0;
++}
++late_initcall(rg556_icache_selftest);
++
+ static void flush_ptrace_access(struct vm_area_struct *vma, unsigned long start,
+ 				unsigned long end)
+ {
+diff --git a/drivers/gpio/gpio-eic-sprd.c b/drivers/gpio/gpio-eic-sprd.c
+index 3b7ebcf12..957ae1bb2 100644
+--- a/drivers/gpio/gpio-eic-sprd.c
++++ b/drivers/gpio/gpio-eic-sprd.c
+@@ -54,7 +54,7 @@
+  * The digital-chip EIC controller can support maximum 3 banks, and each bank
+  * contains 8 EICs.
+  */
+-#define SPRD_EIC_MAX_BANK		3
++#define SPRD_EIC_MAX_BANK		6	/* UMS9620: 6 banks (48 lines); the RG556 SD card detect is eic-sync 35 */
+ #define SPRD_EIC_PER_BANK_NR		8
+ #define SPRD_EIC_DATA_MASK		GENMASK(7, 0)
+ #define SPRD_EIC_BIT(x)			((x) & (SPRD_EIC_PER_BANK_NR - 1))
+diff --git a/drivers/input/joystick/rg556-mcu-joypad.c b/drivers/input/joystick/rg556-mcu-joypad.c
+index 34b041b1b..936191909 100644
+--- a/drivers/input/joystick/rg556-mcu-joypad.c
++++ b/drivers/input/joystick/rg556-mcu-joypad.c
+@@ -17,6 +17,7 @@
+ #include <linux/delay.h>
+ #include <linux/gpio/consumer.h>
+ #include <linux/input.h>
++#include <linux/input/rg556-joypad.h>
+ #include <linux/leds.h>
+ #include <linux/math.h>
+ #include <linux/mod_devicetable.h>
+@@ -102,6 +103,7 @@ struct rg556_mcu_joypad {
+ 	struct delayed_work poll_work;
+ 	unsigned int poll_interval_ms;
+ 	bool input_opened;
++	bool merged;		/* axes go to the singleadc joypad, no own input device */
+ 
+ 	struct rg556_axis_cal cal[RG556_NUM_AXES];
+ 	u16 last_raw[RG556_NUM_AXES];
+@@ -355,8 +357,9 @@ static int rg556_mcu_calibrate_locked(struct rg556_mcu_joypad *jp,
+ 	return 0;
+ }
+ 
+-static void rg556_mcu_report_locked(struct rg556_mcu_joypad *jp,
+-				    const u16 raw[RG556_NUM_AXES])
++static void rg556_mcu_scale_locked(struct rg556_mcu_joypad *jp,
++				   const u16 raw[RG556_NUM_AXES],
++				   s32 v[RG556_PAD_AXES])
+ {
+ 	s32 lx, ly, rx, ry, lt, rt;
+ 	int a;
+@@ -385,15 +388,49 @@ static void rg556_mcu_report_locked(struct rg556_mcu_joypad *jp,
+ 	lt = rg556_apply_trigger_deadzone(lt, jp->deadzone_triggers);
+ 	rt = rg556_apply_trigger_deadzone(rt, jp->deadzone_triggers);
+ 
+-	input_report_abs(jp->input, ABS_X,  lx);
+-	input_report_abs(jp->input, ABS_Y,  ly);
+-	input_report_abs(jp->input, ABS_RX, rx);
+-	input_report_abs(jp->input, ABS_RY, ry);
+-	input_report_abs(jp->input, ABS_Z,  lt);
+-	input_report_abs(jp->input, ABS_RZ, rt);
++	/* order of rg556_axis_codes / RG556_PAD_AXES: X, Y, RX, RY, Z, RZ */
++	v[0] = lx;
++	v[1] = ly;
++	v[2] = rx;
++	v[3] = ry;
++	v[4] = lt;
++	v[5] = rt;
++}
++
++static void rg556_mcu_report_locked(struct rg556_mcu_joypad *jp,
++				    const u16 raw[RG556_NUM_AXES])
++{
++	s32 v[RG556_PAD_AXES];
++	int a;
++
++	rg556_mcu_scale_locked(jp, raw, v);
++	for (a = 0; a < RG556_PAD_AXES; a++)
++		input_report_abs(jp->input, rg556_axis_codes[a], v[a]);
+ 	input_sync(jp->input);
+ }
+ 
++/* Called from the singleadc joypad's poller (one gamepad for userspace). */
++static int rg556_mcu_fetch(void *ctx, s32 v[RG556_PAD_AXES])
++{
++	struct rg556_mcu_joypad *jp = ctx;
++	u16 axes[RG556_NUM_AXES];
++	int ret;
++
++	mutex_lock(&jp->lock);
++	ret = rg556_mcu_xfer_locked(jp, axes);
++	if (!ret)
++		rg556_mcu_scale_locked(jp, axes, v);
++	else if (ret != -EBADMSG)
++		dev_err_ratelimited(jp->dev, "SPI transfer failed: %d\n", ret);
++	mutex_unlock(&jp->lock);
++	return ret;
++}
++
++static void rg556_mcu_unmerge_action(void *data)
++{
++	rg556_pad_set_axes_source(NULL, NULL);
++}
++
+ static void rg556_mcu_poll_work(struct work_struct *work)
+ {
+ 	struct rg556_mcu_joypad *jp =
+@@ -905,7 +942,7 @@ static int rg556_mcu_probe(struct spi_device *spi)
+ {
+ 	struct device *dev = &spi->dev;
+ 	struct rg556_mcu_joypad *jp;
+-	struct input_dev *input;
++	struct input_dev *input = NULL;
+ 	char name[24];
+ 	int i, ret;
+ 
+@@ -982,29 +1019,33 @@ static int rg556_mcu_probe(struct spi_device *spi)
+ 	jp->led_mode = 1;
+ 	jp->led_dirty = true;
+ 
+-	input = devm_input_allocate_device(dev);
+-	if (!input)
+-		return -ENOMEM;
+-
+-	jp->input = input;
+-	input_set_drvdata(input, jp);
+-
+-	input->name = "Anbernic RG556 Analog Sticks";
+-	device_property_read_string(dev, "joypad-name", &input->name);
+-	input->phys = dev_name(dev);
+-	input->id.bustype = BUS_SPI;
+-	input->id.vendor = 0x484b;
+-	input->id.product = 0x1101;
+-	input->id.version = 0x0100;
+-	input->open = rg556_mcu_input_open;
+-	input->close = rg556_mcu_input_close;
+-
+-	for (i = 0; i < 4; i++)
+-		input_set_abs_params(input, rg556_axis_codes[i],
+-				     RG556_AXIS_MIN, RG556_AXIS_MAX, 0, 0);
+-	for (i = 4; i < RG556_NUM_AXES; i++)
+-		input_set_abs_params(input, rg556_axis_codes[i],
+-				     RG556_TRIG_MIN, RG556_TRIG_MAX, 0, 0);
++	/* One gamepad: hand the axes to the singleadc joypad when it is there. */
++	jp->merged = rg556_pad_wants_axes();
++	if (!jp->merged) {
++		input = devm_input_allocate_device(dev);
++		if (!input)
++			return -ENOMEM;
++
++		jp->input = input;
++		input_set_drvdata(input, jp);
++
++		input->name = "Anbernic RG556 Analog Sticks";
++		device_property_read_string(dev, "joypad-name", &input->name);
++		input->phys = dev_name(dev);
++		input->id.bustype = BUS_SPI;
++		input->id.vendor = 0x484b;
++		input->id.product = 0x1101;
++		input->id.version = 0x0100;
++		input->open = rg556_mcu_input_open;
++		input->close = rg556_mcu_input_close;
++
++		for (i = 0; i < 4; i++)
++			input_set_abs_params(input, rg556_axis_codes[i],
++					     RG556_AXIS_MIN, RG556_AXIS_MAX, 0, 0);
++		for (i = 4; i < RG556_NUM_AXES; i++)
++			input_set_abs_params(input, rg556_axis_codes[i],
++					     RG556_TRIG_MIN, RG556_TRIG_MAX, 0, 0);
++	}
+ 
+ 	mutex_lock(&jp->lock);
+ 	ret = rg556_mcu_calibrate_locked(jp, false, false);
+@@ -1013,9 +1054,16 @@ static int rg556_mcu_probe(struct spi_device *spi)
+ 		dev_warn(dev, "initial MCU auto-calibration failed (%d), using defaults\n",
+ 			 ret);
+ 
+-	ret = input_register_device(input);
+-	if (ret)
+-		return dev_err_probe(dev, ret, "failed to register input device\n");
++	if (jp->merged) {
++		rg556_pad_set_axes_source(rg556_mcu_fetch, jp);
++		ret = devm_add_action_or_reset(dev, rg556_mcu_unmerge_action, jp);
++		if (ret)
++			return ret;
++	} else {
++		ret = input_register_device(input);
++		if (ret)
++			return dev_err_probe(dev, ret, "failed to register input device\n");
++	}
+ 
+ 	ret = devm_device_add_group(dev, &rg556_mcu_attr_group);
+ 	if (ret)
+@@ -1032,7 +1080,8 @@ static int rg556_mcu_probe(struct spi_device *spi)
+ 		dev_warn(dev, "failed to register stick-ring LED: %d\n", ret);
+ #endif
+ 
+-	dev_info(dev, "RG556 SPI MCU joypad ready (poll %u ms, auto_range=%u, ver=%02x%02x%02x)\n",
++	dev_info(dev, "RG556 SPI MCU joypad ready (%s, poll %u ms, auto_range=%u, ver=%02x%02x%02x)\n",
++		 jp->merged ? "axes on the singleadc joypad" : "own input device",
+ 		 jp->poll_interval_ms, jp->auto_range,
+ 		 jp->mcu_ver[0], jp->mcu_ver[1], jp->mcu_ver[2]);
+ 
+diff --git a/drivers/input/joystick/rg556-singleadc-joypad.c b/drivers/input/joystick/rg556-singleadc-joypad.c
+index 91beff3d4..397fb7c55 100644
+--- a/drivers/input/joystick/rg556-singleadc-joypad.c
++++ b/drivers/input/joystick/rg556-singleadc-joypad.c
+@@ -18,6 +18,7 @@
+ #include <linux/gpio/consumer.h>
+ #include <linux/iio/consumer.h>
+ #include <linux/input.h>
++#include <linux/input/rg556-joypad.h>
+ #include <linux/math.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/module.h>
+@@ -40,12 +41,68 @@
+ #define SINGLEADC_CAL_SAMPLES		16
+ #define SINGLEADC_RAW_SEED_SPAN		450
+ #define SINGLEADC_MIN_SPAN		32
++#define RG556_TRIG_DOWN			(SINGLEADC_TRIG_MAX / 2)	/* 50 % */
++#define RG556_TRIG_UP			(SINGLEADC_TRIG_MAX * 2 / 5)	/* 40 % */
+ 
+ static bool use_adc_mux;
+ module_param(use_adc_mux, bool, 0444);
+ MODULE_PARM_DESC(use_adc_mux,
+ 		 "Read sticks/triggers from PMIC ADC mux instead of SPI MCU (default: false)");
+ 
++static bool trigger_gpios;
++module_param(trigger_gpios, bool, 0444);
++MODULE_PARM_DESC(trigger_gpios,
++		 "Read BTN_TL2/BTN_TR2 from their GPIOs instead of the MCU's Hall triggers (default: false)");
++
++static bool fn_as_mode = true;
++module_param(fn_as_mode, bool, 0444);
++MODULE_PARM_DESC(fn_as_mode,
++		 "Send the Anbernic key (stock KEY_F10) as BTN_MODE, the Home/menu button of other ROCKNIX handhelds (default: true)");
++
++static bool mcu_axes = true;
++module_param(mcu_axes, bool, 0444);
++MODULE_PARM_DESC(mcu_axes,
++		 "Report the SPI MCU's sticks/triggers on this device: one gamepad (default: true)");
++
++/*
++ * The SPI MCU driver registers its fetch callback here (probe order does not
++ * matter). Until it does, the axes stay at rest.
++ */
++static DEFINE_MUTEX(rg556_pad_hub_lock);
++static rg556_pad_fetch_t rg556_pad_hub_fetch;
++static void *rg556_pad_hub_ctx;
++
++bool rg556_pad_wants_axes(void)
++{
++	struct device_node *np;
++	bool ok;
++
++	if (!mcu_axes || use_adc_mux)
++		return false;
++	np = of_find_compatible_node(NULL, NULL, "singleadc-joypad");
++	if (!np)
++		np = of_find_compatible_node(NULL, NULL, "anbernic,rg556-singleadc-joypad");
++	ok = np && of_device_is_available(np) &&
++	     !of_property_read_bool(np, "anbernic,use-adc-mux");
++	of_node_put(np);
++	return ok;
++}
++EXPORT_SYMBOL_GPL(rg556_pad_wants_axes);
++
++void rg556_pad_set_axes_source(rg556_pad_fetch_t fetch, void *ctx)
++{
++	mutex_lock(&rg556_pad_hub_lock);
++	rg556_pad_hub_fetch = fetch;
++	rg556_pad_hub_ctx = ctx;
++	mutex_unlock(&rg556_pad_hub_lock);
++}
++EXPORT_SYMBOL_GPL(rg556_pad_set_axes_source);
++
++static const unsigned int rg556_pad_axis_codes[RG556_PAD_AXES] = {
++	ABS_X, ABS_Y, ABS_RX, ABS_RY, ABS_Z, ABS_RZ,
++};
++
++
+ struct singleadc_axis {
+ 	unsigned int code;
+ 	int mux_ch;
+@@ -84,6 +141,8 @@ struct rg556_singleadc {
+ 	struct iio_channel *joypad_adc;
+ 	struct iio_channel *trigger_adc;
+ 	bool adc_mux_active;
++	bool mcu_axes_active;
++	bool l2_down, r2_down;	/* digital L2/R2 from ABS_Z/ABS_RZ */
+ 
+ 	u32 poll_interval_ms;
+ 	u32 amux_count;
+@@ -273,8 +332,17 @@ static void singleadc_poll_buttons(struct rg556_singleadc *jp)
+ 
+ 	for (i = 0; i < jp->num_buttons; i++) {
+ 		struct singleadc_button *btn = &jp->buttons[i];
+-		int val = gpiod_get_value_cansleep(btn->desc);
++		int val;
++
++		/*
++		 * RG556 (v18 key test): AP GPIO 4/5 never change with the Hall
++		 * triggers and read "pressed" at rest; L2/R2 come from the MCU.
++		 */
++		if (jp->mcu_axes_active && !trigger_gpios && btn->type == EV_KEY &&
++		    (btn->code == BTN_TL2 || btn->code == BTN_TR2))
++			continue;
+ 
++		val = gpiod_get_value_cansleep(btn->desc);
+ 		if (val < 0)
+ 			continue;
+ 
+@@ -340,6 +408,29 @@ static void singleadc_poll_adc(struct rg556_singleadc *jp)
+ 	mutex_unlock(&jp->lock);
+ }
+ 
++static void singleadc_poll_mcu(struct rg556_singleadc *jp)
++{
++	s32 v[RG556_PAD_AXES];
++	int a, ret = -ENODEV;
++
++	mutex_lock(&rg556_pad_hub_lock);
++	if (rg556_pad_hub_fetch)
++		ret = rg556_pad_hub_fetch(rg556_pad_hub_ctx, v);
++	mutex_unlock(&rg556_pad_hub_lock);
++	if (ret)
++		return;
++	for (a = 0; a < RG556_PAD_AXES; a++)
++		input_report_abs(jp->input, rg556_pad_axis_codes[a], v[a]);
++
++	if (trigger_gpios)
++		return;
++	/* digital L2/R2 with hysteresis: down above 50 % travel, up below 40 % */
++	jp->l2_down = jp->l2_down ? v[4] >= RG556_TRIG_UP : v[4] > RG556_TRIG_DOWN;
++	jp->r2_down = jp->r2_down ? v[5] >= RG556_TRIG_UP : v[5] > RG556_TRIG_DOWN;
++	input_report_key(jp->input, BTN_TL2, jp->l2_down);
++	input_report_key(jp->input, BTN_TR2, jp->r2_down);
++}
++
+ static void singleadc_poll(struct input_dev *input)
+ {
+ 	struct rg556_singleadc *jp = input_get_drvdata(input);
+@@ -347,6 +438,8 @@ static void singleadc_poll(struct input_dev *input)
+ 	singleadc_poll_buttons(jp);
+ 	if (jp->adc_mux_active)
+ 		singleadc_poll_adc(jp);
++	else if (jp->mcu_axes_active)
++		singleadc_poll_mcu(jp);
+ 	input_sync(input);
+ }
+ 
+@@ -473,6 +566,13 @@ static int singleadc_parse_buttons(struct device *dev, struct rg556_singleadc *j
+ 			fwnode_handle_put(child);
+ 			return -EINVAL;
+ 		}
++		/*
++		 * Stock DT: "GPIO KEY F10" (AP GPIO 9) = the Anbernic logo key,
++		 * KEY_F10 for Android. ROCKNIX userspace (pocket-ui, RetroArch)
++		 * takes BTN_MODE as Home/menu. "GPIO BACK KEY" stays KEY_BACK.
++		 */
++		if (fn_as_mode && btn->code == KEY_F10)
++			btn->code = BTN_MODE;
+ 
+ 		if (fwnode_property_read_u32(child, "linux,input-type", &btn->type))
+ 			btn->type = EV_KEY;
+@@ -675,6 +775,29 @@ static int rg556_singleadc_probe(struct platform_device *pdev)
+ 		}
+ 	}
+ 
++	if (!jp->adc_mux_active && rg556_pad_wants_axes()) {
++		struct device_node *mcu;
++
++		mcu = of_find_compatible_node(NULL, NULL, "sprd,spi-mcu-joy");
++		if (!mcu)
++			mcu = of_find_compatible_node(NULL, NULL, "anbernic,rg556-mcu-joypad");
++		jp->mcu_axes_active = mcu && of_device_is_available(mcu);
++		of_node_put(mcu);
++	}
++	if (jp->mcu_axes_active) {
++		if (!trigger_gpios) {
++			input_set_capability(input, EV_KEY, BTN_TL2);
++			input_set_capability(input, EV_KEY, BTN_TR2);
++		}
++		/* same ranges as the MCU driver: sticks -32767..32767, triggers 0..32767 */
++		for (i = 0; i < 4; i++)
++			input_set_abs_params(input, rg556_pad_axis_codes[i],
++					     SINGLEADC_AXIS_MIN, SINGLEADC_AXIS_MAX, 0, 0);
++		for (i = 4; i < RG556_PAD_AXES; i++)
++			input_set_abs_params(input, rg556_pad_axis_codes[i],
++					     SINGLEADC_TRIG_MIN, SINGLEADC_TRIG_MAX, 0, 0);
++	}
++
+ 	ret = input_setup_polling(input, singleadc_poll);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "failed to setup polling\n");
+@@ -691,8 +814,8 @@ static int rg556_singleadc_probe(struct platform_device *pdev)
+ 			dev_warn(dev, "failed to add sysfs group: %d\n", ret);
+ 	}
+ 
+-	dev_info(dev, "RG556 singleadc joypad ready (%d buttons, adc_mux=%u, poll %u ms)\n",
+-		 jp->num_buttons, jp->adc_mux_active, jp->poll_interval_ms);
++	dev_info(dev, "RG556 singleadc joypad ready (%d buttons, adc_mux=%u, mcu_axes=%u, poll %u ms)\n",
++		 jp->num_buttons, jp->adc_mux_active, jp->mcu_axes_active, jp->poll_interval_ms);
+ 
+ 	return 0;
+ }
+diff --git a/drivers/pmdomain/sprd/ums9620-gfx.c b/drivers/pmdomain/sprd/ums9620-gfx.c
+index 48810fd9a..29f1c557d 100644
+--- a/drivers/pmdomain/sprd/ums9620-gfx.c
++++ b/drivers/pmdomain/sprd/ums9620-gfx.c
+@@ -4,9 +4,9 @@
+  * Register layout and order from Unisoc sprd_vpu_pm_domain.c and the
+  * qogirn6pro Mali platform glue in the F50 port.
+  */
+-#include <linux/bitfield.h>
+ #include <linux/clk.h>
+ #include <linux/delay.h>
++#include <linux/io.h>
+ #include <linux/mfd/syscon.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+@@ -27,12 +27,62 @@
+ #define PMU_GPU_CFG		0x2c4
+ #define PMU_GPU_STATE		0x500
+ #define GPU_STATE_MASK		GENMASK(20, 16)
++#define PMU_GPU_RESET		0xb98
++#define GPU_RESET_ASSERTED	BIT(2)
+ #define PMU_GPLL_CFG		0xa20
+ #define GPLL_FORCE_ON		BIT(0)
+ #define GPLL_FORCE_OFF		BIT(1)
+ #define GPU_CORE_GATE		BIT(2)
++#define AON_GPU_EN		BIT(11)
++#define GPU_DVFS_MAP(i)		(0x154 + 4 * (i))
++#define GPU_MAP_SELECTOR	GENMASK(5, 0)
++#define GPU_MAP_VOLT_SLOT	GENMASK(9, 6)
+ #define GPU_DVFS_INDEX		0x794
++#define GPU_INDEX_MASK		GENMASK(2, 0)
+ #define GPU_DVFS_FREQ_UPDATE	0x9ac
++#define GPU_UPDATE_MASK		GENMASK(1, 0)
++#define TOP_GPU_DVFS_CFG	0xd84
++#define TOP_GPU_DVFS_MASK	BIT(6)
++#define TOP_GPU_SW_DVFS		0x4b8
++#define TOP_GPU_SW_DVFS_MASK	BIT(0)
++#define TOP_GPU_VOLT_SLOT0	0x4ec
++#define TOP_GPU_VOLT_MASK	GENMASK(8, 0)
++#define GPU_VOLT_STEP_UV	3125
++#define GPU_MIN_UV		650000 /* W202DS low-frequency profile */
++#define GPU_MAX_UV		750000
++#define GPU_START_INDEX		2
++#define GPU_LAST_MAP_INDEX	6
++#define GPU_CORE_RATE		153600000
++#define GPU_NIC_BASE		0x23018000
++#define GPU_NIC_SIZE		0x100
++#define GPU_NIC_PORT_STRIDE	0x80
++#define GPU_LPC_PORT(i)		(0x4 + 4 * (i))
++#define GPU_LPC_HANDSHAKE	BIT(16)
++
++static const char * const gpu_sources[] = {
++	"rpll-26m", "tgpll-76m8", "core", "tgpll-384m", "tgpll-512m",
++	"gpll", "gpll-div2",
++};
++
++/* The two NIC400 ports use identical values from qogirn6pro and W202DS. */
++static const struct {
++	u32 offset;
++	u32 mask;
++	u32 value;
++} gpu_nic_qos[] = {
++	{ 0x00, 0x00000001, 0x00000000 },
++	{ 0x04, 0xffffffff, 0x0a080808 },
++	{ 0x08, 0x3f3f3f3f, 0x10101010 },
++	{ 0x0c, 0x3f3fffff, 0x20100a0a },
++	{ 0x40, 0x00000003, 0x00000000 },
++	{ 0x44, 0xffffffff, 0x00000000 },
++	{ 0x48, 0x073fffff, 0x00000000 },
++	{ 0x4c, 0xffffffff, 0x00000000 },
++	{ 0x50, 0x073fffff, 0x00000000 },
++	{ 0x60, 0x80000003, 0x00000003 },
++	{ 0x64, 0x3fff3fff, 0x06660666 },
++	{ 0x68, 0x00000701, 0x00000001 },
++};
+ 
+ struct ums9620_gfx_domain {
+ 	struct generic_pm_domain pd;
+@@ -40,7 +90,12 @@ struct ums9620_gfx_domain {
+ 	struct regmap *pmu;
+ 	struct regmap *apb;
+ 	struct regmap *dvfs;
++	struct regmap *top_dvfs;
++	struct regmap *aon;
+ 	struct clk *bus;
++	struct clk *source[ARRAY_SIZE(gpu_sources)];
++	void __iomem *nic;
++	bool needs_reboot;
+ 	struct regulator *supply;
+ 	struct reset_control *reset;
+ };
+@@ -68,96 +123,267 @@ static int ums9620_vpu_on(struct generic_pm_domain *pd)
+ 	return regmap_set_bits(vpu->apb, 0, AON_VPU_EN);
+ }
+ 
+-static int ums9620_gpu_off(struct generic_pm_domain *pd)
++static int ums9620_gpu_init_frequency(struct ums9620_gfx_domain *gpu, int uv)
+ {
+-	struct ums9620_gfx_domain *gpu = container_of(pd, typeof(*gpu), pd);
++	unsigned int i, value;
+ 	int ret;
+ 
+-	ret = regmap_clear_bits(gpu->apb, 0, GPU_CORE_GATE);
++	for (i = GPU_START_INDEX; i <= GPU_START_INDEX + 1; i++) {
++		ret = regmap_read(gpu->dvfs, GPU_DVFS_MAP(i), &value);
++		if (ret)
++			return ret;
++		if ((value & GPU_MAP_SELECTOR) != i)
++			return dev_err_probe(gpu->dev, -EINVAL,
++					     "unexpected GPU index %u clock map: %#x\n",
++					     i, value);
++	}
++
++	ret = regmap_update_bits(gpu->top_dvfs, TOP_GPU_VOLT_SLOT0,
++				 TOP_GPU_VOLT_MASK, uv / GPU_VOLT_STEP_UV);
++	if (ret)
++		return ret;
++	for (i = GPU_START_INDEX; i <= GPU_LAST_MAP_INDEX; i++) {
++		ret = regmap_clear_bits(gpu->dvfs, GPU_DVFS_MAP(i),
++					GPU_MAP_VOLT_SLOT);
++		if (ret)
++			return ret;
++	}
++	ret = regmap_update_bits(gpu->dvfs, GPU_DVFS_FREQ_UPDATE,
++				 GPU_UPDATE_MASK, BIT(0));
++	if (ret)
++		return ret;
++	ret = regmap_clear_bits(gpu->top_dvfs, TOP_GPU_DVFS_CFG,
++				TOP_GPU_DVFS_MASK);
++	if (ret)
++		return ret;
++	ret = regmap_clear_bits(gpu->top_dvfs, TOP_GPU_SW_DVFS,
++				TOP_GPU_SW_DVFS_MASK);
++	if (ret)
++		return ret;
++	ret = regmap_update_bits(gpu->dvfs, GPU_DVFS_INDEX, GPU_INDEX_MASK,
++				 GPU_START_INDEX);
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = regmap_set_bits(gpu->pmu, PMU_GPU_CFG, PMU_FORCE_SHUTDOWN);
+-	if (ret) {
+-		regmap_set_bits(gpu->apb, 0, GPU_CORE_GATE);
++	usleep_range(1000, 1500);
++	ret = regmap_read(gpu->dvfs, GPU_DVFS_INDEX, &value);
++	if (ret)
+ 		return ret;
++	if ((value & GPU_INDEX_MASK) != GPU_START_INDEX ||
++	    regulator_get_voltage(gpu->supply) != uv)
++		return -EIO;
++
++	return 0;
++}
++
++static int ums9620_gpu_init_bus(struct ums9620_gfx_domain *gpu)
++{
++	unsigned int port, i, value;
++	int ret;
++
++	for (port = 0; port < 2; port++) {
++		for (i = 0; i < ARRAY_SIZE(gpu_nic_qos); i++) {
++			u32 mask = gpu_nic_qos[i].mask;
++			void __iomem *reg = gpu->nic + port * GPU_NIC_PORT_STRIDE +
++					    gpu_nic_qos[i].offset;
++
++			value = (readl(reg) & ~mask) | gpu_nic_qos[i].value;
++			writel(value, reg);
++			if ((readl(reg) & mask) != gpu_nic_qos[i].value)
++				return dev_err_probe(gpu->dev, -EIO,
++						     "NIC400 QoS readback failed at port %u offset %#x\n",
++						     port, gpu_nic_qos[i].offset);
++		}
+ 	}
+ 
+-	udelay(50);
+-	regmap_update_bits(gpu->pmu, PMU_GPLL_CFG,
+-			   GPLL_FORCE_ON | GPLL_FORCE_OFF, GPLL_FORCE_OFF);
+-	clk_disable_unprepare(gpu->bus);
+-	regulator_disable(gpu->supply);
++	for (port = 0; port < 2; port++) {
++		ret = regmap_clear_bits(gpu->apb, GPU_LPC_PORT(port),
++					GPU_LPC_HANDSHAKE);
++		if (ret)
++			return ret;
++		ret = regmap_set_bits(gpu->apb, GPU_LPC_PORT(port),
++				      GPU_LPC_HANDSHAKE);
++		if (ret)
++			return ret;
++		ret = regmap_read(gpu->apb, GPU_LPC_PORT(port), &value);
++		if (ret)
++			return ret;
++		if (!(value & GPU_LPC_HANDSHAKE))
++			return dev_err_probe(gpu->dev, -EIO,
++					     "GPU LPC readback failed at port %u\n", port);
++	}
+ 
++	udelay(200);
+ 	return 0;
+ }
+ 
++static int ums9620_gpu_off(struct generic_pm_domain *pd)
++{
++	/*
++	 * First silicon test: keep the top, supply and clocks owned until
++	 * reboot. Panfrost can still idle its shaders via runtime PM.
++	 */
++	return -EBUSY;
++}
++
+ static int ums9620_gpu_on(struct generic_pm_domain *pd)
+ {
+ 	struct ums9620_gfx_domain *gpu = container_of(pd, typeof(*gpu), pd);
+-	unsigned int state;
+-	int ret;
++	unsigned int state, cfg, gpll, gate, reset, off_state;
++	unsigned int sources_enabled = 0;
++	unsigned long rate;
++	bool bus_enabled = false;
++	int ret, uv;
+ 
+-	ret = regulator_enable(gpu->supply);
++	if (gpu->needs_reboot)
++		return -EIO;
++
++	dev_info(gpu->dev, "GPU test: checking inherited GPU state\n");
++	ret = regmap_read(gpu->pmu, PMU_GPU_CFG, &cfg);
++	if (ret)
++		return ret;
++	ret = regmap_read(gpu->pmu, PMU_GPU_STATE, &state);
++	if (ret)
++		return ret;
++	off_state = state & GPU_STATE_MASK;
++	if (!(cfg & PMU_FORCE_SHUTDOWN) || !off_state)
++		return dev_err_probe(gpu->dev, -EBUSY,
++				     "GPU not inherited forced-off (cfg=%#x state=%#x)\n",
++				     cfg, state);
++	ret = regmap_read(gpu->pmu, PMU_GPLL_CFG, &gpll);
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = clk_prepare_enable(gpu->bus);
++	/* Use the PMIC selector inherited from LK; never set a new rail voltage. */
++	dev_info(gpu->dev, "GPU test: validating and enabling VDDGPU\n");
++	uv = regulator_get_voltage(gpu->supply);
++	if (uv < 0)
++		return uv;
++	if (uv < GPU_MIN_UV || uv > GPU_MAX_UV || uv % GPU_VOLT_STEP_UV)
++		return dev_err_probe(gpu->dev, -ERANGE,
++				     "unexpected inherited VDDGPU %d uV\n", uv);
++	ret = regulator_enable(gpu->supply);
+ 	if (ret)
++		return ret;
++	usleep_range(1000, 1500);
++	ret = regulator_is_enabled(gpu->supply);
++	if (ret != 1 || regulator_get_voltage(gpu->supply) != uv) {
++		ret = ret < 0 ? ret : -EIO;
+ 		goto disable_supply;
++	}
+ 
++	dev_info(gpu->dev, "GPU test: VDDGPU %d uV, forcing GPLL on\n", uv);
+ 	ret = regmap_clear_bits(gpu->pmu, PMU_GPLL_CFG, GPLL_FORCE_OFF);
+ 	if (ret)
+-		goto power_off;
++		goto restore_pll;
+ 	udelay(100);
+-
+ 	ret = regmap_set_bits(gpu->pmu, PMU_GPLL_CFG, GPLL_FORCE_ON);
+ 	if (ret)
+-		goto power_off;
++		goto restore_pll;
+ 	udelay(150);
+ 
++	dev_info(gpu->dev, "GPU test: requesting top domain power\n");
+ 	ret = regmap_clear_bits(gpu->pmu, PMU_GPU_CFG, PMU_FORCE_SHUTDOWN);
+ 	if (ret)
+-		goto power_off;
++		goto force_off;
++	ret = regmap_read_poll_timeout(gpu->pmu, PMU_GPU_STATE, state,
++				       !(state & GPU_STATE_MASK), 100, 100000);
++	if (ret)
++		goto force_off;
+ 
++	dev_info(gpu->dev, "GPU test: top is on, enabling seven source clocks\n");
++	while (sources_enabled < ARRAY_SIZE(gpu->source)) {
++		ret = clk_prepare_enable(gpu->source[sources_enabled]);
++		if (ret)
++			goto force_off;
++		sources_enabled++;
++	}
++	rate = clk_get_rate(gpu->source[GPU_START_INDEX]);
++	if (rate != GPU_CORE_RATE) {
++		ret = dev_err_probe(gpu->dev, -EINVAL,
++				    "GPU index %u clock has unexpected rate %lu Hz\n",
++				    GPU_START_INDEX, rate);
++		goto force_off;
++	}
++
++	dev_info(gpu->dev, "GPU test: enabling interface clock\n");
++	ret = clk_prepare_enable(gpu->bus);
++	if (ret)
++		goto force_off;
++	bus_enabled = true;
++	dev_info(gpu->dev, "GPU test: pulsing GPU system reset\n");
+ 	ret = reset_control_assert(gpu->reset);
+ 	if (ret)
+-		goto power_off;
++		goto force_off;
+ 	udelay(10);
+-
+ 	ret = reset_control_deassert(gpu->reset);
+ 	if (ret)
+-		goto power_off;
++		goto force_off;
+ 	usleep_range(300, 400);
+-
+-	ret = regmap_read_poll_timeout(gpu->pmu, PMU_GPU_STATE, state,
+-				       !(state & GPU_STATE_MASK), 50, 10000);
++	ret = regmap_read(gpu->aon, 0, &gate);
++	if (ret)
++		goto force_off;
++	ret = regmap_read(gpu->pmu, PMU_GPU_RESET, &reset);
++	if (ret)
++		goto force_off;
++	ret = regmap_read(gpu->pmu, PMU_GPU_STATE, &state);
+ 	if (ret)
+-		goto power_off;
++		goto force_off;
++	if (!(gate & AON_GPU_EN) || (reset & GPU_RESET_ASSERTED) ||
++	    (state & GPU_STATE_MASK)) {
++		ret = -EHOSTDOWN;
++		goto force_off;
++	}
+ 
++	dev_info(gpu->dev, "GPU test: bus and reset verified, opening GPU core gate\n");
+ 	ret = regmap_set_bits(gpu->apb, 0, GPU_CORE_GATE);
+ 	if (ret)
+-		goto power_off;
++		goto force_off;
+ 	usleep_range(400, 500);
+ 
+-	ret = regmap_update_bits(gpu->dvfs, GPU_DVFS_FREQ_UPDATE, GENMASK(1, 0), BIT(0));
++	/*
++	 * From here on the TOP DVFS fields may have changed. Preserve the
++	 * powered state on failure for the rescue log and require reboot.
++	 */
++	dev_info(gpu->dev, "GPU test: selecting fixed DVFS index %u\n",
++		 GPU_START_INDEX);
++	ret = ums9620_gpu_init_frequency(gpu, uv);
+ 	if (ret)
+-		goto power_off;
++		goto needs_reboot;
+ 
+-	/* Vendor index 0 selects the 26 MHz reference clock. */
+-	ret = regmap_update_bits(gpu->dvfs, GPU_DVFS_INDEX, GENMASK(2, 0), 0);
++	dev_info(gpu->dev, "GPU test: programming NIC400 QoS and LPC\n");
++	ret = ums9620_gpu_init_bus(gpu);
+ 	if (ret)
+-		goto power_off;
+-	usleep_range(200, 300);
++		goto needs_reboot;
+ 
++	dev_info(gpu->dev, "GPU test: fixed 153.6 MHz, NIC400/LPC ready for Panfrost\n");
+ 	return 0;
+ 
+-power_off:
+-	ums9620_gpu_off(pd);
+-	return dev_err_probe(gpu->dev, ret, "GPU power-on sequence failed\n");
++force_off:
++	if (regmap_set_bits(gpu->pmu, PMU_GPU_CFG, PMU_FORCE_SHUTDOWN) ||
++	    regmap_read_poll_timeout(gpu->pmu, PMU_GPU_STATE, state,
++				     (state & GPU_STATE_MASK) == off_state,
++				     100, 100000))
++		goto needs_reboot;
++	if (bus_enabled)
++		clk_disable_unprepare(gpu->bus);
++	while (sources_enabled)
++		clk_disable_unprepare(gpu->source[--sources_enabled]);
++restore_pll:
++	if (regmap_update_bits(gpu->pmu, PMU_GPLL_CFG,
++			       GPLL_FORCE_ON | GPLL_FORCE_OFF, gpll))
++		goto needs_reboot;
+ disable_supply:
+-	regulator_disable(gpu->supply);
+-	return ret;
++	if (regulator_disable(gpu->supply))
++		goto needs_reboot;
++
++	/* Genpd retries a failed attach when unrelated drivers appear. */
++	gpu->needs_reboot = true;
++	return dev_err_probe(gpu->dev, ret, "GPU power-on failed; reboot before retry\n");
++
++needs_reboot:
++	gpu->needs_reboot = true;
++	return dev_err_probe(gpu->dev, ret, "GPU test stopped; reboot before retry\n");
+ }
+ 
+ static int ums9620_gfx_probe(struct platform_device *pdev)
+@@ -181,15 +407,38 @@ static int ums9620_gfx_probe(struct platform_device *pdev)
+ 		return PTR_ERR(domain->apb);
+ 
+ 	if (gpu) {
++		unsigned int i;
++
+ 		domain->dvfs = syscon_regmap_lookup_by_phandle(dev->of_node, "sprd,dvfs");
+ 		if (IS_ERR(domain->dvfs))
+ 			return PTR_ERR(domain->dvfs);
+ 
+-		domain->bus = devm_clk_get(dev, NULL);
++		domain->aon = syscon_regmap_lookup_by_phandle(dev->of_node, "sprd,aon");
++		if (IS_ERR(domain->aon))
++			return PTR_ERR(domain->aon);
++
++		domain->top_dvfs = syscon_regmap_lookup_by_phandle(dev->of_node,
++								  "sprd,top-dvfs");
++		if (IS_ERR(domain->top_dvfs))
++			return PTR_ERR(domain->top_dvfs);
++
++		for (i = 0; i < ARRAY_SIZE(gpu_sources); i++) {
++			domain->source[i] = devm_clk_get(dev, gpu_sources[i]);
++			if (IS_ERR(domain->source[i]))
++				return dev_err_probe(dev, PTR_ERR(domain->source[i]),
++						     "GPU source clock %s\n", gpu_sources[i]);
++		}
++
++		/* Mapping is safe while the GPU is off. Access waits for power-on. */
++		domain->nic = devm_ioremap(dev, GPU_NIC_BASE, GPU_NIC_SIZE);
++		if (!domain->nic)
++			return -ENOMEM;
++
++		domain->bus = devm_clk_get(dev, "bus");
+ 		if (IS_ERR(domain->bus))
+ 			return dev_err_probe(dev, PTR_ERR(domain->bus), "GPU bus clock\n");
+ 
+-		domain->supply = devm_regulator_get(dev, "gpu");
++		domain->supply = devm_regulator_get_optional(dev, "gpu");
+ 		if (IS_ERR(domain->supply))
+ 			return dev_err_probe(dev, PTR_ERR(domain->supply), "GPU supply\n");
+ 
+@@ -204,9 +453,24 @@ static int ums9620_gfx_probe(struct platform_device *pdev)
+ 		domain->pd.name = "vpu_pd_top";
+ 		/* Keep the display clock controllers accessible for bring-up. */
+ 		domain->pd.flags = GENPD_FLAG_ALWAYS_ON;
+-		ret = ums9620_vpu_on(&domain->pd);
+-		if (ret)
+-			return ret;
++		/*
++		 * RG556: LK leaves the display path running (its picture stays on the panel). Writing the pixel PLL
++		 * config or the VPU enable again then froze the picture ~280 ms into boot (27.11. device test).
++		 * Only power the domain on when it is really off.
++		 */
++		{
++			unsigned int state = 0, en = 0;
++
++			regmap_read(domain->pmu, PMU_VPU_STATE, &state);
++			regmap_read(domain->apb, 0, &en);
++			if (!(state & VPU_STATE_MASK) && (en & AON_VPU_EN)) {
++				dev_info(dev, "vpu_pd_top already on (LK), left as it is\n");
++			} else {
++				ret = ums9620_vpu_on(&domain->pd);
++				if (ret)
++					return ret;
++			}
++		}
+ 	}
+ 
+ 	ret = pm_genpd_init(&domain->pd, NULL, gpu);
+@@ -225,7 +489,6 @@ static int ums9620_gfx_probe(struct platform_device *pdev)
+ 
+ static const struct of_device_id ums9620_gfx_of_match[] = {
+ 	{ .compatible = "sprd,ums9620-vpu-pd" },
+-	{ .compatible = "sprd,ums9620-gpu-pd" },
+ 	{ }
+ };
+ 
+@@ -238,3 +501,19 @@ static struct platform_driver ums9620_gfx_driver = {
+ 	},
+ };
+ builtin_platform_driver(ums9620_gfx_driver);
++
++/* The diagnostic boot can blacklist the VPU driver independently. */
++static const struct of_device_id ums9620_gpu_of_match[] = {
++	{ .compatible = "sprd,ums9620-gpu-pd" },
++	{ }
++};
++
++static struct platform_driver ums9620_gpu_driver = {
++	.probe = ums9620_gfx_probe,
++	.driver = {
++		.name = "ums9620-gpu-pd",
++		.of_match_table = ums9620_gpu_of_match,
++		.suppress_bind_attrs = true,
++	},
++};
++builtin_platform_driver(ums9620_gpu_driver);
+diff --git a/drivers/power/supply/aw32257.c b/drivers/power/supply/aw32257.c
+index 70e6abe04..c927d7b51 100644
+--- a/drivers/power/supply/aw32257.c
++++ b/drivers/power/supply/aw32257.c
+@@ -259,7 +259,7 @@ static const struct power_supply_desc aw32257_desc = {
+ static int aw32257_probe(struct i2c_client *client)
+ {
+ 	struct device *dev = &client->dev;
+-	static char *supplied_to[] = { "sc27xx-fgu" };
++	static char *supplied_to[] = { "battery" };
+ 	struct power_supply_config cfg = {
+ 		.fwnode = dev_fwnode(dev),
+ 		.supplied_to = supplied_to,
+diff --git a/drivers/power/supply/sc27xx_fuel_gauge.c b/drivers/power/supply/sc27xx_fuel_gauge.c
+index 0f0d087f5..d4e55ef1d 100644
+--- a/drivers/power/supply/sc27xx_fuel_gauge.c
++++ b/drivers/power/supply/sc27xx_fuel_gauge.c
+@@ -949,7 +949,7 @@ static enum power_supply_property sc27xx_fgu_props[] = {
+ };
+ 
+ static const struct power_supply_desc sc27xx_fgu_desc = {
+-	.name			= "sc27xx-fgu",
++	.name			= "battery",
+ 	.type			= POWER_SUPPLY_TYPE_BATTERY,
+ 	.properties		= sc27xx_fgu_props,
+ 	.num_properties		= ARRAY_SIZE(sc27xx_fgu_props),
+diff --git a/drivers/rtc/rtc-sc27xx.c b/drivers/rtc/rtc-sc27xx.c
+index 2b83561d4..dcc37309e 100644
+--- a/drivers/rtc/rtc-sc27xx.c
++++ b/drivers/rtc/rtc-sc27xx.c
+@@ -629,6 +629,7 @@ static int sprd_rtc_probe(struct platform_device *pdev)
+ 
+ static const struct of_device_id sprd_rtc_of_match[] = {
+ 	{ .compatible = "sprd,sc2731-rtc", },
++	{ .compatible = "sprd,ump96xx-rtc", },
+ 	{ },
+ };
+ MODULE_DEVICE_TABLE(of, sprd_rtc_of_match);
+diff --git a/drivers/spi/spi-sprd-adi.c b/drivers/spi/spi-sprd-adi.c
+index 046c997f3..936d934d0 100644
+--- a/drivers/spi/spi-sprd-adi.c
++++ b/drivers/spi/spi-sprd-adi.c
+@@ -13,6 +13,7 @@
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/reboot.h>
++#include <linux/workqueue.h>
+ #include <linux/spi/spi.h>
+ #include <linux/sizes.h>
+ 
+@@ -481,6 +482,8 @@ static int sprd_adi_restart_ums9620(struct sys_off_data *data)
+ 		reboot_mode = HWRST_STATUS_RECOVERY;
+ 	else if (data->cmd && !strncmp(data->cmd, "panic", 5))
+ 		reboot_mode = HWRST_STATUS_PANIC;
++	else if (data->cmd && !strncmp(data->cmd, "bootloader", 10))
++		reboot_mode = HWRST_STATUS_FASTBOOT;
+ 
+ 	sprd_adi_read(sadi, UMP9620_RST_STATUS, &val);
+ 	val &= ~0xff;
+@@ -517,6 +520,91 @@ static int sprd_adi_power_off_ums9620(struct sys_off_data *data)
+ 	return NOTIFY_DONE;
+ }
+ 
++/*
++ * RG556 PMIC watchdog feeder (rg556.loop=<seconds>). Keeps the PMIC
++ * watchdog armed while Linux runs and sets RST_STATUS to NORMAL mode
++ * so a stalled kernel recovers via a clean normal restart.
++ */
++static unsigned int rg556_loop;
++static struct sprd_adi *rg556_sadi;
++static int __init rg556_loop_setup(char *s)
++{
++	return kstrtouint(s, 0, &rg556_loop) == 0;
++}
++__setup("rg556.loop=", rg556_loop_setup);
++
++#define UMP9620_WDG_BASE	0x40
++
++/*
++ * Feed the PMIC watchdog every 30 seconds. If workqueues stop feeding
++ * it, the PMIC watchdog triggers a normal hardware reset.
++ */
++static void rg556_feed_fn(struct work_struct *w);
++static DECLARE_DELAYED_WORK(rg556_feed, rg556_feed_fn);
++static void rg556_feed_fn(struct work_struct *w)
++{
++	u32 load;
++
++	/* after rg556_loop_off the feeder keeps going with LK's 300 s (rg556_loop is 0 then) */
++	if (!rg556_sadi)
++		return;
++	load = (rg556_loop ?: 300) * 32768;
++	sprd_adi_write(rg556_sadi, UMP9620_WDG_BASE + REG_WDG_LOCK, WDG_UNLOCK_KEY);
++	sprd_adi_write(rg556_sadi, UMP9620_WDG_BASE + REG_WDG_LOAD_HIGH, load >> 16);
++	sprd_adi_write(rg556_sadi, UMP9620_WDG_BASE + REG_WDG_LOAD_LOW, load & WDG_LOAD_MASK);
++	sprd_adi_write(rg556_sadi, UMP9620_WDG_BASE + REG_WDG_LOCK, ~WDG_UNLOCK_KEY);
++	schedule_delayed_work(&rg556_feed, 30 * HZ);
++}
++
++static void rg556_loop_arm(struct sprd_adi *sadi)
++{
++	u32 val, load;
++	int ret;
++
++	if (!rg556_loop)
++		return;
++	rg556_sadi = sadi;
++	load = rg556_loop * 32768;
++	/* Set NORMAL reset mode before arming the watchdog. */
++	ret = sprd_adi_read(sadi, UMP9620_RST_STATUS, &val);
++	if (!ret)
++		ret = sprd_adi_write(sadi, UMP9620_RST_STATUS,
++				    (val & ~0xff) | HWRST_STATUS_NORMAL);
++	if (ret)
++		dev_warn(sadi->dev, "rg556 loop: could not set NORMAL boot mode: %d\n", ret);
++
++	sprd_adi_write(sadi, UMP9620_WDG_BASE + REG_WDG_LOCK, WDG_UNLOCK_KEY);
++	sprd_adi_write(sadi, UMP9620_WDG_BASE + REG_WDG_LOAD_HIGH, load >> 16);
++	sprd_adi_write(sadi, UMP9620_WDG_BASE + REG_WDG_LOAD_LOW, load & WDG_LOAD_MASK);
++	sprd_adi_read(sadi, UMP9620_WDG_BASE + REG_WDG_CTRL, &val);
++	sprd_adi_write(sadi, UMP9620_WDG_BASE + REG_WDG_CTRL, val | BIT_WDG_RUN | BIT_WDG_RST);
++	sprd_adi_write(sadi, UMP9620_WDG_BASE + REG_WDG_LOCK, ~WDG_UNLOCK_KEY);
++	sprd_adi_read(sadi, UMP9620_WDG_BASE + REG_WDG_CTRL, &val);
++	dev_info(sadi->dev, "rg556 loop: PMIC watchdog %u s, fed every 30 s (ctrl 0x%x)\n",
++		 rg556_loop, val);
++	schedule_delayed_work(&rg556_feed, 30 * HZ);
++}
++
++/* Stage 1 writes 1 here once it runs: the test start got through, back to LK's 300-s watchdog and a NORMAL next start. */
++static int rg556_loop_off_set(const char *val, const struct kernel_param *kp)
++{
++	u32 v, load = 300 * 32768;
++
++	if (!rg556_sadi)	/* any write: NORMAL next start + reload 300 s (also usable as a watchdog feed) */
++		return 0;
++	sprd_adi_read(rg556_sadi, UMP9620_RST_STATUS, &v);
++	sprd_adi_write(rg556_sadi, UMP9620_RST_STATUS, (v & ~0xff) | HWRST_STATUS_NORMAL);
++	sprd_adi_write(rg556_sadi, UMP9620_WDG_BASE + REG_WDG_LOCK, WDG_UNLOCK_KEY);
++	sprd_adi_write(rg556_sadi, UMP9620_WDG_BASE + REG_WDG_LOAD_HIGH, load >> 16);
++	sprd_adi_write(rg556_sadi, UMP9620_WDG_BASE + REG_WDG_LOAD_LOW, load & WDG_LOAD_MASK);
++	sprd_adi_write(rg556_sadi, UMP9620_WDG_BASE + REG_WDG_LOCK, ~WDG_UNLOCK_KEY);
++	rg556_loop = 0;
++	pr_info("rg556 loop: off (next start NORMAL, PMIC watchdog 300 s, still fed every 30 s)\n");
++	return 0;
++}
++static const struct kernel_param_ops rg556_loop_off_ops = { .set = rg556_loop_off_set };
++module_param_cb(rg556_loop_off, &rg556_loop_off_ops, NULL, 0200);
++
+ static void sprd_adi_hw_init(struct sprd_adi *sadi)
+ {
+ 	struct device_node *np = sadi->dev->of_node;
+@@ -565,6 +653,8 @@ static void sprd_adi_hw_init(struct sprd_adi *sadi)
+ 	}
+ }
+ 
++static struct sprd_adi_data ums9620_data;
++
+ static int sprd_adi_probe(struct platform_device *pdev)
+ {
+ 	struct device_node *np = pdev->dev.of_node;
+@@ -633,6 +723,9 @@ static int sprd_adi_probe(struct platform_device *pdev)
+ 	if (sadi->data->wdg_rst)
+ 		sadi->data->wdg_rst(sadi);
+ 
++	if (sadi->data == &ums9620_data)
++		rg556_loop_arm(sadi);
++
+ 	ctlr->dev.of_node = pdev->dev.of_node;
+ 	ctlr->bus_num = pdev->id;
+ 	ctlr->num_chipselect = num_chipselect;
+diff --git a/drivers/spi/spi-sprd.c b/drivers/spi/spi-sprd.c
+index 827a307c7..ff8e41b18 100644
+--- a/drivers/spi/spi-sprd.c
++++ b/drivers/spi/spi-sprd.c
+@@ -667,7 +667,13 @@ static int sprd_spi_init_hw(struct sprd_spi *ss, struct spi_transfer *t)
+ 	u16 word_delay, interval;
+ 	u32 val;
+ 
+-	if (d->unit != SPI_DELAY_UNIT_SCK)
++	/*
++	 * The interval register counts source clock cycles. A client that
++	 * does not ask for a delay leaves word_delay zeroed, which the SPI
++	 * core reports as 0 us: take that as "minimum interval" instead of
++	 * refusing every such transfer (RG556 joypad MCU on spi0: -EINVAL).
++	 */
++	if (d->unit != SPI_DELAY_UNIT_SCK && d->value)
+ 		return -EINVAL;
+ 
+ 	val = readl_relaxed(ss->base + SPRD_SPI_CTL0);
+diff --git a/drivers/ufs/host/ufs-sprd.c b/drivers/ufs/host/ufs-sprd.c
+index 65bd8fb96..638af7a97 100644
+--- a/drivers/ufs/host/ufs-sprd.c
++++ b/drivers/ufs/host/ufs-sprd.c
+@@ -62,6 +62,17 @@ static void ufs_sprd_ctrl_uic_compl(struct ufs_hba *hba, bool enable)
+ static int ufs_sprd_get_reset_ctrl(struct device *dev, struct ufs_sprd_rst *rci)
+ {
+ 	rci->rc = devm_reset_control_get(dev, rci->name);
++	if (IS_ERR(rci->rc)) {
++		/* the firmware's own DT names the two resets ufs_soft_rst/ufsdev_soft_rst */
++		const char *legacy = NULL;
++
++		if (!strcmp(rci->name, "controller"))
++			legacy = "ufs_soft_rst";
++		else if (!strcmp(rci->name, "device"))
++			legacy = "ufsdev_soft_rst";
++		if (legacy)
++			rci->rc = devm_reset_control_get(dev, legacy);
++	}
+ 	if (IS_ERR(rci->rc)) {
+ 		dev_err(dev, "failed to get reset ctrl:%s\n", rci->name);
+ 		return PTR_ERR(rci->rc);
+@@ -73,6 +84,23 @@ static int ufs_sprd_get_reset_ctrl(struct device *dev, struct ufs_sprd_rst *rci)
+ static int ufs_sprd_get_syscon_reg(struct device *dev, struct ufs_sprd_syscon *sysci)
+ {
+ 	sysci->regmap = syscon_regmap_lookup_by_phandle(dev->of_node, sysci->name);
++	if (IS_ERR(sysci->regmap)) {
++		/*
++		 * The firmware's own DT does not carry the two named syscon phandles;
++		 * it describes the same registers as (phandle, reg, mask) triples that
++		 * the vendor driver reads. Take the phandle from the triple that lives
++		 * in the same syscon: phy_sram_* are the ANLG one, aon_apb_* the AON/APB.
++		 */
++		const char *legacy = NULL;
++		u32 args[2];
++
++		if (!strcmp(sysci->name, "sprd,ufs-anlg-syscon"))
++			legacy = "phy_sram_init_done";
++		else if (!strcmp(sysci->name, "sprd,aon-apb-syscon"))
++			legacy = "aon_apb_ufs_clk_en";
++		if (legacy)
++			sysci->regmap = syscon_regmap_lookup_by_phandle_args(dev->of_node, legacy, 2, args);
++	}
+ 	if (IS_ERR(sysci->regmap)) {
+ 		dev_err(dev, "failed to get ufs syscon:%s\n", sysci->name);
+ 		return PTR_ERR(sysci->regmap);
+@@ -407,6 +435,8 @@ static struct ufs_sprd_priv n6_ufs = {
+ 
+ static const struct of_device_id __maybe_unused ufs_sprd_of_match[] = {
+ 	{ .compatible = "sprd,ums9620-ufs", .data = &n6_ufs.ufs_hba_sprd_vops},
++	/* the firmware's own DT (Android 13, UFS 1 TB unit) names the same controller this way */
++	{ .compatible = "sprd,ufshc", .data = &n6_ufs.ufs_hba_sprd_vops},
+ 	{},
+ };
+ MODULE_DEVICE_TABLE(of, ufs_sprd_of_match);
+diff --git a/drivers/watchdog/Kconfig b/drivers/watchdog/Kconfig
+index 05008d937..1c4d13895 100644
+--- a/drivers/watchdog/Kconfig
++++ b/drivers/watchdog/Kconfig
+@@ -1084,6 +1084,21 @@ config SPRD_WATCHDOG
+ 	  Say Y here to include watchdog timer supported
+ 	  by Spreadtrum system.
+ 
++config UMP9620_PMIC_WATCHDOG
++	bool "Unisoc UMP9620 PMIC watchdog"
++	depends on MFD_SC27XX_PMIC || COMPILE_TEST
++	depends on REGMAP
++	select WATCHDOG_CORE
++	help
++	  The UMP9620 PMIC (UMS9620/T820 boards such as the Anbernic RG556)
++	  has a 32 kHz watchdog that the bootloader arms for 300 s. On
++	  Android the PM co-processor (CM4, pm_sys) feeds it; without that
++	  firmware the board loses power about 285-290 s after boot. This
++	  driver takes the running watchdog over and lets the watchdog core
++	  ping it until userspace opens /dev/watchdog. Built in only: it reads
++	  the command line (rg556.loop= hands the watchdog to the RG556 test
++	  loop).
++
+ config PM8916_WATCHDOG
+ 	tristate "QCOM PM8916 pmic watchdog"
+ 	depends on OF && MFD_SPMI_PMIC
+diff --git a/drivers/watchdog/Makefile b/drivers/watchdog/Makefile
+index b680e4d3c..3da8197d7 100644
+--- a/drivers/watchdog/Makefile
++++ b/drivers/watchdog/Makefile
+@@ -94,6 +94,7 @@ obj-$(CONFIG_STM32_WATCHDOG) += stm32_iwdg.o
+ obj-$(CONFIG_UNIPHIER_WATCHDOG) += uniphier_wdt.o
+ obj-$(CONFIG_RTD119X_WATCHDOG) += rtd119x_wdt.o
+ obj-$(CONFIG_SPRD_WATCHDOG) += sprd_wdt.o
++obj-$(CONFIG_UMP9620_PMIC_WATCHDOG) += ump9620-pmic-wdt.o
+ obj-$(CONFIG_PM8916_WATCHDOG) += pm8916_wdt.o
+ obj-$(CONFIG_ARM_SMC_WATCHDOG) += arm_smc_wdt.o
+ obj-$(CONFIG_GXP_WATCHDOG) += gxp-wdt.o
+diff --git a/drivers/watchdog/ump9620-pmic-wdt.c b/drivers/watchdog/ump9620-pmic-wdt.c
+new file mode 100644
+index 000000000..362ef3359
+--- /dev/null
++++ b/drivers/watchdog/ump9620-pmic-wdt.c
+@@ -0,0 +1,246 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * UMP9620 PMIC watchdog (same register layout as sprd_wdt, behind the ADI regmap). LK arms it for 300 s and, on
++ * Android, the PM co-processor firmware takes it over. Mainline has no PM firmware, so this driver takes it over
++ * instead: it shortens the timeout and lets the watchdog core ping it until userspace opens /dev/watchdog. A hard
++ * hang then resets the board, and LK falls back to Android. MU300 bring-up driver.
++ *
++ * The watchdog runs on the PMIC's 32 kHz clock and keeps counting while the AP sleeps, where nothing pings it
++ * (Android has the PM co-processor feed it): a system sleep longer than the timeout reset the board (FINDINGS 37).
++ * It is stopped as the last thing before the sleep and armed again, with a fresh count, as the first thing after
++ * it - the vendor's sprd_wdt does the same for the AP watchdog.
++ *
++ * Taken from mu300-linux (upstream/port/drivers/watchdog, 833616a) for the RG556. ump9620_pmic_wdt.stop=1 stops
++ * LK's watchdog at probe instead (bring-up: a hang stays on screen instead of a reset).
++ *
++ * RG556 diagnostic kernels: while rg556.loop=<s> (spi-sprd-adi test loop) is on the command line, the loop owns this
++ * watchdog (NORMAL next start, its own feeder). The driver then does not probe and touches no register.
++ */
++#include <linux/bits.h>
++#include <linux/delay.h>
++#include <linux/init.h>
++#include <linux/kstrtox.h>
++#include <linux/string.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++#include <linux/watchdog.h>
++
++#define WDT_LOAD_LOW	0x00
++#define WDT_LOAD_HIGH	0x04
++#define WDT_CTRL	0x08
++#define WDT_INT_RAW	0x10
++#define WDT_LOCK	0x20
++#define WDT_CNT_EN	BIT(1)
++#define WDT_RST_EN	BIT(3)
++#define WDT_LD_BUSY	BIT(4)
++#define WDT_UNLOCK_KEY	0xe551
++#define WDT_CNT_STEP	32768
++#define WDT_DEFAULT	60
++#define WDT_MAX		300
++
++static bool stop;
++module_param(stop, bool, 0444);
++MODULE_PARM_DESC(stop, "Stop the watchdog LK armed instead of taking it over (default: take over)");
++
++struct ump9620_wdt {
++	struct watchdog_device wdd;
++	struct regmap *map;
++	u32 base;
++	bool suspended;		/* stopped for a system sleep, to be armed again on resume */
++};
++
++static int ump9620_wdt_load(struct ump9620_wdt *w, unsigned int timeout)
++{
++	u32 cnt = timeout * WDT_CNT_STEP, raw;
++	int i;
++
++	regmap_write(w->map, w->base + WDT_LOCK, WDT_UNLOCK_KEY);
++	regmap_write(w->map, w->base + WDT_LOAD_HIGH, cnt >> 16);
++	regmap_write(w->map, w->base + WDT_LOAD_LOW, cnt & 0xffff);
++	regmap_write(w->map, w->base + WDT_LOCK, (u16)~WDT_UNLOCK_KEY);
++	/* the new load value is taken over at the next 32 kHz edge */
++	for (i = 0; i < 11; i++) {
++		regmap_read(w->map, w->base + WDT_INT_RAW, &raw);
++		if (!(raw & WDT_LD_BUSY))
++			return 0;
++		usleep_range(10, 100);
++	}
++	return -EBUSY;
++}
++
++static int ump9620_wdt_ctrl(struct ump9620_wdt *w, bool on)
++{
++	regmap_write(w->map, w->base + WDT_LOCK, WDT_UNLOCK_KEY);
++	regmap_update_bits(w->map, w->base + WDT_CTRL, WDT_CNT_EN | WDT_RST_EN, on ? WDT_CNT_EN | WDT_RST_EN : 0);
++	regmap_write(w->map, w->base + WDT_LOCK, (u16)~WDT_UNLOCK_KEY);
++	return 0;
++}
++
++static int ump9620_wdt_start(struct watchdog_device *wdd)
++{
++	struct ump9620_wdt *w = watchdog_get_drvdata(wdd);
++	int ret = ump9620_wdt_load(w, wdd->timeout);
++
++	if (ret)
++		return ret;
++	set_bit(WDOG_HW_RUNNING, &wdd->status);
++	return ump9620_wdt_ctrl(w, true);
++}
++
++static int ump9620_wdt_stop(struct watchdog_device *wdd)
++{
++	struct ump9620_wdt *w = watchdog_get_drvdata(wdd);
++
++	return ump9620_wdt_ctrl(w, false);
++}
++
++static int ump9620_wdt_ping(struct watchdog_device *wdd)
++{
++	return ump9620_wdt_load(watchdog_get_drvdata(wdd), wdd->timeout);
++}
++
++static int ump9620_wdt_set_timeout(struct watchdog_device *wdd, unsigned int t)
++{
++	wdd->timeout = t;
++	return ump9620_wdt_ping(wdd);
++}
++
++static int ump9620_wdt_suspend_noirq(struct device *dev)
++{
++	struct ump9620_wdt *w = dev_get_drvdata(dev);
++	u32 ctrl = 0;
++	int ret;
++
++	/*
++	 * A failed read is not "not running" (kanoqwq ab26e79e): a running watchdog left on would reset the device in
++	 * its sleep. The suspend fails instead, and is tried again.
++	 */
++	ret = regmap_read(w->map, w->base + WDT_CTRL, &ctrl);
++	if (ret)
++		return ret;
++	w->suspended = ctrl & WDT_CNT_EN;
++	if (w->suspended)
++		ump9620_wdt_ctrl(w, false);
++	return 0;
++}
++
++static int ump9620_wdt_resume_noirq(struct device *dev)
++{
++	struct ump9620_wdt *w = dev_get_drvdata(dev);
++	int ret;
++
++	if (!w->suspended)
++		return 0;
++	w->suspended = false;
++	ret = ump9620_wdt_load(w, w->wdd.timeout);
++	if (ret)
++		dev_warn(dev, "reload after the sleep: %d\n", ret);
++	return ump9620_wdt_ctrl(w, true);
++}
++
++static const struct dev_pm_ops ump9620_wdt_pm_ops = {
++	NOIRQ_SYSTEM_SLEEP_PM_OPS(ump9620_wdt_suspend_noirq, ump9620_wdt_resume_noirq)
++};
++
++static const struct watchdog_info ump9620_wdt_info = {
++	.options = WDIOF_SETTIMEOUT | WDIOF_KEEPALIVEPING | WDIOF_MAGICCLOSE,
++	.identity = "UMP9620 PMIC watchdog",
++};
++
++static const struct watchdog_ops ump9620_wdt_ops = {
++	.owner = THIS_MODULE,
++	.start = ump9620_wdt_start,
++	.stop = ump9620_wdt_stop,
++	.ping = ump9620_wdt_ping,
++	.set_timeout = ump9620_wdt_set_timeout,
++};
++
++/* rg556.loop=<non-zero> on the command line: the spi-sprd-adi test loop owns the watchdog */
++static bool ump9620_wdt_rg556_loop(void)
++{
++	const char *p = saved_command_line;
++	unsigned int v;
++	char buf[12];
++	size_t n;
++
++	while (p && (p = strstr(p, "rg556.loop="))) {
++		if (p == saved_command_line || p[-1] == ' ') {
++			p += strlen("rg556.loop=");
++			n = strcspn(p, " ");
++			if (n && n < sizeof(buf)) {
++				memcpy(buf, p, n);
++				buf[n] = '\0';
++				if (!kstrtouint(buf, 0, &v) && v)
++					return true;
++			}
++		} else {
++			p++;
++		}
++	}
++	return false;
++}
++
++static int ump9620_wdt_probe(struct platform_device *pdev)
++{
++	struct ump9620_wdt *w;
++	u32 ctrl;
++	int ret;
++
++	if (ump9620_wdt_rg556_loop()) {
++		dev_info(&pdev->dev, "rg556.loop is set: the test loop owns the PMIC watchdog, not probing\n");
++		return -ENODEV;
++	}
++
++	w = devm_kzalloc(&pdev->dev, sizeof(*w), GFP_KERNEL);
++	if (!w)
++		return -ENOMEM;
++	w->map = dev_get_regmap(pdev->dev.parent, NULL);
++	if (!w->map)
++		return -EPROBE_DEFER;
++	if (of_property_read_u32(pdev->dev.of_node, "reg", &w->base))
++		return -EINVAL;
++
++	w->wdd.info = &ump9620_wdt_info;
++	w->wdd.ops = &ump9620_wdt_ops;
++	w->wdd.parent = &pdev->dev;
++	w->wdd.min_timeout = 3;
++	w->wdd.max_timeout = WDT_MAX;
++	w->wdd.timeout = WDT_DEFAULT;
++	watchdog_set_drvdata(&w->wdd, w);
++	watchdog_stop_on_reboot(&w->wdd);
++
++	regmap_read(w->map, w->base + WDT_CTRL, &ctrl);
++	if ((ctrl & WDT_CNT_EN) && stop) {
++		ump9620_wdt_ctrl(w, false);
++		dev_warn(&pdev->dev, "LK ctrl %#x: stopped (ump9620_pmic_wdt.stop=1)\n", ctrl);
++		ctrl &= ~WDT_CNT_EN;
++	} else if (ctrl & WDT_CNT_EN) {
++		/* armed by LK: take it over with our timeout, the core pings until userspace opens the device */
++		ret = ump9620_wdt_start(&w->wdd);
++		if (ret)
++			return ret;
++	}
++
++	platform_set_drvdata(pdev, w);
++	ret = devm_watchdog_register_device(&pdev->dev, &w->wdd);
++	if (ret)
++		return ret;
++	dev_info(&pdev->dev, "LK ctrl %#x, %s with %u s timeout\n", ctrl,
++		 (ctrl & WDT_CNT_EN) ? "running" : "stopped", w->wdd.timeout);
++	return 0;
++}
++
++static const struct of_device_id ump9620_wdt_match[] = {
++	{ .compatible = "sprd,ump9620-wdt" },
++	{ }
++};
++
++static struct platform_driver ump9620_wdt_driver = {
++	.probe = ump9620_wdt_probe,
++	.driver = { .name = "ump9620-wdt", .of_match_table = ump9620_wdt_match, .pm = pm_sleep_ptr(&ump9620_wdt_pm_ops) },
++};
++module_platform_driver(ump9620_wdt_driver);
++MODULE_DESCRIPTION("UMP9620 PMIC watchdog");
++MODULE_LICENSE("GPL");
+diff --git a/include/linux/input/rg556-joypad.h b/include/linux/input/rg556-joypad.h
+new file mode 100644
+index 000000000..cefb85022
+--- /dev/null
++++ b/include/linux/input/rg556-joypad.h
+@@ -0,0 +1,25 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Anbernic RG556: the SPI MCU (sticks, Hall triggers) hands its scaled axes
++ * to the singleadc joypad (GPIO buttons), so userspace sees one gamepad.
++ */
++#ifndef _LINUX_INPUT_RG556_JOYPAD_H
++#define _LINUX_INPUT_RG556_JOYPAD_H
++
++#include <linux/types.h>
++
++#define RG556_PAD_AXES	6	/* ABS_X, ABS_Y, ABS_RX, ABS_RY, ABS_Z, ABS_RZ */
++
++/* fetch: one MCU transfer, scaled values in v[]; 0 or a negative error. */
++typedef int (*rg556_pad_fetch_t)(void *ctx, s32 v[RG556_PAD_AXES]);
++
++#if IS_REACHABLE(CONFIG_JOYSTICK_RG556_SINGLEADC)
++/* true when the singleadc node is present and will take the axes */
++bool rg556_pad_wants_axes(void);
++void rg556_pad_set_axes_source(rg556_pad_fetch_t fetch, void *ctx);
++#else
++static inline bool rg556_pad_wants_axes(void) { return false; }
++static inline void rg556_pad_set_axes_source(rg556_pad_fetch_t fetch, void *ctx) { }
++#endif
++
++#endif
+diff --git a/init/main.c b/init/main.c
+index 269b30038..ba8c7bc0c 100644
+--- a/init/main.c
++++ b/init/main.c
+@@ -1431,6 +1431,10 @@ void __weak free_initmem(void)
+ 	free_initmem_default(POISON_FREE_INITMEM);
+ }
+ 
++#ifdef CONFIG_ARM64
++void rg556_diag_bar(int k);
++#endif
++
+ static int __ref kernel_init(void *unused)
+ {
+ 	int ret;
+@@ -1465,6 +1469,9 @@ static int __ref kernel_init(void *unused)
+ 
+ 	do_sysctl_args();
+ 
++#ifdef CONFIG_ARM64
++	rg556_diag_bar(9);
++#endif
+ 	if (ramdisk_execute_command) {
+ 		ret = run_init_process(ramdisk_execute_command);
+ 		if (!ret)
+diff --git a/sound/soc/sprd/vendor/audio-sipc.c b/sound/soc/sprd/vendor/audio-sipc.c
+index f2addab92..6c204ce4f 100755
+--- a/sound/soc/sprd/vendor/audio-sipc.c
++++ b/sound/soc/sprd/vendor/audio-sipc.c
+@@ -288,6 +288,10 @@ static int aud_block_param_init(struct aud_block_param *block_param, int type)
+ 		buf_v = (size_t)audio_mem_vmap((phys_addr_t)buf_p, size, 0);
+ 	else
+ 		return -1;
++	if (!buf_v) {	/* RG556: a failed mapping must not take the boot down (27.11.: oops at 0x400) */
++		pr_err("%s: cannot map audio memory type %d at %pa\n", __func__, type, &buf_p);
++		return -ENOMEM;
++	}
+ 
+ 	memset_io((void *)buf_v, 0, size);
+ 	block_param->addr_p = buf_p;
+@@ -308,8 +312,10 @@ static int aud_ipc_command_param_init(void)
+ 		aud_ipc->param_addr_v = (size_t)audio_mem_vmap(
+ 							aud_ipc->param_addr_p,
+ 							aud_ipc->param_size, 0);
+-		if (aud_ipc->param_addr_v == 0)
++		if (aud_ipc->param_addr_v == 0) {
+ 			pr_err("%s ioremap_nocache failed\n", __func__);
++			return -ENOMEM;
++		}
+ 
+ 	} else {
+ 		return -1;
