@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 12:03:50 +0100
+Subject: [PATCH 65/81] ASoC: sprd: vendor: UMS9620 PMU offsets for the AGDSP
+ sleep, off by default
+
+agdsp_sleep_enter()/agdsp_sleep_exit() came with the base618 import
+(thwonp/linux-mainline-sprd bb86f708a, UMS512) and program the PMU APB
+at 0x005c/0x0060/0x0244/0x0248. On UMS9620 0x0060 is RAM_FORCE_ON_CFG
+and the other three are not PMU registers; every system suspend set and
+then cleared bit 24 of RAM_FORCE_ON_CFG.
+
+Use the UMS9620 registers from the vendor kernel 5.4 headers
+(weikaizhi4/android_kernel_ums9620 @dfab7ff34,
+include/dt-bindings/soc/sprd,qogirn6pro-{regs,mask}.h):
+PD_AUD_CEVA_CFG_0 0x03d4, PD_AUDIO_CFG_0 0x03d0 (AUTO_SHUTDOWN_EN bit 24,
+as on UMS512), AUDIO_DSLP_ENA 0x077c and AUD_CEVA_DSLP_ENA 0x01f8 (bit 0,
+updated instead of overwritten).
+
+The cooperative power-off itself is untested on UMS9620: gate the noirq
+call with agdsp_noirq_sleep (default off), so AUDCP stays on across
+system sleep as on W202DS (with "keep AUDCP on across system sleep").
+
+Not built, not boot-tested.
+
+Origin: derived (weikaizhi4/android_kernel_ums9620 @ dfab7ff34 (sprd,qogirn6pro-regs.h) & thwonp/linux-mainline-sprd @ bb86f708a)
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+
+diff --git a/sound/soc/sprd/vendor/agdsp_access.c b/sound/soc/sprd/vendor/agdsp_access.c
+index 0fca36eef..baf9d5df4 100755
+--- a/sound/soc/sprd/vendor/agdsp_access.c
++++ b/sound/soc/sprd/vendor/agdsp_access.c
+@@ -631,11 +631,19 @@ EXPORT_SYMBOL(restore_access);
+  * Call from a noirq callback only: once the bit is clear, any access to the
+  * AGCP address space hangs the bus until agdsp_sleep_exit().
+  */
+-#define REG_PMU_PD_AUDCP_AUDDSP_CFG	0x005c
+-#define REG_PMU_PD_AUDCP_SYS_CFG	0x0060
+-#define REG_PMU_AUDCP_SYS_DSLP_ENA	0x0244
+-#define REG_PMU_AUDCP_AUDDSP_DSLP_ENA	0x0248
+-#define PMU_PD_AUTO_SHUTDOWN		BIT(24)
++/*
++ * UMS9620 (qogirn6pro) PMU APB offsets, from the vendor kernel 5.4
++ * include/dt-bindings/soc/sprd,qogirn6pro-{regs,mask}.h
++ * (weikaizhi4/android_kernel_ums9620 @dfab7ff34). The values this came with
++ * (0x005c/0x0060/0x0244/0x0248) are UMS512's: on UMS9620 0x0060 is
++ * RAM_FORCE_ON_CFG and the other three are not PMU registers.
++ */
++#define REG_PMU_PD_AUDCP_AUDDSP_CFG	0x03d4	/* PD_AUD_CEVA_CFG_0 */
++#define REG_PMU_PD_AUDCP_SYS_CFG	0x03d0	/* PD_AUDIO_CFG_0 */
++#define REG_PMU_AUDCP_SYS_DSLP_ENA	0x077c	/* AUDIO_DSLP_ENA */
++#define REG_PMU_AUDCP_AUDDSP_DSLP_ENA	0x01f8	/* AUD_CEVA_DSLP_ENA */
++#define PMU_PD_AUTO_SHUTDOWN		BIT(24)	/* PD_*_AUTO_SHUTDOWN_EN, as UMS512 */
++#define PMU_DSLP_ENA			BIT(0)
+ #define PD_OFF_STATE			7
+ 
+ static void agdsp_sleep_cfg(struct agdsp_access *dsp_ac, bool on)
+@@ -644,8 +652,10 @@ static void agdsp_sleep_cfg(struct agdsp_access *dsp_ac, bool on)
+ 			   PMU_PD_AUTO_SHUTDOWN, on ? PMU_PD_AUTO_SHUTDOWN : 0);
+ 	regmap_update_bits(dsp_ac->pmu_apb, REG_PMU_PD_AUDCP_SYS_CFG,
+ 			   PMU_PD_AUTO_SHUTDOWN, on ? PMU_PD_AUTO_SHUTDOWN : 0);
+-	regmap_write(dsp_ac->pmu_apb, REG_PMU_AUDCP_SYS_DSLP_ENA, on);
+-	regmap_write(dsp_ac->pmu_apb, REG_PMU_AUDCP_AUDDSP_DSLP_ENA, on);
++	regmap_update_bits(dsp_ac->pmu_apb, REG_PMU_AUDCP_SYS_DSLP_ENA,
++			   PMU_DSLP_ENA, on ? PMU_DSLP_ENA : 0);
++	regmap_update_bits(dsp_ac->pmu_apb, REG_PMU_AUDCP_AUDDSP_DSLP_ENA,
++			   PMU_DSLP_ENA, on ? PMU_DSLP_ENA : 0);
+ }
+ 
+ static int agdsp_pd_state(struct agdsp_access *dsp_ac)
+diff --git a/sound/soc/sprd/vendor/vbc-dai.c b/sound/soc/sprd/vendor/vbc-dai.c
+index f34a28e69..caffa50b3 100755
+--- a/sound/soc/sprd/vendor/vbc-dai.c
++++ b/sound/soc/sprd/vendor/vbc-dai.c
+@@ -13064,9 +13064,20 @@ static int vbc_pm_suspend(struct device *dev)
+ 	return 0;
+ }
+ 
++/*
++ * The cooperative AGDSP power-off (thwonp bb86f708a, made for UMS512) is not
++ * tried on UMS9620 yet: off by default, AUDCP then stays on across system
++ * sleep as on W202DS. Switch on for the power test only.
++ */
++static bool agdsp_noirq_sleep;
++module_param(agdsp_noirq_sleep, bool, 0644);
++MODULE_PARM_DESC(agdsp_noirq_sleep, "let the AGDSP power its domain off in system sleep (UMS9620: untested)");
++
+ static int vbc_pm_suspend_noirq(struct device *dev)
+ {
+-	agdsp_slept = !agdsp_sleep_enter(300);
++	agdsp_slept = agdsp_noirq_sleep && !agdsp_sleep_enter(300);
++	if (!agdsp_noirq_sleep)
++		dev_info(dev, "AUDCP kept on across system sleep (agdsp_noirq_sleep=0)\n");
+ 
+ 	return 0;
+ }

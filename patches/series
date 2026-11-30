@@ -62,3 +62,4 @@
 0062-spi-sprd-adi-hold-the-RG556-loop-s-PMIC-watchdog-acr.patch
 0063-pmdomain-sprd-test-the-RG556-858-MHz-OPP-at-stock-BI.patch
 0064-ASoC-sprd-vendor-vbc-keep-AUDCP-on-across-system-sle.patch
+0065-ASoC-sprd-vendor-UMS9620-PMU-offsets-for-the-AGDSP-s.patch
