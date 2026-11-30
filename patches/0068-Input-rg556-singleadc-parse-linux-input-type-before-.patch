@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 23:04:07 +0100
+Subject: [PATCH 68/81] Input: rg556-singleadc - parse linux,input-type before
+ positional remap
+
+Commit 0d26916c9 checked btn->type == EV_KEY before reading
+linux,input-type (which defaults btn->type to EV_KEY). Because
+jp->buttons is zero-initialized by devm_kcalloc(), btn->type was always
+0 (EV_SYN) at the check, so GCC eliminated the entire positional A/B
+swap block from singleadc_parse_buttons().
+
+Read linux,input-type (defaulting to EV_KEY) right after linux,code so
+the stock-DT positional swap actually runs: on the Nintendo-labeled
+RG556 (X top, Y left, A right, B bottom), stock hardware emits printed
+A (right) = BTN_SOUTH (0x130), printed B (bottom) = BTN_EAST (0x131),
+X (top) = BTN_NORTH (0x133), Y (left) = BTN_WEST (0x134) (verified in
+v18/v19a evtest; Anbernic's stock DT swaps the label strings on sw5 and
+sw8). With positional=1 (default), A (right) now reports BTN_EAST
+(0x131) and B (bottom) reports BTN_SOUTH (0x130), matching
+Documentation/input/gamepad.rst. Also guard fn_as_mode with
+btn->type == EV_KEY.
+
+rg556_singleadc_joypad.positional=0 restores the stock DT codes.
+
+Origin: ours (pocket-ui RG556 joypad positional remap fix)
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+
+diff --git a/drivers/input/joystick/rg556-singleadc-joypad.c b/drivers/input/joystick/rg556-singleadc-joypad.c
+index 83d3645eb..b3e1646e4 100644
+--- a/drivers/input/joystick/rg556-singleadc-joypad.c
++++ b/drivers/input/joystick/rg556-singleadc-joypad.c
+@@ -572,22 +572,33 @@ static int singleadc_parse_buttons(struct device *dev, struct rg556_singleadc *j
+ 			fwnode_handle_put(child);
+ 			return -EINVAL;
+ 		}
++		if (fwnode_property_read_u32(child, "linux,input-type", &btn->type))
++			btn->type = EV_KEY;
++
+ 		/*
+ 		 * Stock DT: "GPIO KEY F10" (AP GPIO 9) = the Anbernic logo key,
+ 		 * KEY_F10 for Android. ROCKNIX userspace (pocket-ui, RetroArch)
+ 		 * takes BTN_MODE as Home/menu. "GPIO BACK KEY" stays KEY_BACK.
+ 		 */
+-		if (fn_as_mode && btn->code == KEY_F10)
++		if (fn_as_mode && btn->type == EV_KEY && btn->code == KEY_F10)
+ 			btn->code = BTN_MODE;
+ 
+ 		/*
+ 		 * Stock DT face codes follow the print, not the position (photo +
+-		 * key test, v19a): the RG556 is Nintendo style (X top, A right,
+-		 * B bottom, Y left), and printed A sends BTN_SOUTH, printed B
+-		 * BTN_EAST, as Android expects. Linux gamepad convention, as on
+-		 * the other ROCKNIX handhelds: bottom SOUTH, right EAST. X (NORTH)
+-		 * and Y (WEST) already match. Only for the stock node; a fixed DT
+-		 * can use the anbernic compatible with positional codes.
++		 * key test, v18/v19a): the RG556 is Nintendo style (X top, A right,
++		 * B bottom, Y left). Note that Anbernic's stock DT swaps the label
++		 * strings on sw5 ("GPIO BTN-A", gpio 69, code 0x134) and sw8
++		 * ("GPIO BTN-Y", gpio 70, code 0x130), so the hardware emits codes
++		 * by silkscreen print: printed A (right) = BTN_SOUTH (0x130),
++		 * printed B (bottom) = BTN_EAST (0x131), printed X (top) =
++		 * BTN_NORTH (0x133), printed Y (left) = BTN_WEST (0x134).
++		 *
++		 * Linux gamepad convention (Documentation/input/gamepad.rst), as on
++		 * the other ROCKNIX handhelds: bottom SOUTH (0x130), right EAST
++		 * (0x131), top NORTH (0x133), left WEST (0x134). Swap BTN_SOUTH and
++		 * BTN_EAST so A (right) -> BTN_EAST and B (bottom) -> BTN_SOUTH;
++		 * X and Y already match. Only for the stock node; a fixed DT can
++		 * use the anbernic compatible with positional codes.
+ 		 */
+ 		if (positional && stock_node && btn->type == EV_KEY) {
+ 			if (btn->code == BTN_SOUTH)		/* A, right */
+@@ -596,9 +607,6 @@ static int singleadc_parse_buttons(struct device *dev, struct rg556_singleadc *j
+ 				btn->code = BTN_SOUTH;
+ 		}
+ 
+-		if (fwnode_property_read_u32(child, "linux,input-type", &btn->type))
+-			btn->type = EV_KEY;
+-
+ 		fwnode_property_read_u32(child, "linux,abs-value", &btn->abs_value);
+ 		i++;
+ 	}
