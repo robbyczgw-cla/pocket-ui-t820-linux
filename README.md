@@ -4,6 +4,14 @@ This repository contains the mainline Linux kernel patch series, kernel configur
 
 It is published both as the complete GPL-2.0 kernel source for the RG556 alpha (`#239`) and as a clean, standalone patch stack that other Unisoc T820 Linux projects (such as `crisazas/rgslide-linux`) can inspect and reuse.
 
+## Requirements (RG556 Alpha)
+
+- An Anbernic RG556 with an unlocked bootloader
+- A microSD card
+- A computer with `adb` and `fastboot`
+
+Android stays on the device. Switching back to it is a fastboot slot switch (`fastboot set_active a` or `b`), nothing is flashed.
+
 ## Base Kernel Version
 
 - **Upstream base**: Linux **6.18.55 LTS** (`linux-6.18.55.tar.xz`, SHA-256 `f410638061a165c12f42ab871d2f3fcd525515359b5faeee80969cff84524df9`)
