@@ -55,3 +55,4 @@
 0055-pmdomain-sprd-admit-the-inherited-RG556-1716-MHz-GPL.patch
 0056-drm-sprd-add-RG556-UMS9620-DPU-r6p0-display-handoff-.patch
 0057-drm-sprd-rg556-lk-never-send-DCS-0x51-0x00-sleep-whi.patch
+0058-arm64-make-the-RG556-framebuffer-diagnostics-optiona.patch

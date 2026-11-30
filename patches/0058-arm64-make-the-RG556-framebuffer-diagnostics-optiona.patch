@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 00:15:41 +0100
+Subject: [PATCH 58/81] arm64: make the RG556 framebuffer diagnostics optional
+
+Make the RG556 framebuffer diagnostics remaining selectable for bring-up. The quiet variant leaves the LK framebuffer unpainted, including before command-line parsing.
+
+Origin: ours (pocket-ui RG556 quiet boot diagnostics toggle)
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+
+diff --git a/arch/arm64/Kconfig b/arch/arm64/Kconfig
+index f7c4cb4fb..b94368ce8 100644
+--- a/arch/arm64/Kconfig
++++ b/arch/arm64/Kconfig
+@@ -447,6 +447,15 @@ source "arch/arm64/Kconfig.platforms"
+ 
+ menu "Kernel Features"
+ 
++config ARM64_RG556_VISUAL_DIAG
++	bool "RG556 boot diagnostics on the inherited framebuffer"
++	depends on ARCH_SPRD
++	default y
++	help
++	  Show progress bars and a temporary framebuffer console on the
++	  RG556 bring-up image. A quiet boot can leave the LK picture intact.
++
++
+ menu "ARM errata workarounds via the alternatives framework"
+ 
+ config AMPERE_ERRATUM_AC03_CPU_38
+diff --git a/arch/arm64/kernel/rg556_diag.c b/arch/arm64/kernel/rg556_diag.c
+index 80f1ff91d..30094866e 100644
+--- a/arch/arm64/kernel/rg556_diag.c
++++ b/arch/arm64/kernel/rg556_diag.c
+@@ -53,8 +53,12 @@ static void rg556_fill(void __iomem *p, unsigned long len)
+ 
+ void __init rg556_diag_early_bar(int k)
+ {
+-	void __iomem *p = early_ioremap(RG556_FB_BASE + rg556_bar_off(k), RG556_BAR_LEN);
++	void __iomem *p;
++
++	if (!IS_ENABLED(CONFIG_ARM64_RG556_VISUAL_DIAG))
++		return;
+ 
++	p = early_ioremap(RG556_FB_BASE + rg556_bar_off(k), RG556_BAR_LEN);
+ 	if (!p)
+ 		return;
+ 	rg556_fill(p, RG556_BAR_LEN);
+@@ -80,7 +84,7 @@ void __init rg556_diag_spin(void)
+ 	void __iomem *p;
+ 	unsigned int done = 0, want, x, y;
+ 
+-	if (!rg556_spin_ms || !f)
++	if (!IS_ENABLED(CONFIG_ARM64_RG556_VISUAL_DIAG) || !rg556_spin_ms || !f)
+ 		return;
+ 	p = early_ioremap(RG556_FB_BASE + 1032UL * RG556_FB_STRIDE, len);
+ 	if (!p)
+@@ -356,6 +360,9 @@ static struct notifier_block rg556_diag_panic_nb = {
+ 
+ static int __init rg556_diag_init(void)
+ {
++	if (!IS_ENABLED(CONFIG_ARM64_RG556_VISUAL_DIAG))
++		return 0;
++
+ 	rg556_fb = ioremap_wc(RG556_FB_BASE, RG556_FB_ROWS * RG556_FB_STRIDE);
+ 	if (!rg556_fb) {
+ 		pr_err("rg556-diag: cannot map the framebuffer\n");
+@@ -412,6 +419,9 @@ static void __init rg556_dpu_dump(void)
+ 
+ static int __init rg556_diag_late(void)
+ {
++	if (!IS_ENABLED(CONFIG_ARM64_RG556_VISUAL_DIAG))
++		return 0;
++
+ 	rg556_diag_bar(8);
+ 	rg556_dpu_dump();
+ 	pr_info("rg556-diag: framebuffers registered by now: %d\n",
