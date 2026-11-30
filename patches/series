@@ -38,3 +38,4 @@
 0038-net-wireless-add-the-Unisoc-sprdwcn-Marlin3-Lite-SC2.patch
 0039-wifi-add-the-Unisoc-sc23xx-cfg80211-driver-SC2355-ov.patch
 0040-Bluetooth-add-btsprdsdio-for-the-Unisoc-Marlin3-Lite.patch
+0041-wifi-sc23xx-build-on-6.18-add_key-del_key-take-the-n.patch

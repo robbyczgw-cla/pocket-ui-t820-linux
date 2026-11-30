@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 12:19:12 +0100
+Subject: [PATCH 41/81] wifi: sc23xx: build on 6.18 (add_key/del_key take the
+ net_device)
+
+Linux 7.x passes a wireless_dev to cfg80211_ops.add_key/del_key; 6.18 still
+passes the net_device. The driver only used wdev->netdev, so take the
+net_device directly. No behaviour change.
+
+Origin: ours (pocket-ui Linux 6.18 compatibility fix)
+Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
+
+diff --git a/drivers/net/wireless/unisoc/main.c b/drivers/net/wireless/unisoc/main.c
+index f14e46b13..09889ebc8 100644
+--- a/drivers/net/wireless/unisoc/main.c
++++ b/drivers/net/wireless/unisoc/main.c
+@@ -196,19 +196,19 @@ static int sc23xx_disconnect(struct wiphy *wiphy, struct net_device *netdev,
+ 	return sc23xx_cmd_disconnect(vif, reason_code);
+ }
+ 
+-static int sc23xx_add_key(struct wiphy *wiphy, struct wireless_dev *wdev, int link_id,
++static int sc23xx_add_key(struct wiphy *wiphy, struct net_device *ndev, int link_id,
+ 			  u8 key_index, bool pairwise, const u8 *mac_addr,
+ 			  struct key_params *params)
+ {
+-	struct sc23xx_vif *vif = netdev_priv(wdev->netdev);
++	struct sc23xx_vif *vif = netdev_priv(ndev);
+ 
+ 	return sc23xx_cmd_add_key(vif, key_index, pairwise, mac_addr, params);
+ }
+ 
+-static int sc23xx_del_key(struct wiphy *wiphy, struct wireless_dev *wdev, int link_id,
++static int sc23xx_del_key(struct wiphy *wiphy, struct net_device *ndev, int link_id,
+ 			  u8 key_index, bool pairwise, const u8 *mac_addr)
+ {
+-	struct sc23xx_vif *vif = netdev_priv(wdev->netdev);
++	struct sc23xx_vif *vif = netdev_priv(ndev);
+ 
+ 	if (!test_bit(SC23XX_FLAG_OPENED, &vif->flags))
+ 		return 0;
