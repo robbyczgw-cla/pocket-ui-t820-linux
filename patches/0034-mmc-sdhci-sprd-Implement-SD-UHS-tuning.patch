@@ -10,7 +10,7 @@ Use the existing tuning loop to support UHS tuning using
 mmc_send_tuning().
 
 Signed-off-by: Otto Pflüger <otto.pflueger@abscue.de>
-Origin: ported (beebono/linux-mainline-sprd (Otto Pflueger, SD UHS tuning))
+Origin: ported (beebono/linux-mainline-sprd @ 75caf14e4d24 (Otto Pflueger, SD UHS tuning))
 Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
 
 diff --git a/drivers/mmc/host/sdhci-sprd.c b/drivers/mmc/host/sdhci-sprd.c

@@ -26,7 +26,7 @@ Modeled on ROCKNIX / beebono's RG477M spi-mcu-joypad architecture.
 Status: Implementation exists but untested on RG556 hardware.
 
 Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
-Origin: derived (ROCKNIX & beebono SPI MCU joypad model, RG556 stock protocol)
+Origin: derived (ROCKNIX/distribution @ cefc14339a4a (tag 20261101, RK3576 SPI MCU joypad patches 0010-0013) design model, RG556 stock protocol)
 
 diff --git a/drivers/input/joystick/Kconfig b/drivers/input/joystick/Kconfig
 index 7755e5b45..2eb1ee0a1 100644

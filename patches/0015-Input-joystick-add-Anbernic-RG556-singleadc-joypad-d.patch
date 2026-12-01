@@ -18,7 +18,7 @@ modeled on ROCKNIX's rocknix-singleadc-joypad:
 Status: Implementation exists but untested on RG556 hardware.
 
 Signed-off-by: Robby Czesany <239660374+robbyczgw-cla@users.noreply.github.com>
-Origin: derived (ROCKNIX rocknix-singleadc-joypad design model)
+Origin: derived (ROCKNIX/distribution @ cefc14339a4a (tag 20261101, SM4450 0053 singleadc-joypad) design model)
 
 diff --git a/drivers/input/joystick/Kconfig b/drivers/input/joystick/Kconfig
 index 2eb1ee0a1..9dec1a11a 100644

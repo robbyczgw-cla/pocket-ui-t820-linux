@@ -16,7 +16,7 @@ Patches in `patches/` preserve upstream copyright notices, license headers (SPDX
 | **`thwonp/base618`** & **`thwonp/linux-mainline-sprd`** | Unisoc vendor-port ASoC audio stack (`sound/soc/sprd/vendor/`, `sprd-audcp-boot.c`), Marlin3-Lite SC2355 SDIO WCN core (`sprdwcn`), `sc23xx` cfg80211 Wi-Fi driver, `btsprdsdio` Bluetooth HCI driver, quiet late SDHCI interrupt patch (`rotate-fixes @ 8dd3fac`) | MIT (tooling and docs in `base618`, see `LICENSES/LICENSE-thwonp-base618`); GPL-2.0 (kernel drivers and patches) | https://github.com/thwonp/base618 and https://github.com/thwonp/linux-mainline-sprd |
 | **`beebono/linux-mainline-sprd`** & **`beebono/rg-rotate-linux`** | SDHCI UHS tuning and power sequence fixes (Otto Pflueger), DSI cold-init and panel bridge ordering, SPI MCU joypad reference, SDIO/WDT suspend patterns | GPL-2.0 | https://github.com/beebono/linux-mainline-sprd and https://github.com/beebono/rg-rotate-linux |
 | **Unisoc / Spreadtrum UMS9620 Vendor Kernel 5.4** (`weikaizhi4/android_kernel_ums9620`) | Register maps and GPL-2.0 BSP drivers for UMS9620 clocks/resets, UMP9620 PMIC/ADI/power-off/regulator/ADC/codec, AW32257 charger, SC2355 `sprdwcn` SDIO Wi-Fi/BT, DPU r6p0, VBC v4 / AGDSP / MCDT r2p0, Unisoc r2 mailbox, SIP/CPU DVFS/thermal (Copyright (C) Spreadtrum Communications Inc. / Unisoc, Inc.) | GPL-2.0 | https://github.com/weikaizhi4/android_kernel_ums9620 |
-| **ROCKNIX (`ROCKNIX/distribution`)** | `rocknix-singleadc-joypad` design model for `rg556-singleadc-joypad.c` | GPL-2.0 / component licenses | https://github.com/ROCKNIX/distribution |
+| **ROCKNIX (`ROCKNIX/distribution`)** | `rocknix-singleadc-joypad` (SM4450) and SPI MCU joypad (RK3576) design models for `rg556-singleadc-joypad.c` and the RG556 SPI MCU joypad driver, tag 20261101 (commit cefc14339a4a) | GPL-2.0 / component licenses | https://github.com/ROCKNIX/distribution |
 
 ## Vendor-Derived Components
 
@@ -63,8 +63,8 @@ All 81 patches in `patches/series` apply cleanly in order on top of mainline Lin
 | `0011` | hwmon: (pwm-fan) Support optional enable-gpios | **ours** | pocket-ui RG556 bring-up | GPL-2.0 |
 | `0012` | Input: sc27xx-vibra - add UMP9620 vibrator support | **derived** | weikaizhi4/android_kernel_ums9620 @ dfab7ff34 (sc27xx-vibra.c) | GPL-2.0 |
 | `0013` | leds: sc27xx-bltc: Add UMP9620 PMIC breathing LED support | **ported** | TianWen6654/F50-sistation @ aff105fa (leds-sc27xx-bltc.c) | GPL-2.0 |
-| `0014` | Input: joystick - add Anbernic RG556 SPI MCU joypad and stick-ring LED driver | **derived** | ROCKNIX & beebono SPI MCU joypad model, RG556 stock protocol | GPL-2.0-or-later |
-| `0015` | Input: joystick - add Anbernic RG556 singleadc-joypad driver | **derived** | ROCKNIX rocknix-singleadc-joypad design model | GPL-2.0-or-later |
+| `0014` | Input: joystick - add Anbernic RG556 SPI MCU joypad and stick-ring LED driver | **derived** | ROCKNIX/distribution @ cefc14339a4a (tag 20261101, RK3576 SPI MCU joypad patches 0010-0013) design model, RG556 stock protocol | GPL-2.0-or-later |
+| `0015` | Input: joystick - add Anbernic RG556 singleadc-joypad driver | **derived** | ROCKNIX/distribution @ cefc14339a4a (tag 20261101, SM4450 0053 singleadc-joypad) design model | GPL-2.0-or-later |
 | `0016` | nvmem: sc27xx-efuse: UMP9620 (UMS9620's PMIC) | **ported** | TianWen6654/F50-sistation @ aff105fa (0004-nvmem-sc27xx-efuse-add-UMP9620.patch) | GPL-2.0 |
 | `0017` | mailbox: add Unisoc r2 mailbox (UMS9620) | **ported** | weikaizhi4/android_kernel_ums9620 @ dfab7ff34 (Unisoc 5.4 BSP r2 mailbox) | GPL-2.0-only |
 | `0018` | ASoC: sprd: import the UMS512 vendor-port audio stack (base618) | **ported** | thwonp/linux-mainline-sprd @ 8dd3fac (thwonp/base618, beebono, Unisoc 5.4 BSP audio stack) | GPL-2.0 |
@@ -83,9 +83,9 @@ All 81 patches in `patches/series` apply cleanly in order on top of mainline Lin
 | `0031` | power: supply: use AW32257 status for the fuel gauge | **ours** | pocket-ui RG556 fuel gauge integration | GPL-2.0 |
 | `0032` | power: supply: port AW32257 for supervised RG556 charging | **derived** | weikaizhi4/android_kernel_ums9620 @ dfab7ff34 (aw32257_charger.c, Copyright (C) 2021 Spreadtrum Communications Inc.) | GPL-2.0-only |
 | `0033` | power: supply: reject uncalibrated UMP9620 temperature samples | **ours** | pocket-ui RG556 fuel gauge fix | GPL-2.0 |
-| `0034` | mmc: sdhci-sprd: Implement SD UHS tuning | **ported** | beebono/linux-mainline-sprd (Otto Pflueger, SD UHS tuning) | GPL-2.0 |
-| `0035` | mmc: sdhci-sprd: Fix tuning routine | **ported** | beebono/linux-mainline-sprd (Otto Pflueger, SD tuning fix) | GPL-2.0 |
-| `0036` | mmc: sdhci-sprd: Fix power sequence | **ported** | beebono/linux-mainline-sprd (Otto Pflueger, SD power sequence fix) | GPL-2.0 |
+| `0034` | mmc: sdhci-sprd: Implement SD UHS tuning | **ported** | beebono/linux-mainline-sprd @ 75caf14e4d24 (Otto Pflueger, SD UHS tuning) | GPL-2.0 |
+| `0035` | mmc: sdhci-sprd: Fix tuning routine | **ported** | beebono/linux-mainline-sprd @ 836463c001a9 (Otto Pflueger, SD tuning fix) | GPL-2.0 |
+| `0036` | mmc: sdhci-sprd: Fix power sequence | **ported** | beebono/linux-mainline-sprd @ f12e2b57a789 (Otto Pflueger, SD power sequence fix) | GPL-2.0 |
 | `0037` | mmc: sdhci-sprd: acknowledge the late interrupt after an error quietly | **ported** | thwonp/linux-mainline-sprd (rotate-fixes @ 8dd3fac, thwonp, quiet late SDHCI interrupt) | GPL-2.0 |
 | `0038` | net: wireless: add the Unisoc sprdwcn Marlin3-Lite (SC2355) SDIO WCN core | **ported** | thwonp/linux-mainline-sprd @ 8dd3fac (Noxwell, crackerjacques, jackheinlein, thwonp; Unisoc 5.4 wcn_bsp) | GPL-2.0 |
 | `0039` | wifi: add the Unisoc sc23xx cfg80211 driver (SC2355 over SDIO) | **ported** | thwonp/linux-mainline-sprd @ 8dd3fac (Otto Pflueger, Noxwell, crackerjacques, thwonp) | GPL-2.0 |
