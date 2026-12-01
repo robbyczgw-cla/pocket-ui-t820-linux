@@ -87,6 +87,12 @@ Useful options:
 ./scripts/build.sh --no-extra-firmware
 ```
 
+### Reproducing the Released Kernel
+
+The released `Image.lk` (its SHA-256 is in the text of the `rg556-<build>` tag) comes out byte for byte the same from a fresh clone of that tag when built in an **Ubuntu 24.04** container with the packages above: `gcc-aarch64-linux-gnu` 13.3.0, `binutils-aarch64-linux-gnu` 2.42 and `wireless-regdb` 2026.05.30 (its `regulatory.db` is built into the kernel). Other compiler or regdb versions build a working kernel with a different hash.
+
+`boot.img` additionally needs the stage-1 ramdisk shipped with the image (`rg556-stage1-*.tar.gz` in the image's source bundle), so it is reproducible only together with that bundle; its SHA-256 is listed with the image download.
+
 ## License and Credits
 
 - **Linux kernel patches, drivers, and out-of-tree audio modules**: licensed under the **GNU General Public License v2.0** (see [LICENSE](LICENSE) and per-file headers).
